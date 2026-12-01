@@ -537,6 +537,10 @@ class SpecialistCalls:
         mapping is supplied rather than inferred.
         """
         subject, wanted, limit = VISION_BRIEFS[purpose]
+        if purpose == "bc_synthesis" and legend:
+            # The prompt requests a short label for every ID. Large CAD
+            # legends need room for the IDs as well as the labels themselves.
+            limit = max(limit, 6 * len(legend))
         payload = {
             "task": "describe_image",
             "subject": subject,
@@ -552,7 +556,8 @@ class SpecialistCalls:
         prompt = json.dumps(payload, separators=(",", ":"))
         described, receipt = self._cached_call(
             "image_description", prompt, ImageDescription,
-            self._instructions("image_description.md"), image, 32 + 2 * limit,
+            self._instructions("image_description.md"), image,
+            min(MAX_OUTPUT_TOKENS, 32 + 2 * limit),
             preview_purpose=purpose,
         )
         self.receipts.append(receipt)
