@@ -4614,8 +4614,8 @@ with conversation_panel:
                                 )
                     elif asset_kind == "surface":
                         upload = st.file_uploader(
-                            "Surface mesh",
-                            type=["glb", "stl", "obj", "ply"],
+                            "STEP model or surface mesh",
+                            type=["step", "stp", "glb", "stl", "obj", "ply"],
                             key=f"geometry_surface_{card.key}",
                         )
                     elif asset_kind == "scribble":
@@ -5000,10 +5000,17 @@ with conversation_panel:
                             sizes = " · ".join(
                                 f"{axis} {value:.6g}" for axis, value in measured.items()
                             )
-                            st.caption(
-                                f"Uploaded mesh measures {sizes} in its own units. "
-                                "Scaling maps the reference axis to the extent above."
-                            )
+                            measured_unit = interrupt.get("measured_length_unit")
+                            if measured_unit:
+                                st.caption(
+                                    f"STEP dimensions in {measured_unit} · {sizes}. "
+                                    "If you change units, enter the converted extent."
+                                )
+                            else:
+                                st.caption(
+                                    f"Uploaded mesh measures {sizes} in its own units. "
+                                    "Scaling maps the reference axis to the extent above."
+                                )
                         sent = st.form_submit_button("Apply scaling", type="primary")
                     if infer_scale:
                         card.resume_in_place(

@@ -21,11 +21,13 @@ from .runtime_files import (  # noqa: F401
     solve_running, solve_stop_requested,
 )
 from src.cad_wrapper.cadcoder_wrapper.availability import cadcoder_status, settings as cadcoder_settings
+from src.cad_wrapper.cad_common.mesh import face_labels_path
 from src.cad_wrapper.text2cad_wrapper.availability import text2cad_status, settings as text2cad_settings
 from src.hunyuan3d_wrapper.availability import (
     hunyuan3d_status, sdxl_status, settings as hunyuan3d_settings, texture_status,
 )
 from src.partfield_wrapper.availability import partfield_status, settings as partfield_settings
+from src.partfield_wrapper.availability import conda_interpreter
 
 
 # The text-to-CAD generators, each in its own environment with its own worker:
@@ -474,6 +476,10 @@ class ToolMonitor:
         def outputs(*fields):
             return lambda a: [Path(a[field]) for field in fields]
 
+        def step_outputs(a):
+            surface = Path(a["output"])
+            return [surface, face_labels_path(surface), surface.with_suffix(".glb.json")]
+
         def segment_command(a):
             _required(a, "surface", "output_npz", "output_json", "output_glb", "clusters")
             if a.get("method", "shape_diameter") == "partfield":
@@ -583,8 +589,10 @@ class ToolMonitor:
             SDXL_DRAW_TOOL, True, 900, sdxl_draw_command, outputs("output", "output_raw"))
         self.registry.update({
             "stage_asset": ToolSpec("stage_asset", False, 120, wf("stage-asset", ("source", "output")), outputs("output")),
+            "import_step": ToolSpec("import_step", False, 120,
+                                    wf("import-step", ("source", "output")), step_outputs),
             "inspect_surface": ToolSpec("inspect_surface", False, 120, wf("inspect-surface", ("surface", "output")), outputs("output")),
-            "scale_surface": ToolSpec("scale_surface", False, 120, wf("scale-surface", ("surface", "output", "axis", "extent", "units", "octree_depth")), outputs("output")),
+            "scale_surface": ToolSpec("scale_surface", False, 120, wf("scale-surface", ("surface", "output", "axis", "extent", "units", "octree_depth"), optional=("extent_mode",)), outputs("output")),
             "render_surface": ToolSpec("render_surface", False, 180, wf("render-surface", ("surface", "output")), outputs("output")),
             "plain_colour_surface": ToolSpec("plain_colour_surface", False, 120, wf("plain-colour-surface", ("surface", "rgb", "output"), optional=("segments_npz", "segments_json", "part_rgb")), outputs("output")),
             "segment_surface": ToolSpec("segment_surface", True, 1800, segment_command, outputs("output_npz", "output_json", "output_glb")),
@@ -642,7 +650,17 @@ class ToolMonitor:
         is_hunyuan3d = name in (HUNYUAN3D_TOOL, HUNYUAN3D_PAINT_TOOL)
         is_sdxl = name == SDXL_DRAW_TOOL
         is_vomp = name == "infer_material_field"
-        if is_sdxl:
+        if name == "import_step":
+            step_env = os.environ.get("STEP_IMPORT_CONDA_ENV") or cadcoder_settings()[0]
+            interpreter = conda_interpreter(step_env)
+            if interpreter is None:
+                raise ToolRejected(
+                    f"STEP import needs a conda environment with CadQuery and trimesh. "
+                    f"Environment {step_env!r} was not found. Set STEP_IMPORT_CONDA_ENV "
+                    "to an installed environment to use for STEP uploads."
+                )
+            launcher = [str(interpreter)]
+        elif is_sdxl:
             status = sdxl_status()
             if not status.ready or not status.interpreter:
                 raise ToolRejected(f"SDXL is not available: {status.summary}")

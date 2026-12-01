@@ -10,7 +10,7 @@ the segmentation, and your judgement of the preview.
 |---|---|---|
 | `partfield` (default when ready) | exactly `num_clusters` parts, which need not be connected (separate members of one kind can be one part), about 10 s warm | `num_clusters` (2–20, default 5) |
 | `shape_diameter` | *connected* pieces of each thickness cluster (5 clusters gave 10–21 segments, slivers included), each with its thickness (`thickness_leaves` in `python3 -u src/agents_wrapper/fem_workflow/operator_skill/scripts/inspect_session.py summary`, warned under 3 leaves) | defaults are fine |
-| `cad_faces` (default for a CAD-generated body) | one segment per B-rep face, typed `plane` or `cylinder`: each hole is its own segment | none |
+| `cad_faces` (default for imported STEP or CAD-generated bodies with face labels) | one segment per B-rep face, with its surface type such as `plane` or `cylinder` | none |
 
 - **The vision call names the segments** (`segment_description`); the names are often wrong
   (known_issues.md #4). Check each segment you rely on by its centroid, bounds and dominant

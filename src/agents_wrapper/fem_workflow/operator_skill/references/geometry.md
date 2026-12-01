@@ -111,8 +111,14 @@ repaint only when the body itself shows the defect, never on the numbers alone.
 `{"unit_system":"SI (m-kg-s)","up_axis":"y","physical_extent":<m>,"scale_description":"<what the size is>"}`
 - **`up_axis` is the axis the extent is measured along**, not an orientation. For an upload the
   card pre-fills z and the file's own z extent: accept it only if the file is at its real size.
+- Upload `.step` or `.stp` with `geometry.asset_kind` set to `"surface"`. STEP dimensions are
+  read in millimetres, and the scale card defaults to `SI-mm (mm-tonne-s)`. Set
+  `scale.unit_system` to the requested solve units and convert the measured extent along the
+  chosen axis before setting `scale.physical_extent` (divide mm by 25.4 for inches or by 1000
+  for metres). Express loads and materials in the same unit system.
 - The scale is uniform, puts the minimum corner at the origin, and snaps to the octree lattice
-  (about 1 %). CAD-Coder's output size is set here; the geometry stop's extents are the check.
+  (about 1 %). STEP uploads use the exact reference extent. CAD-Coder's output size is set here;
+  the geometry stop's extents are the check.
 - Real sizes only, reasoned in the brief; `infer_scale` is a check, never the source.
 
 ## What the generator does (keyed by what the geometry stop shows)
