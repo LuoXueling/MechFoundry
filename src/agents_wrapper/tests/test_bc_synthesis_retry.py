@@ -167,3 +167,35 @@ def test_a_reply_cut_off_again_says_the_request_is_too_long(tmp_path):
     assert len(agent.budgets) == 2 and agent.budgets[-1] - HEADROOM <= specialists_module.MAX_OUTPUT_TOKENS
     log = [json.loads(line) for line in (tmp_path / "api_log.jsonl").read_text().splitlines()]
     assert "too long for one reply" in log[-1]["error"]
+
+
+def test_a_large_cad_legend_gets_room_for_all_the_face_labels(tmp_path):
+    from src.agents_wrapper import APIResponseError
+
+    class VisionAgent:
+        model = "deepseek-flash"
+
+        def generate_structured(self, prompt, **kwargs):
+            payload = json.loads(prompt)
+            budget = kwargs["max_output_tokens"]
+            if budget < 650 or payload["word_limit"] < 400:
+                cut = GenerationResponse('{"description":"0: corner rim;', TokenUsage(
+                    10, budget, 10 + budget), finish_reason="length")
+                raise APIResponseError("cut off", raw_text=cut.text, response=cut)
+            labels = "; ".join(f"{face}: corner hole side wall" for face in payload["legend"])
+            return {"description": labels}, GenerationResponse("", TokenUsage(10, 650, 660))
+
+    agent = VisionAgent()
+    calls = _calls(tmp_path, agent)
+    calls.provider = "deepseek"
+    calls.vision_agent = agent
+    calls.requested = calls.overview = ""
+    calls.receipts = []
+    calls._preview = lambda image, max_size: image
+    image = tmp_path / "segments.png"
+    image.write_bytes(b"test image")
+    legend = {str(face): "CAD face" for face in range(80)}
+
+    description = calls.describe_image("bc_synthesis", image, legend)
+    assert description.count(";") == 79
+    assert description.endswith("79: corner hole side wall")
