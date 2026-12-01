@@ -651,7 +651,7 @@ class ToolMonitor:
         is_sdxl = name == SDXL_DRAW_TOOL
         is_vomp = name == "infer_material_field"
         if name == "import_step":
-            step_env = os.environ.get("STEP_IMPORT_CONDA_ENV") or cadcoder_settings()[0]
+            step_env = os.environ.get("STEP_IMPORT_CONDA_ENV") or "mechfoundry-agents"
             interpreter = conda_interpreter(step_env)
             if interpreter is None:
                 raise ToolRejected(

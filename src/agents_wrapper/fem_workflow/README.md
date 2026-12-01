@@ -155,8 +155,8 @@ questions, for example:
   path with `"asset_kind": "surface"` in the CLI. The importer keeps the solid
   bodies, tessellates them in millimetres, and saves one label per CAD face.
   The scaling card defaults to millimetres, and **CAD faces** is selected by
-  default for boundary-condition segmentation. STEP import uses the CAD-Coder
-  conda environment by default, without loading its model. To use a separate
+  default for boundary-condition segmentation. STEP import uses CadQuery in
+  `mechfoundry-agents` by default. To use a separate
   environment, install CadQuery and trimesh there and set
   `STEP_IMPORT_CONDA_ENV` to its name.
 - A session folder can be copied or moved and resumed where it now is: its recorded

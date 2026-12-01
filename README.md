@@ -201,6 +201,7 @@ python -m pip install \
   "pydantic>=2.7,<3" \
   "streamlit>=1.40,<2" \
   "streamlit-drawable-canvas>=0.13,<1" \
+  "cadquery==2.6.1" \
   "trimesh>=4,<6" \
   "scipy>=1.14,<2" \
   "pytest>=8,<10" \
@@ -209,6 +210,11 @@ python -m pip install \
 
 `huggingface_hub` provides the `hf` command that the optional models' weight downloads
 below use (huggingface_hub 0.34 introduced it).
+
+STEP uploads (`.step` or `.stp`) use CadQuery and its Open CASCADE bindings in
+`mechfoundry-agents`. The importer runs on the CPU and preserves CAD faces for
+boundary-condition selection. To add STEP support to an existing installation,
+run `conda run -n mechfoundry-agents python -m pip install "cadquery==2.6.1"`.
 
 Set an API key for each provider you use (DeepSeek is the default), then
 reactivate the environment. Do not commit keys.
