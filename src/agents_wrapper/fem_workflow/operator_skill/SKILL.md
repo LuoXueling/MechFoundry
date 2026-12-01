@@ -44,8 +44,8 @@ sections in `operator/shown.json` your next decision needs.
 5. **GPU steps run on an idle GPU.** The runner picks one and waits; a `waiting_for_idle_gpu`
    line on stderr needs nothing from you. `--gpu N` or `--allow-busy-gpu` only when the user
    allowed it.
-6. **Keep the defaults** (PartField, depth 7, mixed precision, a forward solve); change one field
-   at a time, for a reason the brief states.
+6. **Keep the defaults** (CAD faces when available, otherwise PartField when ready, depth 7,
+   mixed precision, a forward solve). Change one field at a time for a reason the brief states.
 7. **Report what happened**, with the pictures and the numbers: a decided value is called
    decided, a caveat is stated, a failure is a failure.
 
@@ -84,7 +84,7 @@ The plan skeleton (objectives §4), the brief in JSON:
 {"geometry": {"description": "<from §3.4>", "generation_settings": {"seed": 0}},  // + generator, revise_prompt, draw, image_seed, drawing_crop, asset_path, asset_kind
  "geometry_routes": ["triposg_text", "drawing", "hunyuan3d"],  // generated routes first, built last (§3.4)
  "texture": {"texture_prompt": "<colour> <material>", "texture_seed": 0},  // optional: one mid or light colour, ≤ 8 words (plan.md)
- "segmentation": {"method": "partfield", "num_clusters": 5}, "region_revisions": {},  // when needed
+ "segmentation": {"method": "partfield", "num_clusters": 5}, "region_revisions": {},  // use "cad_faces" when the card offers it
  "scale": {"unit_system": "SI (m-kg-s)", "up_axis": "<y or longest>", "physical_extent": <metres>},
  "regions": "Fix <each held contact, as §3.3>. Apply a traction in <direction> on <each load face, as §3.3>.",
  "values": {"dirichlet_values": {"<support region>": {"components": [<held>], "value": 0.0}},

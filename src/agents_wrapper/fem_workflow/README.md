@@ -151,6 +151,14 @@ questions, for example:
 - An STL upload is welded into a GLB when it is staged, since STL keeps no shared
   vertices; GLB, OBJ and PLY are staged as they are (the viewer draws a GLB preview
   of an OBJ or PLY).
+- Upload a STEP solid (`.step` or `.stp`) in the geometry card, or pass its
+  path with `"asset_kind": "surface"` in the CLI. The importer keeps the solid
+  bodies, tessellates them in millimetres, and saves one label per CAD face.
+  The scaling card defaults to millimetres, and **CAD faces** is selected by
+  default for boundary-condition segmentation. STEP import uses CadQuery in
+  `mechfoundry-agents` by default. To use a separate
+  environment, install CadQuery and trimesh there and set
+  `STEP_IMPORT_CONDA_ENV` to its name.
 - A session folder can be copied or moved and resumed where it now is: its recorded
   paths are rebased onto the folder it is opened from.
 

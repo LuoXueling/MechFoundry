@@ -201,6 +201,7 @@ python -m pip install \
   "pydantic>=2.7,<3" \
   "streamlit>=1.40,<2" \
   "streamlit-drawable-canvas>=0.13,<1" \
+  "cadquery==2.6.1" \
   "trimesh>=4,<6" \
   "scipy>=1.14,<2" \
   "pytest>=8,<10" \

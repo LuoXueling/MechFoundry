@@ -7000,7 +7000,8 @@ def test_ui_offers_cad_faces_first_only_when_the_surface_has_them():
     )
 
 
-def test_a_text2cad_part_is_segmented_by_its_own_faces_by_default(monkeypatch, tmp_path):
+@pytest.mark.parametrize("from_step", [False, True])
+def test_a_cad_part_is_segmented_by_its_own_faces_by_default(monkeypatch, tmp_path, from_step):
     pytest.importorskip("langgraph")
 
     from langgraph.checkpoint.memory import MemorySaver
@@ -7019,6 +7020,17 @@ def test_a_text2cad_part_is_segmented_by_its_own_faces_by_default(monkeypatch, t
             calls.append((name, arguments))
             if name == "generate_text2cad_text_surface":
                 _cad_box_surface(tmp_path)
+            elif name == "import_step":
+                output = Path(arguments["output"])
+                original = output.with_suffix(".glb.faces.npz")
+                generated, _ = _cad_box_surface(tmp_path)
+                generated.rename(output)
+                generated.with_suffix(".glb.faces.npz").rename(original)
+                output.with_suffix(".glb.json").write_text(json.dumps({
+                    "source_name": Path(arguments["source"]).name, "sha256": "stub",
+                }))
+            elif name == "inspect_surface":
+                Path(arguments["output"]).write_text('{"extents": [25, 20, 15]}')
             elif name == "segment_surface":
                 Path(arguments["output_npz"]).parent.mkdir(parents=True, exist_ok=True)
                 for key in ("output_npz", "output_glb"):
@@ -7052,9 +7064,18 @@ def test_a_text2cad_part_is_segmented_by_its_own_faces_by_default(monkeypatch, t
     graph = graph_module.build_graph().compile(checkpointer=MemorySaver())
     config = {"configurable": {"thread_id": "f"}}
     graph.invoke({"workflow": workflow.model_dump(mode="json")}, config=config)
-    physics = graph.invoke(Command(resume={"description": "a block", "generator": "text2cad"}),
-                           config=config)["__interrupt__"][0].value
+    if from_step:
+        source = tmp_path / "block.STP"
+        source.touch()
+        geometry = {"asset_kind": "surface", "asset_path": str(source)}
+    else:
+        geometry = {"description": "a block", "generator": "text2cad"}
+    physics = graph.invoke(Command(resume=geometry), config=config)["__interrupt__"][0].value
     assert physics["kind"] == "geometry_physics" and physics["cad_faces"] is True
+    if from_step:
+        assert physics["measured_length_unit"] == "mm"
+        assert physics["unit_system"] == "SI-mm (mm-tonne-s)"
+        assert physics["physical_extent"] == 15
     card = graph.invoke(Command(resume={
         "up_axis": "z", "physical_extent": 0.2, "unit_system": "SI (m-kg-s)",
     }), config=config)["__interrupt__"][0].value
@@ -7064,7 +7085,11 @@ def test_a_text2cad_part_is_segmented_by_its_own_faces_by_default(monkeypatch, t
                                  "segmentation": card["segmentation"]}), config=config)
     segment = next(arguments for name, arguments in calls if name == "segment_surface")
     assert segment["method"] == "cad_faces"
-    assert segment["cad_faces"] == str(tmp_path / "geometry" / "generated.glb.faces.npz")
+    surface = "original.glb" if from_step else "generated.glb"
+    assert segment["cad_faces"] == str(tmp_path / "geometry" / f"{surface}.faces.npz")
+    if from_step:
+        scale = next(arguments for name, arguments in calls if name == "scale_surface")
+        assert scale["extent_mode"] == "exact"
 
 
 @pytest.mark.parametrize("generator, expected", [

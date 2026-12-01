@@ -121,6 +121,19 @@ def stage_asset(args) -> list[str]:
     return [str(target), str(metadata)]
 
 
+def import_step(args) -> list[str]:
+    from src.cad_wrapper.cad_common.step import import_step_surface
+
+    source, target = args.source.resolve(), args.output.resolve()
+    labels = import_step_surface(source, target)
+    metadata = target.with_suffix(target.suffix + ".json")
+    _write_json(metadata, {
+        "source_name": source.name, "path": str(target),
+        "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+    })
+    return [str(target), str(labels), str(metadata)]
+
+
 def inspect_surface(args) -> list[str]:
     mesh = _mesh(args.surface)
     components = mesh.split(only_watertight=False)
@@ -161,8 +174,12 @@ def scale_surface(args) -> list[str]:
         [round(float(value) / h_norm) * h_norm for value in geo_min], dtype=float
     )
     axis_idx = {"x": 0, "y": 1, "z": 2}[args.axis.lower()]
-    geo_max_ref = round(float(geo_max[axis_idx]) / h_norm) * h_norm
-    scale = float(args.extent) / (geo_max_ref - geo_min_np[axis_idx])
+    if getattr(args, "extent_mode", "snapped") == "exact":
+        reference_extent = geo_max[axis_idx] - geo_min[axis_idx]
+    else:
+        geo_max_ref = round(float(geo_max[axis_idx]) / h_norm) * h_norm
+        reference_extent = geo_max_ref - geo_min_np[axis_idx]
+    scale = float(args.extent) / reference_extent
     # Pre-snap cube centre.  Centre it on the geometry rather than on the source
     # frame's origin, on the same lattice as geo_min_np, so the cube covers the
     # part whatever its placement.  run_forward's clip bbox re-snaps this to the
@@ -1696,8 +1713,12 @@ def parser():
     root = argparse.ArgumentParser()
     sub = root.add_subparsers(dest="command", required=True)
     p = sub.add_parser("stage-asset"); p.add_argument("--source", type=Path, required=True); p.add_argument("--output", type=Path, required=True); p.set_defaults(func=stage_asset)
+    p = sub.add_parser("import-step")
+    p.add_argument("--source", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.set_defaults(func=import_step)
     p = sub.add_parser("inspect-surface"); p.add_argument("--surface", type=Path, required=True); p.add_argument("--output", type=Path, required=True); p.set_defaults(func=inspect_surface)
-    p = sub.add_parser("scale-surface"); p.add_argument("--surface", type=Path, required=True); p.add_argument("--output", type=Path, required=True); p.add_argument("--axis", choices="xyz", required=True); p.add_argument("--extent", type=float, required=True); p.add_argument("--units", required=True); p.add_argument("--octree-depth", type=int, default=7); p.add_argument("--cube-pad", type=float, default=OCTREE_CUBE_PAD); p.set_defaults(func=scale_surface)
+    p = sub.add_parser("scale-surface"); p.add_argument("--surface", type=Path, required=True); p.add_argument("--output", type=Path, required=True); p.add_argument("--axis", choices="xyz", required=True); p.add_argument("--extent", type=float, required=True); p.add_argument("--units", required=True); p.add_argument("--octree-depth", type=int, default=7); p.add_argument("--cube-pad", type=float, default=OCTREE_CUBE_PAD); p.add_argument("--extent-mode", choices=("snapped", "exact"), default="snapped"); p.set_defaults(func=scale_surface)
     p = sub.add_parser("render-surface"); p.add_argument("--surface", type=Path, required=True); p.add_argument("--output", type=Path, required=True); p.set_defaults(func=render_surface)
     p = sub.add_parser("plain-colour-surface"); p.add_argument("--surface", type=Path, required=True); p.add_argument("--rgb", required=True); p.add_argument("--output", type=Path, required=True); p.add_argument("--segments-npz", type=Path); p.add_argument("--segments-json", type=Path); p.add_argument("--part-rgb"); p.set_defaults(func=plain_colour_surface)
     p = sub.add_parser("segment-surface"); p.add_argument("--method", choices=("shape_diameter", "cad_faces"), default="shape_diameter"); p.add_argument("--cad-faces", type=Path); p.add_argument("--surface", type=Path, required=True); p.add_argument("--output-npz", type=Path, required=True); p.add_argument("--output-json", type=Path, required=True); p.add_argument("--output-glb", type=Path, required=True); p.add_argument("--clusters", type=int, default=5); p.add_argument("--rays", type=int, default=25); p.add_argument("--smoothing", type=float, default=0.25); p.add_argument("--cone-angle-deg", type=float, default=120.0); p.set_defaults(func=segment_surface)
