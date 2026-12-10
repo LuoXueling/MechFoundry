@@ -903,38 +903,62 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         _npt = float(self.params.get("nitsche_phi_threshold", _pf))
         _B = tuple(self.params.get("B", (0.0,) * self.dim))
         self._nitsche_stress_B = _B  # baked into the integrand; read by fast_assembly
-        self._boundary_stress_integrand = self._make_nitsche_stress(
-            self.dim,
-            _B,
-            scalar_dtype=_sd,
-            phi_floor=_pf,
-            correction=False,
-            symmetry_sign=_sym_sign,
-            sharp_volumetric=_sharp_vol,
-            nitsche_phi_threshold=_npt,
-            spatial_material=self._has_spatial_material,
-            acceleration=tuple(self.params.get("material_acceleration", (0.0,) * self.dim)),
-        )
-        self._boundary_tangent_integrand = self._make_nitsche_tangent(
-            self.dim,
-            scalar_dtype=_sd,
-            phi_floor=_pf,
-            correction=False,
-            symmetry_sign=_sym_sign,
-            sharp_volumetric=_sharp_vol,
-            nitsche_phi_threshold=_npt,
-            spatial_material=self._has_spatial_material,
-        )
-        self._hidden_phi_body_force_integrand = (
-            self._make_hidden_phi_body_force_integrand(
+        # The integrands depend only on these options, not on the mesh.  They
+        # are kept across mesh rebuilds: a new integrand object has an empty
+        # kernel cache, and Warp re-hashes every kernel generated from it
+        # (about 0.2-0.3 s per rebuild, measured on AdaptiveBody re-cuts, I4)
+        # even when the compiled module is found on disk.
+        _acc = tuple(self.params.get("material_acceleration", (0.0,) * self.dim))
+        _ikey = (self.dim, _B, _sd, _pf, _sym_sign, _sharp_vol, _npt,
+                 bool(self._has_spatial_material), _acc)
+        _icache = getattr(self, "_nitsche_integrand_cache", None)
+        if _icache is not None and _icache[0] == _ikey:
+            (
+                self._boundary_stress_integrand,
+                self._boundary_tangent_integrand,
+                self._hidden_phi_body_force_integrand,
+            ) = _icache[1]
+        else:
+            self._boundary_stress_integrand = self._make_nitsche_stress(
                 self.dim,
                 _B,
                 scalar_dtype=_sd,
                 phi_floor=_pf,
+                correction=False,
+                symmetry_sign=_sym_sign,
+                sharp_volumetric=_sharp_vol,
+                nitsche_phi_threshold=_npt,
                 spatial_material=self._has_spatial_material,
                 acceleration=tuple(self.params.get("material_acceleration", (0.0,) * self.dim)),
             )
-        )
+            self._boundary_tangent_integrand = self._make_nitsche_tangent(
+                self.dim,
+                scalar_dtype=_sd,
+                phi_floor=_pf,
+                correction=False,
+                symmetry_sign=_sym_sign,
+                sharp_volumetric=_sharp_vol,
+                nitsche_phi_threshold=_npt,
+                spatial_material=self._has_spatial_material,
+            )
+            self._hidden_phi_body_force_integrand = (
+                self._make_hidden_phi_body_force_integrand(
+                    self.dim,
+                    _B,
+                    scalar_dtype=_sd,
+                    phi_floor=_pf,
+                    spatial_material=self._has_spatial_material,
+                    acceleration=tuple(self.params.get("material_acceleration", (0.0,) * self.dim)),
+                )
+            )
+            self._nitsche_integrand_cache = (
+                _ikey,
+                (
+                    self._boundary_stress_integrand,
+                    self._boundary_tangent_integrand,
+                    self._hidden_phi_body_force_integrand,
+                ),
+            )
         # --- Build standard quadrature ---
         self._build_standard_quadrature()
         # --- Pre-compute QP fields ---
