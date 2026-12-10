@@ -51,7 +51,7 @@ from .utils import (
     _axpy_f32,
 )
 from .default_config import params
-from . import profiling as _prof
+from . import diagnostics as _prof
 from .vtu_writer import (
     VTUWriter,
     extract_mesh_info_from_warp,
@@ -364,7 +364,7 @@ class AbstractField:
             # AMGX.  A capability check, not a user option.
             mc["cg_backend"] = "amgx"
         if mc["solver_type"] == "matrix_free_cg":
-            from .solver_guards import matrix_free_guard
+            from .diagnostics import matrix_free_guard
 
             matrix_free_guard(self)
 
@@ -435,14 +435,14 @@ class AbstractField:
         self._step_cache = {}
 
     def _gmg_cache(self):
-        """The per-mesh GMG cache (``gmg_backend``), created on first use."""
+        """The per-mesh GMG cache (``gmg.make_cache``), created on first use."""
         mc = self._mesh_cache
         cache = mc.get("gmg_cache")
         if cache is None:
-            from . import gmg_backend
+            from . import gmg
             from .jax_amg_solver import resolve_amgx_backend
 
-            cache = gmg_backend.make_cache(self)
+            cache = gmg.make_cache(self)
             fb = cache["fallback"]
             if fb in {"amgx", "jaxamg"} and resolve_amgx_backend(fb) == "jaxamg":
                 cache["fallback_cache"] = mc["jaxamg_solve_cache"]
@@ -877,7 +877,7 @@ class AbstractField:
         mesh is reused for every load and time step instead of being
         allocated again by each step().
         """
-        from .newton_kernels import scale_bc_values
+        from .fast_assembly import scale_bc_values
 
         full = self._bc_values_full
         out = self.bc_values_f32
@@ -1304,8 +1304,9 @@ class AbstractField:
             # Gauss-Newton (no d2P term, SPD) on each load step's first update
             # and on a redo, the exact Hessian otherwise -- always on the
             # converged (tape) pass, whose K the adjoint reuses.  Read by
-            # NitscheNeoHookean._add_to_tangent; core/nitsche_energy.md has
-            # the evidence and why the exact tangent alone fails.
+            # NitscheNeoHookean._add_to_tangent; the energy section of the
+            # nitsche_rules docstring has the evidence and why the exact
+            # tangent alone fails (indefinite at a Dirichlet gap of order h).
             self._tangent_skip_d2P = (not step_converged) and (
                 iteration == 0 or _redo_gauss_newton
             )
@@ -1568,17 +1569,17 @@ class AbstractField:
                 )
                 _prof.stop(_ptok)
                 if self.params.get("debug_dump_linear_system", False):
-                    from .debug_dump import dump_linear_system
+                    from .diagnostics import dump_linear_system
 
                     dump_linear_system(self, K, b, iteration, tape_pass=step_converged)
 
                 if mc["cg_backend"] == "gmg" and not step_converged:
                     # New tangent values for the multigrid hierarchy.  The tape
                     # pass defers this to the adjoint solve (if one happens).
-                    from . import gmg_backend
+                    from . import gmg
 
                     _ptok = _prof.start("gmg_update")
-                    gmg_backend.update(self._gmg_cache(), K)
+                    gmg.update(self._gmg_cache(), K)
                     _prof.stop(_ptok)
 
                 if not step_converged:
@@ -1675,9 +1676,9 @@ class AbstractField:
                             _adj_gmg.get("adjoint_values_of") is None
                             or _adj_gmg.get("values_of") != _adj_gmg["adjoint_values_of"]
                         ):
-                            from . import gmg_backend
+                            from . import gmg
 
-                            gmg_backend.update(_adj_gmg, _adj_K)
+                            gmg.update(_adj_gmg, _adj_K)
                             _adj_gmg["adjoint_values_of"] = _adj_gmg.get("values_of")
                         return solve_linear_system(
                             _adj_K,
@@ -1796,7 +1797,7 @@ class AbstractField:
             # indefinite there.  A failed solve, a NaN update or a line search
             # that cannot reduce its merit (below) also count as rejection.
             if _can_redo and self._residual_is_energy_gradient():
-                from .newton_kernels import masked_dot
+                from .fast_assembly import masked_dot
 
                 if not masked_dot(
                     b, mc["du_update"], self.free_mask_wp, self.device,
@@ -3300,7 +3301,7 @@ class OctreeField(AbstractField):
                 )
             _inv_mode = self.params.get("check_octree_invariants", "warn")
             if str(_inv_mode).lower() != "off":
-                from .octree_invariants import check_field_mesh
+                from .octree_cut import check_field_mesh
 
                 check_field_mesh(self, edge_h, face_h, elements_t, nodes_t, _inv_mode)
 

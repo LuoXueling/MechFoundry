@@ -1,7 +1,7 @@
 """cg_backend_assembled="gmg" in the Newton loop and the adjoint (stage C5b).
 
 CPU only (Warp "cpu" device, double precision), on the diffuse-Nitsche sphere
-of ``test_nitsche_energy.py`` at depth 4, trimmed and untrimmed:
+of ``test_nitsche_rules_energy.py`` at depth 4, trimmed and untrimmed:
 
 * the forward solution equals the native-CG solution, GMG actually ran and
   did not fall back;
@@ -10,7 +10,7 @@ of ``test_nitsche_energy.py`` at depth 4, trimmed and untrimmed:
 
 Run with:
     conda activate mechfoundry-warp117 && cd src/warp_wrapper
-    CUDA_VISIBLE_DEVICES="" pytest tests/test_gmg_backend.py -v
+    CUDA_VISIBLE_DEVICES="" pytest tests/test_gmg_field.py -v
 """
 
 import sys
@@ -25,7 +25,7 @@ WRAPPER_ROOT = Path(__file__).resolve().parent.parent
 if str(WRAPPER_ROOT) not in sys.path:
     sys.path.insert(0, str(WRAPPER_ROOT))
 
-from tests.test_nitsche_energy import _field  # noqa: E402
+from tests.test_nitsche_rules_energy import _field  # noqa: E402
 
 wp.init()
 

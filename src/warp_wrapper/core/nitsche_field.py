@@ -15,9 +15,9 @@ import warp as wp
 import warp.fem as fem
 from warp.fem import Coords
 import torch
-from . import nitsche_fixes as _nf
+from . import nitsche_rules as _nf
 from .abstract_field import OctreeField
-from . import profiling as _prof
+from . import diagnostics as _prof
 from .neoHookean import NeoHookean
 from .utils import (
     identify_boundary_nodes,
@@ -401,7 +401,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         so Newton converges only linearly).  step() switches it per Newton
         iteration (hybrid rule, C9).  The block is evaluated only at
         Dirichlet-active points and costs 1-4% of the Nitsche tangent
-        (nitsche_energy.md, section 4.2).
+        (the energy section of the nitsche_rules docstring).
         """
         _neg_two_thirds = scalar_dtype(-2.0 / 3.0)
         _one_third = scalar_dtype(1.0 / 3.0)
@@ -690,7 +690,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             sampled_inside: True when ``geometric_func`` samples the SDF inside
                 elements (sub-cell quadrature).  Elements whose smallest corner
                 SDF is below ``T + m_e`` are then kept as well, with the margin
-                ``m_e = L diag_e / 2`` (``nitsche_fixes.trim_keep_mask``).
+                ``m_e = L diag_e / 2`` (``nitsche_rules.trim_keep_mask``).
             log: optional logger for the Lipschitz estimate.
         """
         sdf_key = "sdf" if "sdf" in octree_mesh else "node_sdf"
@@ -1145,7 +1145,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         # phase-field transition zone (phi neither ~0 nor ~1).
         # Where geometric_func samples the SDF inside elements (sub-cells), the
         # corner values no longer bound the integrand, so detection adds the
-        # margin m_e = L diag_e / 2 (see nitsche_fixes.detect_boundary).
+        # margin m_e = L diag_e / 2 (see nitsche_rules.detect_boundary).
         elem_node_phi = phi_nodal[elements_t.long()]  # (n_elems, 8)
         elem_node_sdf = self._sdf_nodal[elements_t.long()]  # (n_elems, 8)
         margin_e = None
@@ -1434,11 +1434,11 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         refined_h = bnd_h[refined_bidx]  # (n_refined,) element edge
 
         # --- Sub-cells, with sub-node SDF values shared by lattice key ---
-        # nitsche_fixes.build_subcells replaces the dense (2^R+1)^3 cache per
+        # nitsche_rules.build_subcells replaces the dense (2^R+1)^3 cache per
         # element (n_refined x 35 937 floats at R = 5) and processes elements
         # in bounded batches; the cells, their order within each element and
         # the per-element sub-nodes are the same as the old loop produced.
-        from .octree_keys import cast_query_points
+        from .octree_cut import cast_query_points
 
         def _query(phys_pts):
             with torch.no_grad():
@@ -1607,7 +1607,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         else:
             use_chunks = (len(unique_buckets) > 1) and (flat_buffer_bytes > budget)
         # Every fem.integrate call must keep Warp's int32 byte strides valid
-        # (nitsche_fixes.max_qp_per_dispatch); a flat layout above the cap is
+        # (nitsche_rules.max_qp_per_dispatch); a flat layout above the cap is
         # chunked, and _build_qp_arrays_chunked splits large buckets.
         if n_boundary * max_qpc > self._nitsche_chunk_qp_cap():
             use_chunks = True
@@ -2968,7 +2968,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
         The eigenvalue path forms, per boundary element, the LHS (T^T T) and
         the regularized RHS (B^T C B) 24x24 matrices and takes their largest
-        generalized eigenvalue, in one Warp kernel (``nitsche_beta``).  It
+        generalized eigenvalue, in one Warp kernel (``nitsche_rules``).  It
         follows ``use_mixed_precision``; elements that fail in f32 are retried
         in f64 before falling back to the heuristic value.
 
@@ -3152,7 +3152,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             self._beta_qp = beta_qp
 
     def _eigenvalue_beta_kernel(self, scalar, reg_floor, mu, lambda_eff, only=None):
-        """Largest generalized eigenvalue per boundary element (``nitsche_beta``).
+        """Largest generalized eigenvalue per boundary element (``nitsche_rules``).
 
         One thread per boundary element forms the 24x24 LHS (squared traction)
         and RHS (regularized stiffness) from the element's QP data and computes
@@ -3161,7 +3161,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         negative or not finite.  ``only``: optional ``(n_boundary,)`` bool mask
         of the elements to compute.
         """
-        from .nitsche_beta import beta_kernel
+        from .nitsche_rules import beta_kernel
 
         kernel = beta_kernel(scalar)
         device = self.device
@@ -3396,7 +3396,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
     def _residual_is_energy_gradient(self):
         # Symmetric Nitsche (beta does not depend on u): R = dPi/du
-        # (nitsche_energy.md).
+        # (the energy section of the nitsche_rules docstring).
         return self.params.get("_symmetry_sign_mode", "default") == "default"
 
     @_prof.timed("nitsche_tangent")
@@ -3407,7 +3407,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         (``_tangent_skip_d2P``, the hybrid rule of C9: the Gauss-Newton
         tangent on a load step's first update and on a redo, the exact one
         otherwise); outside step() it is the exact tangent.  ``False`` makes
-        K the exact Hessian of ``nitsche_energy.total_energy``; ``True``
+        K the exact Hessian of ``nitsche_rules.total_energy``; ``True``
         drops the gap-weighted d2P block (Gauss-Newton, SPD for beta >=
         beta_min).
         """

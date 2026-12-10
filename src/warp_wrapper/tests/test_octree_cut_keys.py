@@ -1,8 +1,8 @@
-"""Unit tests for core/octree_keys.py (stage C1a). CPU only, fast.
+"""Unit tests for the lattice keys of core/octree_cut.py (stage C1a). CPU only, fast.
 
 Run with:
     conda activate mechfoundry-warp117
-    cd src/warp_wrapper && CUDA_VISIBLE_DEVICES="" python -m pytest tests/test_octree_keys.py -q
+    cd src/warp_wrapper && CUDA_VISIBLE_DEVICES="" python -m pytest tests/test_octree_cut_keys.py -q
 """
 
 import sys
@@ -15,11 +15,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.octree_keys import (  # noqa: E402
+from core.octree_cut import (  # noqa: E402
     MAX_DEPTH,
     LatticeFrame,
     SortedKeySet,
-    check_hanging_invariants,
+    check_hanging_tables,
     key_to_ijk,
     keys_from_positions,
     morton_decode,
@@ -132,17 +132,17 @@ def test_lattice_frame_positions_and_keys():
         keys_from_positions(torch.tensor([[1.125, 0.0, 0.0]]), fr)  # outside the cube
 
 
-def test_check_hanging_invariants():
+def test_check_hanging_tables():
     eh = torch.tensor([[10, 1, 2], [11, 2, 3]])
     fh = torch.tensor([[12, 1, 2, 3, 4]])
-    rep = check_hanging_invariants(eh, fh)
+    rep = check_hanging_tables(eh, fh)
     assert rep.ok and rep.n_edge_rows == 2 and rep.n_face_rows == 1
     # master 11 is also a slave
-    bad = check_hanging_invariants(eh, torch.tensor([[12, 1, 2, 3, 11]]))
+    bad = check_hanging_tables(eh, torch.tensor([[12, 1, 2, 3, 11]]))
     assert not bad.ok and bad.master_is_slave.tolist() == [11]
     with pytest.raises(ValueError):
         bad.raise_if_failed()
     # slave with two rows, slave in both tables
-    rep = check_hanging_invariants(torch.tensor([[10, 1, 2], [10, 3, 4]]), torch.tensor([[10, 5, 6, 7, 8]]))
+    rep = check_hanging_tables(torch.tensor([[10, 1, 2], [10, 3, 4]]), torch.tensor([[10, 5, 6, 7, 8]]))
     assert rep.multi_row_slaves.tolist() == [10] and rep.slaves_in_both.tolist() == [10]
-    assert check_hanging_invariants(None, None).ok
+    assert check_hanging_tables(None, None).ok

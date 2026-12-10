@@ -15,7 +15,7 @@ from copy import deepcopy
 import warp as wp
 from warp.sparse import BsrMatrix
 
-from . import profiling as _prof
+from . import diagnostics as _prof
 
 
 # A reused hierarchy that needs this many Krylov iterations has drifted too far

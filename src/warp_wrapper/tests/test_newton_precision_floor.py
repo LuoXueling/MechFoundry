@@ -21,7 +21,7 @@ if str(WRAPPER_ROOT) not in sys.path:
     sys.path.insert(0, str(WRAPPER_ROOT))
 
 from core.abstract_field import AbstractField  # noqa: E402
-from tests.test_nitsche_energy import _field  # noqa: E402
+from tests.test_nitsche_rules_energy import _field  # noqa: E402
 
 wp.init()
 

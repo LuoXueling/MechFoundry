@@ -4,7 +4,7 @@ On a hanging-node OctreeNeoHookean solve (CPU device, native CG so no AMGX):
 * ``profile_phases`` records the Newton phases and leaves u bit-identical;
 * ``debug_dump_linear_system`` writes one .npz per Newton solve whose K and b
   reproduce the solver's Newton update, and leaves u bit-identical;
-* with profiling off, the hooks are inert (no timer exists).
+* with the phase timer off, the hooks are inert (no timer exists).
 """
 
 import sys
@@ -19,7 +19,7 @@ if str(ROOT_DIR) not in sys.path:
 
 import torch  # noqa: E402
 
-from core import profiling  # noqa: E402
+from core import diagnostics  # noqa: E402
 from core.neoHookean import OctreeNeoHookean  # noqa: E402
 from tests import harness  # noqa: E402
 
@@ -59,18 +59,18 @@ def _solve(tmp_path, tag, **extra):
 
 
 @pytest.fixture
-def no_profiling():
-    profiling.disable()
+def no_timer():
+    diagnostics.disable()
     yield
-    profiling.disable()
+    diagnostics.disable()
 
 
-def test_profiling_records_and_changes_nothing(tmp_path, no_profiling):
+def test_phase_timer_records_and_changes_nothing(tmp_path, no_timer):
     _, u_ref = _solve(tmp_path, "ref")
-    assert profiling.get_timer() is None
+    assert diagnostics.get_timer() is None
 
     s, u_prof = _solve(tmp_path, "prof", profile_phases=True)
-    timer = profiling.get_timer()
+    timer = diagnostics.get_timer()
     assert timer is not None
     rep = timer.report()
     for name in ("newton_solve", "residual", "tangent_assembly", "condensation",
@@ -82,7 +82,7 @@ def test_profiling_records_and_changes_nothing(tmp_path, no_profiling):
     assert np.array_equal(u_ref, u_prof)
 
 
-def test_linear_system_dump(tmp_path, no_profiling):
+def test_linear_system_dump(tmp_path, no_timer):
     _, u_ref = _solve(tmp_path, "ref")
     s, u_dump = _solve(tmp_path, "dump", debug_dump_linear_system=True)
     assert np.array_equal(u_ref, u_dump)
@@ -115,7 +115,7 @@ def test_linear_system_dump(tmp_path, no_profiling):
     assert np.linalg.eigvalsh(0.5 * (Kf + Kf.T)).min() > 0.0
 
 
-def test_dump_iteration_filter(tmp_path, no_profiling):
+def test_dump_iteration_filter(tmp_path, no_timer):
     s, _ = _solve(tmp_path, "dump1", debug_dump_linear_system=True,
                   debug_dump_iteration=0)
     files = sorted((Path(s.path) / "linear_systems").glob("sys_*.npz"))

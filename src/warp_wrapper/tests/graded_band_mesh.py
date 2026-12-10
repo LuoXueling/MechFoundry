@@ -115,7 +115,7 @@ def graded_band_mesh(sdf, depth, base_level, band_level, domain_length=2.0,
     Returns ``(octree_dict, cut)``; nodes are float32, the SDF float32.
     """
     from core.octree_cut import leaves_to_mesh
-    from core.octree_keys import LatticeFrame, morton_decode
+    from core.octree_cut import LatticeFrame, morton_decode
 
     frame = LatticeFrame.centered_cube(float(domain_length), int(depth))
     h_fine = float(domain_length) / 2 ** depth

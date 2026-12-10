@@ -87,7 +87,7 @@ def centered_frame_dict(domain_length, depth):
     The cube ``[-L/2, L/2]^3`` with ``2**depth`` cells per side: ``origin`` is
     the position of lattice point (0, 0, 0) and ``spacing`` the finest cell
     size, per axis.  Producers store it as the mesh dictionary's ``frame``
-    entry; ``warp_wrapper.core.octree_keys.LatticeFrame.from_dict`` reads it
+    entry; ``warp_wrapper.core.octree_cut.LatticeFrame.from_dict`` reads it
     (``LatticeFrame.centered_cube(L, depth).to_dict()`` is the same dict).
     """
     L = float(domain_length)
@@ -100,7 +100,7 @@ def centered_positions(ijk, domain_length, depth):
 
     ``origin + ijk * spacing`` with ``origin = -L/2`` and ``spacing = L/2**D``
     (``centered_frame_dict``), the same arithmetic as
-    ``warp_wrapper.core.octree_keys.LatticeFrame.positions``.  Rounding the
+    ``warp_wrapper.core.octree_cut.LatticeFrame.positions``.  Rounding the
     result once to float32 gives the correctly rounded float32 position.
     """
     L = float(domain_length)

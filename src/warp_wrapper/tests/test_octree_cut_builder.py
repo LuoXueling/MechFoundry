@@ -16,7 +16,7 @@
 * Region requests (box, sphere, point set, surface patch, cell mask; min and
   max; class filters; defaults; eta): the leaves honour the request, the cut
   is 26-neighbour 2:1 balanced, its leaves partition the cube, and
-  ``octree_invariants.check_hanging_invariants`` finds no master that is a
+  ``octree_cut.check_hanging_invariants`` finds no master that is a
   slave, also after trimming.
 * Part 1 guard: a spec that would coarsen a band leaf is rejected.
 * Growth beyond the extractor's envelope (``interp_far``) and ``"forbid"``.
@@ -52,6 +52,7 @@ from core.octree_cut import (  # noqa: E402
     CellMask,
     CutRef,
     CutSpec,
+    LatticeFrame,
     LevelRequest,
     OctreeCut,
     PointSet,
@@ -60,16 +61,18 @@ from core.octree_cut import (  # noqa: E402
     TrimSpec,
     build_cut,
     check_cut_invariants,
+    check_hanging_invariants,
     clip_cut,
     cut_delta,
     leaves_to_mesh,
     locate,
+    morton_decode,
+    morton_encode,
+    node_key,
     trim_cut,
     update_cut,
 )
 from core.octree_hierarchy import BAND, CROSS, INTERP, SUBSIGN, HierarchicalOctree, MissingCellsError  # noqa: E402
-from core.octree_invariants import check_hanging_invariants  # noqa: E402
-from core.octree_keys import LatticeFrame, morton_decode, morton_encode, node_key  # noqa: E402
 
 import test_octree_cut_legacy_parity as C1A  # noqa: E402  (geometries and extractor inputs)
 
@@ -251,7 +254,7 @@ def _check_clip(name):
 
 
 def _trim_keep(d, eps, thr=1e-3):
-    from core import nitsche_fixes as nf
+    from core import nitsche_rules as nf
 
     sdf = torch.as_tensor(d["sdf"], dtype=torch.float32)
     phi = (0.5 * (1.0 - torch.tanh(sdf / eps))).clamp(0.0, 1.0)

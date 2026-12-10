@@ -9,11 +9,12 @@ Runs on the Warp "cpu" device in double precision (``use_mixed_precision``,
   tangent (skip_d2P=False); the skip_d2P=True tangent misses the d2P block;
 * K is symmetric.
 
-The derivation is in ``core/nitsche_energy.md``.
+The derivation is summarised in the energy section of the ``core/nitsche_rules.py``
+docstring.
 
 Run with:
     conda activate mechfoundry-warp117 && cd src/warp_wrapper
-    pytest tests/test_nitsche_energy.py -v
+    pytest tests/test_nitsche_rules_energy.py -v
 """
 
 import sys
@@ -148,7 +149,7 @@ def _residual(ne, s, u):
 
 @pytest.mark.parametrize("shape", ["sphere", "box"])
 def test_energy_gradient_is_residual(tmp_path, shape):
-    from core import nitsche_energy as ne
+    from core import nitsche_rules as ne
 
     s = _field(tmp_path, shape)
     at, d = _state(s)
@@ -166,7 +167,7 @@ def test_energy_gradient_is_residual(tmp_path, shape):
 
 @pytest.mark.parametrize("shape", ["sphere", "box"])
 def test_exact_tangent_is_residual_derivative(tmp_path, shape):
-    from core import nitsche_energy as ne
+    from core import nitsche_rules as ne
 
     s = _field(tmp_path, shape)
     at, d = _state(s)
@@ -189,7 +190,7 @@ def test_exact_tangent_is_residual_derivative(tmp_path, shape):
 
 def test_chunked_subcell_quadrature(tmp_path, monkeypatch):
     """Sub-cell Nitsche chunks and a body force, through the same checks."""
-    from core import nitsche_energy as ne
+    from core import nitsche_rules as ne
 
     # The sub-cell builder sizes its buffers from free VRAM; on the CPU device
     # report a fixed budget (the path is forced anyway).
@@ -218,7 +219,7 @@ def test_chunked_subcell_quadrature(tmp_path, monkeypatch):
 
 
 def test_non_symmetric_forms_have_no_energy(tmp_path):
-    from core import nitsche_energy as ne
+    from core import nitsche_rules as ne
 
     s = _field(tmp_path, "box", _symmetry_sign_mode="sym_neg")
     with pytest.raises(ValueError, match="symmetric"):

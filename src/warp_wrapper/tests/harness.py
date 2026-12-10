@@ -9,7 +9,7 @@
   built by the production ``_build_affine_constraint_gpu_data``;
 * ``bsr_to_dense`` / ``prolongation_dense`` -- dense references;
 * ``compare_fields`` -- relative/absolute field comparison used by the tests
-  and by ``experiments/octree_gmg/goldens/compare_goldens.py``.
+  and by the golden tools' ``compare_goldens.py`` (kept outside the repository).
 """
 
 from __future__ import annotations

@@ -34,7 +34,16 @@ for p in (ROOT_DIR, TESTS_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from core.octree_cut import check_cut_invariants, clamp_cut, leaves_from_dense, leaves_to_mesh  # noqa: E402
+from core.octree_cut import (  # noqa: E402
+    LatticeFrame,
+    check_cut_invariants,
+    clamp_cut,
+    key_to_ijk,
+    leaves_from_dense,
+    leaves_to_mesh,
+    morton_decode,
+    node_key,
+)
 from core.octree_hierarchy import (  # noqa: E402
     BAND,
     CROSS,
@@ -48,7 +57,6 @@ from core.octree_hierarchy import (  # noqa: E402
     HierarchicalOctree,
     MissingCellsError,
 )
-from core.octree_keys import LatticeFrame, key_to_ijk, morton_decode, node_key  # noqa: E402
 
 import test_octree_cut_legacy_parity as C1A  # noqa: E402  (geometries and extractor inputs)
 

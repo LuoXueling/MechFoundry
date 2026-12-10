@@ -218,8 +218,7 @@ def fill_lattice_values(cut, ijk: torch.Tensor, outside: float) -> torch.Tensor:
     trilinear value of the finest leaf among those touching them; points in
     no (kept) leaf take ``outside``.  Returns float32 ``[P]``.
     """
-    from .octree_cut import locate
-    from .octree_keys import node_key
+    from .octree_cut import locate, node_key
 
     if cut.node_sdf is None:
         raise ValueError("the cut carries no node SDF")
@@ -307,7 +306,7 @@ def _mc_tables(device):
 
 @wp.func
 def _morton(g: wp.vec3i, depth: int) -> wp.int64:
-    """``octree_keys.morton_encode``: bit b of x, y, z goes to 3b+2, 3b+1, 3b."""
+    """``octree_cut.morton_encode``: bit b of x, y, z goes to 3b+2, 3b+1, 3b."""
     code = wp.int64(0)
     for b in range(depth):
         code = code | (wp.int64((g[0] >> b) & 1) << wp.int64(3 * b + 2))
@@ -911,7 +910,7 @@ def sparse_lattice_surface(
 
 
 def _sparse_surface(node_idx, node_sdf, elements, npa, outside, pad):
-    from .octree_keys import MAX_DEPTH
+    from .octree_cut import MAX_DEPTH
 
     dev = node_sdf.device
     wdev = wp.device_from_torch(dev)

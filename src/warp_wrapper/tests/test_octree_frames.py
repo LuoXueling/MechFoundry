@@ -25,8 +25,12 @@ for p in (ROOT_DIR, TESTS_DIR, REPO_ROOT):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from core.octree_cut import OctreeCut, exact_node_positions  # noqa: E402
-from core.octree_keys import LatticeFrame, keys_from_positions  # noqa: E402
+from core.octree_cut import (  # noqa: E402
+    LatticeFrame,
+    OctreeCut,
+    exact_node_positions,
+    keys_from_positions,
+)
 
 import test_octree_cut_legacy_parity as C1A  # noqa: E402
 

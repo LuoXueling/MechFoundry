@@ -1,4 +1,4 @@
-"""Tests of the diffuse-Nitsche element rules (core/nitsche_fixes.py).
+"""Tests of the diffuse-Nitsche element rules (core/nitsche_rules.py).
 
 CPU tests (no GPU):
   * Probe C offline: bunny at depth 7, eps = h/8.  Today's phi-band detection
@@ -19,7 +19,7 @@ GPU tests:
 
 Run with:
     conda activate mechfoundry-warp117
-    cd src/warp_wrapper && python -m pytest tests/test_nitsche_fixes.py -v
+    cd src/warp_wrapper && python -m pytest tests/test_nitsche_rules.py -v
 """
 
 import math
@@ -41,7 +41,7 @@ import warp as wp  # noqa: E402
 
 wp.init()
 
-from core import nitsche_fixes as nf  # noqa: E402
+from core import nitsche_rules as nf  # noqa: E402
 
 HAS_CUDA = torch.cuda.is_available()
 gpu = pytest.mark.skipif(not HAS_CUDA, reason="needs CUDA")

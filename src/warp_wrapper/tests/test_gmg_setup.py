@@ -54,8 +54,15 @@ from core.gmg import (  # noqa: E402
     coarse_pattern,
     slave_expansion,
 )
-from core.octree_cut import OctreeCut, leaves_to_mesh  # noqa: E402
-from core.octree_keys import LatticeFrame, SortedKeySet, morton_decode, morton_encode, node_key  # noqa: E402
+from core.octree_cut import (  # noqa: E402
+    LatticeFrame,
+    OctreeCut,
+    SortedKeySet,
+    leaves_to_mesh,
+    morton_decode,
+    morton_encode,
+    node_key,
+)
 from gmg_box_problem import _box_cells, _refine, balance_leaves, box_cut, box_leaves, box_system  # noqa: E402
 
 DEV = "cpu"

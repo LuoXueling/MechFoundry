@@ -43,17 +43,17 @@ params = dotdict(
     # Diagnostics (none of them changes a result).
     # debug_dump_linear_system: write one .npz per Newton iteration with K (BSR,
     # after condensation and Dirichlet projection), b, the free mask, node
-    # positions and element levels (core/debug_dump.py); debug_dump_iteration
+    # positions and element levels (core/diagnostics.py); debug_dump_iteration
     # restricts it to that iteration of every load step.  debug_dump_dir: where
     # to write them; omit for <output path>/linear_systems.
     debug_dump_linear_system=False,
     debug_dump_iteration=None,
-    # Phase timer (core/profiling.py): device-synchronised wall time per build
+    # Phase timer (core/diagnostics.py): device-synchronised wall time per build
     # and Newton phase, logged and saved as phase_timings.json by finalize().
     # Synchronising serialises the GPU, so leave it off for production timings.
     profile_phases=False,
     # Hanging-node invariants checked on every octree mesh build
-    # (core/octree_invariants.py): no master is a slave, no slave has two rows,
+    # (core/octree_cut.py): no master is a slave, no slave has two rows,
     # 2:1 balance at shared vertices.  "warn" logs violations, "raise" stops,
     # "off" skips.  Cost: one sort-based pass over the constraint rows and one
     # scatter over the elements, a few ms at depth 8 on the GPU.

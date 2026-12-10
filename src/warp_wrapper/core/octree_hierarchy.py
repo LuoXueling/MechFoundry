@@ -58,7 +58,7 @@ from typing import Callable, Dict, Optional, Union
 
 import torch
 
-from .octree_keys import (
+from .octree_cut import (
     LatticeFrame,
     SortedKeySet,
     key_to_ijk,

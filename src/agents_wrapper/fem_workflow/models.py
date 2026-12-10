@@ -803,7 +803,7 @@ class ShapeOptSettings(BaseModel):
         return self
 
 
-# The solver log lines in which GMG declares a tangent indefinite (core/gmg_backend.py and the
+# The solver log lines in which GMG declares a tangent indefinite (core/gmg.py and the
 # RuntimeErrors of core/gmg.py it quotes): a search direction or the preconditioner with p·Kp or
 # r·z at or below zero, or a level that is not positive (semi-)definite.  GMG then hands the
 # solve to its fallback; with a float32 tangent this is the evidence for ``tangent_f64``.

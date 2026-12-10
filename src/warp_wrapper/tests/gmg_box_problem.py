@@ -6,7 +6,7 @@ hexahedra, condenses the hanging nodes (``K <- Cᵀ K C``) and projects the
 Dirichlet components exactly as MechFoundry does before its linear solve
 (identity rows on Dirichlet components and on hanging slaves).
 
-Used by ``tests/test_gmg.py`` and ``experiments/octree_gmg/bench_gmg_box.py``.
+Used by ``tests/test_gmg.py`` and by the GMG box benchmark (kept outside the repository).
 Elements are cubes, so every element matrix is ``h · K_ref`` with the
 unit-cube matrix ``K_ref`` (2×2×2 Gauss, exact for this element).
 """
@@ -27,8 +27,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.gmg import bsr_from_torch, bsr_to_torch, slave_expansion  # noqa: E402
-from core.octree_cut import OctreeCut, check_cut_invariants, leaves_to_mesh  # noqa: E402
-from core.octree_keys import LatticeFrame, morton_decode, morton_encode  # noqa: E402
+from core.octree_cut import (  # noqa: E402
+    LatticeFrame,
+    OctreeCut,
+    check_cut_invariants,
+    leaves_to_mesh,
+    morton_decode,
+    morton_encode,
+)
 
 HEX_CORNERS = np.array(
     [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], dtype=np.float64

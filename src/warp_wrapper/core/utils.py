@@ -109,7 +109,7 @@ e.g., lambda x,y: x < 0.01 or lambda x,y,z: x > WIDTH-0.01
 """
 
 from typing import Any, Union, Tuple, List, Callable, Optional
-from .profiling import timed as _timed
+from .diagnostics import timed as _timed
 
 
 class FlexibleBC:
@@ -1096,14 +1096,14 @@ def solve_linear_system(
             return du
 
         # --- GMG (stage C5b): octree multigrid V-cycle in PCG ---
-        # ``_cache`` is the field's per-mesh GMG cache (``gmg_backend``); the
+        # ``_cache`` is the field's per-mesh GMG cache (``gmg.make_cache``); the
         # hierarchy already holds K's values when step() called
-        # ``gmg_backend.update``.  On any GMG failure the solve is redone with
+        # ``gmg.update``.  On any GMG failure the solve is redone with
         # the cache's fallback backend (default "amgx").
         if backend == "gmg":
-            from . import gmg_backend
+            from . import gmg
 
-            du = gmg_backend.solve(
+            du = gmg.solve(
                 K, b, _cache, use_mixed_precision=use_mixed_precision,
                 x0=x0, debug_log=debug_log,
             )

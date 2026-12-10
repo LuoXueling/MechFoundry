@@ -36,7 +36,7 @@ from .nitsche_kernels import sdf_to_phi_f32, sdf_to_phi_f64
 from .sdf_reinit import reinitialize_sdf_sussman
 from .utils import _apply_bc_to_field
 from .vtu_writer import VTUSurfaceWriter
-from . import profiling as _prof
+from . import diagnostics as _prof
 
 # ---------------------------------------------------------------------------
 # φ ↔ SDF converters (used by phase_field design mode only)
@@ -1962,7 +1962,7 @@ class ShapeOptTrimmed(ShapeOpt):
         (its per-QP inputs are re-read, keyed on the new quadratures), the
         JAX-AMG pattern cache and hierarchy, and the GMG hierarchy, whose
         topology depends on the mesh, free mask and constraint groups only and
-        whose values ``gmg_backend.update`` refreshes from every tangent.  A
+        whose values ``gmg.update`` refreshes from every tangent.  A
         light GMG update may reuse lambda_max and the coarse factor of the
         previous design; it falls back to a full update if the solve slows.
         """
@@ -2516,7 +2516,7 @@ class ShapeOptTrimmed(ShapeOpt):
             except ImportError:
                 from triposg_wrapper.utils import sdf2octree as _sdf2octree
 
-            from .octree_keys import LatticeFrame, cast_query_points
+            from .octree_cut import LatticeFrame, cast_query_points
 
             trilinear_func = make_trilinear_geo_func(clean_sdf)
             _init_frame = LatticeFrame.centered_cube(
@@ -3228,7 +3228,7 @@ class ShapeOptTrimmed(ShapeOpt):
         The mesh lattice is the remesh background grid (``2/(bg_n-1)`` in
         the normalized cube, scaled to physical space).
         """
-        from .octree_keys import LatticeFrame
+        from .octree_cut import LatticeFrame
         from .transfer import TransferOp, common_cuts, field_mesh
 
         device = str(self.device)
@@ -3808,7 +3808,7 @@ class ShapeOptTrimmed(ShapeOpt):
         # MC geo_func returns exact BVH distances; replace with bg-grid values
         # so the octree SDF stays consistent with the reinitialized field.
         # (The MC surface is used only to determine octree structure / refinement.)
-        from .octree_keys import cast_query_points
+        from .octree_cut import cast_query_points
 
         if self._remeshing_method in ("marchingcubes", "decoder_marchingcubes"):
             octree_norm["sdf"] = (

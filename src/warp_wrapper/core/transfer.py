@@ -19,7 +19,7 @@ from integer node keys and Morton codes, never from position comparisons:
    with the row of the nearest assigned node (today's rule).  A neighbour
    average over the new mesh's elements was tried and dropped: it was not
    reliably better as a warm start (on two growing-domain cases in
-   experiments/octree_gmg/transfer/warm_start_check.py its first Newton
+   a local warm-start check its first Newton
    residual was 1.2% lower and 40% higher than the nearest copy's).
 4. **Constrain**: rows of the new cut's hanging slaves are replaced by the
    weighted sum of their masters' rows, so ``P @ x`` satisfies the new
@@ -43,8 +43,15 @@ import warnings
 
 import torch
 
-from .octree_cut import OctreeCut, _infer_frame
-from .octree_keys import LatticeFrame, SortedKeySet, morton_decode, morton_encode, node_key
+from .octree_cut import (
+    LatticeFrame,
+    OctreeCut,
+    SortedKeySet,
+    _infer_frame,
+    morton_decode,
+    morton_encode,
+    node_key,
+)
 
 __all__ = [
     "TransferOp",

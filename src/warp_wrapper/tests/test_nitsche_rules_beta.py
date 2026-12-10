@@ -1,4 +1,4 @@
-"""Tests of the eigenvalue Nitsche penalty kernel (core/nitsche_beta.py).
+"""Tests of the eigenvalue Nitsche penalty kernel (core/nitsche_rules.py).
 
 * The largest generalized eigenvalue of given (A, B) pairs matches a dense
   f64 eigen-solve: random SPD B with PSD A of every rank (0..24), clustered
@@ -15,7 +15,7 @@
 
 Run with:
     conda activate mechfoundry-warp117
-    cd src/warp_wrapper && python -m pytest tests/test_nitsche_beta.py -v
+    cd src/warp_wrapper && python -m pytest tests/test_nitsche_rules_beta.py -v
 """
 
 import sys
@@ -35,8 +35,8 @@ import warp as wp  # noqa: E402
 
 wp.init()
 
-from core import nitsche_beta as nb  # noqa: E402
-from core import nitsche_fixes as nf  # noqa: E402
+from core import nitsche_rules as nb  # noqa: E402
+from core import nitsche_rules as nf  # noqa: E402
 
 HAS_CUDA = torch.cuda.is_available()
 gpu = pytest.mark.skipif(not HAS_CUDA, reason="needs CUDA")

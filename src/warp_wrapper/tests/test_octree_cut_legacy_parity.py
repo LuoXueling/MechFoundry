@@ -44,14 +44,15 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.octree_cut import (  # noqa: E402
+    LatticeFrame,
     OctreeCut,
     check_cut_invariants,
     clamp_cut,
     leaves_from_dense,
     leaves_to_mesh,
     locate,
+    node_key,
 )
-from core.octree_keys import LatticeFrame, node_key  # noqa: E402
 
 PROJECT_SRC = ROOT_DIR.parent  # src/
 REPO_ROOT = PROJECT_SRC.parent

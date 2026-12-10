@@ -6,7 +6,7 @@
   half-side 0.58) falls from 4.6% of a finest cell (float16, depth 8) to the
   float32 rounding limit, below 1e-5 of a cell.
 * The trimesh SDF sources return float32.
-* ``cast_query_points`` is the one cast, re-exported by ``octree_keys``.
+* ``cast_query_points`` is the one cast, re-exported by ``octree_cut``.
 
 CPU only; depth 8 is marked ``slow``.
 
@@ -27,7 +27,7 @@ for p in (ROOT_DIR, TESTS_DIR):
         sys.path.insert(0, str(p))
 
 import test_octree_cut_legacy_parity as C1A  # noqa: E402
-from core.octree_keys import cast_query_points  # noqa: E402
+from core.octree_cut import cast_query_points  # noqa: E402
 
 
 @pytest.fixture(autouse=True)

@@ -17,7 +17,7 @@ import warp as wp
 from warp.sparse import BsrMatrix, bsr_zeros, bsr_set_from_triplets
 from warp._src.types import Any
 
-from .profiling import timed as _timed
+from .diagnostics import timed as _timed
 
 
 # ---------------------------------------------------------------------------

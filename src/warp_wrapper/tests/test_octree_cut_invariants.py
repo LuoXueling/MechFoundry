@@ -1,4 +1,4 @@
-"""Hanging-node invariant check (core/octree_invariants.py) and the guards.
+"""Hanging-node invariant check (core/octree_cut.py) and the guards (core/diagnostics.py).
 
 The check must be silent on every mesh the production extractor builds
 (balanced, trimmed or not) and must flag a mesh that breaks 2:1 balance, where
@@ -19,7 +19,7 @@ if str(ROOT_DIR) not in sys.path:
 
 import torch  # noqa: E402
 
-from core.octree_invariants import (  # noqa: E402
+from core.octree_cut import (  # noqa: E402
     check_field_mesh,
     check_hanging_invariants,
 )
@@ -157,28 +157,28 @@ def _bare(cls, mode):
 
 
 def test_matrix_free_guard(monkeypatch):
-    from core import solver_guards
+    from core import diagnostics
     from core.abstract_field import AbstractField
     from core.nitsche_field import NitscheNeoHookean
 
-    monkeypatch.setattr(solver_guards, "_WARNED_CLASSES", set())
+    monkeypatch.setattr(diagnostics, "_WARNED_CLASSES", set())
 
     # A field without extra tangent terms: silent in every mode.
     plain = _bare(AbstractField, "raise")
-    solver_guards.matrix_free_guard(plain)
+    diagnostics.matrix_free_guard(plain)
     assert not plain._logs
 
     nit = _bare(NitscheNeoHookean, "warn")
     with pytest.warns(RuntimeWarning, match="omits"):
-        solver_guards.matrix_free_guard(nit)
+        diagnostics.matrix_free_guard(nit)
     assert len(nit._logs) == 1
     with warnings.catch_warnings():  # once per class
         warnings.simplefilter("error")
-        solver_guards.matrix_free_guard(nit)
+        diagnostics.matrix_free_guard(nit)
 
     with pytest.raises(RuntimeError, match="matrix_free_cg"):
-        solver_guards.matrix_free_guard(_bare(NitscheNeoHookean, "raise"))
+        diagnostics.matrix_free_guard(_bare(NitscheNeoHookean, "raise"))
 
     off = _bare(NitscheNeoHookean, "off")
-    solver_guards.matrix_free_guard(off)
+    diagnostics.matrix_free_guard(off)
     assert not off._logs

@@ -1,9 +1,9 @@
 """The Newton loop's hooks and the hybrid Nitsche tangent (plan stage C9).
 
 CPU only (Warp "cpu" device, native Jacobi CG, double precision), on the box of
-``test_nitsche_energy.py``: a clamped face and a face pulled by (0.05, 0.02),
+``test_nitsche_rules_energy.py``: a clamped face and a face pulled by (0.05, 0.02),
 an initial Dirichlet gap of 0.43 h at depth 4, where the exact tangent alone
-fails (core/nitsche_energy.md, section 4.2).
+fails (the energy section of the nitsche_rules docstring).
 
 * the tangent is Gauss-Newton on each load step's first update and exact
   afterwards, and exact on the converged (tape) pass that the adjoint reuses;
@@ -28,7 +28,7 @@ WRAPPER_ROOT = Path(__file__).resolve().parent.parent
 if str(WRAPPER_ROOT) not in sys.path:
     sys.path.insert(0, str(WRAPPER_ROOT))
 
-from tests.test_nitsche_energy import _field  # noqa: E402
+from tests.test_nitsche_rules_energy import _field  # noqa: E402
 
 wp.init()
 

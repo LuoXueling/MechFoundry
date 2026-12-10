@@ -370,7 +370,7 @@ def _trimmed_cut(depth=5, base_level=2):
     whose centre lies inside the ball are meshed (the cut does not cover the
     cube, so clamped levels carry ``keep_elem`` and get compacted)."""
     from core.octree_cut import LatticeFrame, leaves_to_mesh
-    from core.octree_keys import morton_decode
+    from core.octree_cut import morton_decode
     from gmg_box_problem import box_leaves
 
     codes, levels = box_leaves(depth, base_level=base_level, toward="face", width=2.0, device=DEV)

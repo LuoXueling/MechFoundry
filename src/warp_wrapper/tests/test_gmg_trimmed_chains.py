@@ -49,8 +49,15 @@ from core.gmg import (  # noqa: E402
     slave_expansion,
     solve_gmg,
 )
-from core.octree_cut import OctreeCut, check_cut_invariants, leaves_to_mesh  # noqa: E402
-from core.octree_keys import LatticeFrame, morton_decode, morton_encode, node_key  # noqa: E402
+from core.octree_cut import (  # noqa: E402
+    LatticeFrame,
+    OctreeCut,
+    check_cut_invariants,
+    leaves_to_mesh,
+    morton_decode,
+    morton_encode,
+    node_key,
+)
 from gmg_box_problem import _box_cells, _refine, balance_leaves, box_system  # noqa: E402
 
 DEV = "cpu"
@@ -149,7 +156,7 @@ def test_family_merge_undoes_the_coarse_end_of_the_chain():
 def _rotated_twist_d5(clip=False):
     """The trimmed D-2 twist box of the I1 study (rotated 45 degrees about
     x, depth 5, band at level 3 except near the clamped and twisted faces),
-    trimmed by ``trim_exterior``'s nodal rule as ``gmg_backend`` sees it.
+    trimmed by ``trim_exterior``'s nodal rule as ``gmg.update`` sees it.
     ``clip``: first clipped to ``x <= 0.146`` by ``clip_octree_to_bbox``
     (hanging rows recomputed since fixes3), off the coarse lattice."""
     from core.nitsche_field import NitscheNeoHookean

@@ -43,8 +43,7 @@ for p in (ROOT_DIR, ROOT_DIR / "tests"):
         sys.path.insert(0, str(p))
 
 from core import octree_surface as S  # noqa: E402
-from core.octree_cut import OctreeCut, leaves_from_dense, leaves_to_mesh  # noqa: E402
-from core.octree_keys import LatticeFrame  # noqa: E402
+from core.octree_cut import LatticeFrame, OctreeCut, leaves_from_dense, leaves_to_mesh  # noqa: E402
 
 import test_octree_cut_legacy_parity as C1A  # noqa: E402  (geometry and extractor helpers)
 
@@ -511,7 +510,7 @@ def _random_octree(seed):
     """An unbalanced random octree, random node values (many exact zeros for
     some seeds) and a quarter of its leaves removed (holes with negative
     values on their boundary, which the shell search must find)."""
-    from core.octree_keys import morton_encode
+    from core.octree_cut import morton_encode
 
     g = torch.Generator().manual_seed(seed)
     depth = 4 + seed % 2

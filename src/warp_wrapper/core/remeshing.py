@@ -298,7 +298,7 @@ def scale_octree_nodes_to_physical(octree_norm, axis_scale_t, geo_min_t):
         import dataclasses
 
         from .octree_cut import CutRef
-        from .octree_keys import LatticeFrame
+        from .octree_cut import LatticeFrame
 
         out["octree_cut"] = CutRef(
             dataclasses.replace(out["octree_cut"].cut, frame=LatticeFrame.from_dict(out["frame"]))
@@ -311,7 +311,7 @@ def scale_octree_nodes_to_physical(octree_norm, axis_scale_t, geo_min_t):
 
 def _scaled_frame_dict(frame, axis_scale, geo_min):
     """Frame dict after ``physical = (normalized - geo_min) * axis_scale``."""
-    from .octree_keys import LatticeFrame
+    from .octree_cut import LatticeFrame
 
     return LatticeFrame.from_dict(frame).scaled(axis_scale, geo_min).to_dict()
 
@@ -319,7 +319,7 @@ def _scaled_frame_dict(frame, axis_scale, geo_min):
 def _frame_positions(frame_in, frame_out, nodes):
     """float64 positions in ``frame_out`` of the lattice points that ``nodes``
     occupy in ``frame_in``."""
-    from .octree_keys import LatticeFrame
+    from .octree_cut import LatticeFrame
 
     ijk, _ = LatticeFrame.from_dict(frame_in).ijk_from_positions(nodes)
     return LatticeFrame.from_dict(frame_out).positions(ijk)
