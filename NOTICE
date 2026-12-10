@@ -11,8 +11,9 @@ Third-party code adapted in this repository
    Copyright (c) 2025 VAST-AI-Research and contributors
    License: MIT (full text below)
    Used in:
-   - src/triposg_wrapper/hierarchical_extraction.py: dense-grid, zoom, edge
-     expansion and candidate-band helpers of the hierarchical SDF extractor,
+   - src/warp_wrapper/core/octree_hierarchy.py (the hierarchical extraction
+     part): dense-grid, zoom, edge expansion and candidate-band helpers of the
+     hierarchical SDF extractor,
      adapted from triposg/inference_utils.py (modified: refinement of cells
      whose corners have mixed SDF signs; search over active cells instead of
      active nodes).
@@ -42,8 +43,9 @@ Third-party code adapted in this repository
    as redistributed in NVIDIA Kaolin (https://github.com/NVIDIAGameWorks/kaolin),
    Copyright (c) NVIDIA CORPORATION & AFFILIATES, License: Apache-2.0
    Used in:
-   - src/triposg_wrapper/hierarchical_extraction.py: the refinement of cells
-     whose corners have mixed SDF signs follows MISE.
+   - src/warp_wrapper/core/octree_hierarchy.py (the hierarchical extraction
+     part): the refinement of cells whose corners have mixed SDF signs
+     follows MISE.
 
 --------------------------------------------------------------------------------
 Third-party assets

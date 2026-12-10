@@ -15,25 +15,10 @@ points in the SAME normalized cube space, so we never have to coordinate
 transform inside the geometric callback.
 """
 
-import os
-import sys
-
 import torch
 
-# Make ``src.triposg_wrapper`` importable regardless of the launching CWD.
-# Example runners add ``src/warp_wrapper`` explicitly so the repo
-# root isn't on ``sys.path`` by default; the latent pipeline-driven entry
-# points add it manually.  Doing it here keeps the helpers self-contained.
-_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-_TRIPOSG_DEP = os.path.join(_REPO_ROOT, "src", "dependency", "TripoSG")
-for _p in (_REPO_ROOT, _TRIPOSG_DEP):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-from src.triposg_wrapper.hierarchical_extraction import (
-    hierarchical_extraction,
-)  # noqa: E402
-from src.triposg_wrapper.utils import octree_frame_dict, sdf2octree  # noqa: E402
+from .octree_cut import octree_frame_dict, sdf2octree
+from .octree_hierarchy import hierarchical_extraction
 
 
 # ---------------------------------------------------------------------------

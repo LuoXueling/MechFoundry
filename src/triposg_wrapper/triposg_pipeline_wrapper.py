@@ -1,3 +1,5 @@
+import sys
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -9,9 +11,18 @@ from ..dependency.TripoSG.triposg.pipelines.pipeline_triposg import (
     TripoSGPipeline,
     retrieve_timesteps,
 )
-from .hierarchical_extraction import hierarchical_extraction
-from .utils import filter_largest_interior_component, octree_frame_dict, sdf2octree
 from diffusers.image_processor import PipelineImageInput
+
+# The octree code is the solver's (``src/warp_wrapper/core``), imported under its
+# own package name ``core`` so that a process that also runs the solver loads it once.
+_WARP_ROOT = str(Path(__file__).resolve().parents[1] / "warp_wrapper")
+if _WARP_ROOT not in sys.path:
+    sys.path.append(_WARP_ROOT)
+from core.octree_cut import octree_frame_dict, sdf2octree  # noqa: E402
+from core.octree_hierarchy import (  # noqa: E402
+    filter_largest_interior_component,
+    hierarchical_extraction,
+)
 
 
 class TripoSGPipelineWrapper(TripoSGPipeline):

@@ -101,7 +101,7 @@ def test_sorted_key_set():
 
 
 def test_lattice_frame_positions_and_keys():
-    from src.triposg_wrapper.octree_mesher import centered_positions
+    from core.octree_cut import centered_positions
 
     for L, depth in ((2.0, 6), (1.1555035626888275, 8)):
         fr = LatticeFrame.centered_cube(L, depth)

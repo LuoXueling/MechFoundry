@@ -1,7 +1,5 @@
 """Shared helpers for the C0 safety-net tests and the golden tools.
 
-* ``load_sdf2octree`` -- triposg_wrapper's ``sdf2octree`` without importing
-  TripoSG (the same source-exec trick as ``test_octree_mesh.py``);
 * ``balanced_cell_tensor`` / ``octree_from_levels`` -- small 2:1-balanced (26-
   neighbour) octrees with chosen refinement, in sdf2octree's input format, so
   tests can build hanging-node meshes on the CPU in milliseconds;
@@ -26,21 +24,6 @@ REPO_ROOT = WARP_ROOT.parent.parent
 # ---------------------------------------------------------------------------
 # Octree construction
 # ---------------------------------------------------------------------------
-
-
-def load_sdf2octree():
-    """Return ``triposg_wrapper.utils.sdf2octree`` without its TripoSG imports."""
-    utils_path = REPO_ROOT / "src" / "triposg_wrapper" / "utils.py"
-    lines = []
-    for line in utils_path.read_text().split("\n"):
-        if line.strip().startswith("from ."):
-            lines.append("pass  # relative import skipped")
-        else:
-            lines.append(line)
-    mod = types.ModuleType("_c0_triposg_utils")
-    mod.__file__ = str(utils_path)
-    exec(compile("\n".join(lines), str(utils_path), "exec"), mod.__dict__)
-    return mod.sdf2octree
 
 
 def _level_field(depth, base_level):
@@ -112,7 +95,8 @@ def octree_from_levels(cell, domain_length=2.0, device="cpu"):
     """Mesh dict (nodes, elements, sdf, edge/face hanging) from a cell tensor."""
     import torch
 
-    sdf2octree = load_sdf2octree()
+    from core.octree_cut import sdf2octree
+
     n = cell.shape[0]
     cell_t = torch.as_tensor(cell, device=device)
     # A plane SDF; the tests that use it only need finite nodal values.

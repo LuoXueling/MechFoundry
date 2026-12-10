@@ -17,7 +17,6 @@ F.  Hanging-node constraint verification
 
 import importlib.util
 import sys
-import types
 from pathlib import Path
 
 import numpy as np
@@ -45,54 +44,14 @@ PROJECT_SRC = ROOT_DIR.parent.parent / "src"  # project-level src/
 TESTS_DIR = Path(__file__).resolve().parent
 
 
-def _load_source_module(name: str, path: Path, strip_relative: bool = False):
-    """Load a .py file as a module, optionally stripping ``from .`` imports."""
-    source = path.read_text()
-    if strip_relative:
-        lines = source.split("\n")
-        clean = []
-        for line in lines:
-            if line.strip().startswith("from ."):
-                clean.append("pass  # skipped relative import")
-            else:
-                clean.append(line)
-        source = "\n".join(clean)
-    mod = types.ModuleType(name)
-    mod.__file__ = str(path)
-    exec(compile(source, str(path), "exec"), mod.__dict__)
-    return mod
-
-
 def _import_project_modules():
-    """Load project-level sdf2octree, hierarchical_extraction, and trimesh_sdf."""
-    # 1. hierarchical_extraction (no problematic deps)
-    he_mod = _load_source_module(
-        "_proj_he", PROJECT_SRC / "triposg_wrapper" / "hierarchical_extraction.py"
-    )
+    """``trimesh_sdf`` (trimesh -> SDF -> octree) and the solver's ``sdf2octree``."""
+    if str(PROJECT_SRC.parent) not in sys.path:
+        sys.path.append(str(PROJECT_SRC.parent))
+    from src.triposg_wrapper import trimesh_sdf
+    from core.octree_cut import sdf2octree
 
-    # 2. sdf2octree from utils.py (strip TripoSG relative imports)
-    utils_mod = _load_source_module(
-        "_proj_utils", PROJECT_SRC / "triposg_wrapper" / "utils.py", strip_relative=True
-    )
-
-    # 3. trimesh_sdf (strip relative imports, inject dependencies)
-    ts_path = PROJECT_SRC / "triposg_wrapper" / "trimesh_sdf.py"
-    ts_source = ts_path.read_text()
-    lines = ts_source.split("\n")
-    clean = []
-    for line in lines:
-        if line.strip().startswith("from ."):
-            clean.append("pass  # skipped relative import")
-        else:
-            clean.append(line)
-    ts_mod = types.ModuleType("_proj_trimesh_sdf")
-    ts_mod.__file__ = str(ts_path)
-    # Inject deps before exec so the module's functions find them
-    ts_mod.__dict__["hierarchical_extraction"] = he_mod.hierarchical_extraction
-    ts_mod.__dict__["_sdf2octree_fn"] = utils_mod.sdf2octree
-    exec(compile("\n".join(clean), str(ts_path), "exec"), ts_mod.__dict__)
-
-    return ts_mod, utils_mod.sdf2octree
+    return trimesh_sdf, sdf2octree
 
 
 trimesh_sdf, sdf2octree = _import_project_modules()

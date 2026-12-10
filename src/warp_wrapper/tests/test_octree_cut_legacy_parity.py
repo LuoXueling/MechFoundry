@@ -7,7 +7,7 @@ bit, dtypes included:
 
 * ``_legacy_sdf2octree``: a frozen copy of sdf2octree as it was before C1a
   (dense ``(2^D+1)^3`` int64 lookup table);
-* ``sdf2octree`` from ``triposg_wrapper/utils.py`` (now keyed);
+* ``sdf2octree`` from ``core/octree_cut.py`` (now keyed);
 * ``leaves_to_mesh`` + ``OctreeCut.positions("f32")``.
 
 Since C1d, node positions are the float64 lattice positions rounded once to
@@ -32,7 +32,6 @@ with ``-m slow`` or ``MF_RUN_SLOW=1``.
 import functools
 import os
 import sys
-import types
 from pathlib import Path
 
 import numpy as np
@@ -136,36 +135,17 @@ def _legacy_sdf2octree(cell_tensor, sdf_tensor, domain_length=1.0):
 
 
 # ---------------------------------------------------------------------------
-# Loading project modules (same convention as test_nitsche.py)
+# Loading project modules
 # ---------------------------------------------------------------------------
-def _load_source_module(name, path, strip_relative=False, inject=None):
-    source = path.read_text()
-    if strip_relative:
-        source = "\n".join(
-            "pass  # skipped relative import" if line.strip().startswith("from .") else line
-            for line in source.split("\n")
-        )
-    mod = types.ModuleType(name)
-    mod.__file__ = str(path)
-    if inject:
-        mod.__dict__.update(inject)
-    exec(compile(source, str(path), "exec"), mod.__dict__)
-    return mod
-
-
 @functools.lru_cache(maxsize=None)
 def _modules():
-    he = _load_source_module("_c1a_he", PROJECT_SRC / "triposg_wrapper" / "hierarchical_extraction.py")
-    utils = _load_source_module(
-        "_c1a_utils", PROJECT_SRC / "triposg_wrapper" / "utils.py", strip_relative=True
-    )
-    ts = _load_source_module(
-        "_c1a_trimesh_sdf",
-        PROJECT_SRC / "triposg_wrapper" / "trimesh_sdf.py",
-        strip_relative=True,
-        inject={"hierarchical_extraction": he.hierarchical_extraction},
-    )
-    return utils, ts
+    """``(core.octree_cut, trimesh_sdf)``: ``sdf2octree`` and the trimesh SDF pipeline."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.append(str(REPO_ROOT))
+    from core import octree_cut
+    from src.triposg_wrapper import trimesh_sdf
+
+    return octree_cut, trimesh_sdf
 
 
 def _bunny():

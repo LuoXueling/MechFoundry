@@ -2348,14 +2348,7 @@ class ShapeOptTrimmed(ShapeOpt):
         # Path B: hierarchically extract bg-grid SDF → raw physical SDF
         # ------------------------------------------------------------------
         else:
-            try:
-                from src.triposg_wrapper.hierarchical_extraction import (
-                    hierarchical_extraction as _hierarchical_extraction,
-                )
-            except ImportError:
-                from triposg_wrapper.hierarchical_extraction import (
-                    hierarchical_extraction as _hierarchical_extraction,
-                )
+            from .octree_hierarchy import hierarchical_extraction as _hierarchical_extraction
 
             geo_func_cfg = override_params.pop("remeshing_geo_func")
             geo_func_init = geo_func_cfg["geo_func"]
@@ -2511,12 +2504,8 @@ class ShapeOptTrimmed(ShapeOpt):
         else:
             # Both Path A and Path B: reuse anchors from the initial
             # hierarchical extraction — no second extraction needed.
-            try:
-                from src.triposg_wrapper.utils import sdf2octree as _sdf2octree
-            except ImportError:
-                from triposg_wrapper.utils import sdf2octree as _sdf2octree
-
             from .octree_cut import LatticeFrame, cast_query_points
+            from .octree_cut import sdf2octree as _sdf2octree
 
             trilinear_func = make_trilinear_geo_func(clean_sdf)
             _init_frame = LatticeFrame.centered_cube(

@@ -5936,11 +5936,11 @@ def test_a_path_too_long_for_its_line_loses_its_beginning():
 def _idle_generate_surface(monkeypatch):
     """Import the generator script without the GPU stack it normally needs.
 
-    The script imports torch and the TripoSG wrapper at module scope, neither of
-    which is installed in the environment the tests run in -- but the part under
-    test here is its socket loop, which touches none of it.  Stubs for the four
-    names it imports are enough to reach that loop, and loading the file by path
-    keeps this copy out of the way of anything else that imports it.
+    The script imports torch, the TripoSG wrapper and the solver's octree code at
+    module scope, none of which is installed in the environment the tests run in --
+    but the part under test here is its socket loop, which touches none of it.
+    Stubs for the names it imports are enough to reach that loop, and loading the
+    file by path keeps this copy out of the way of anything else that imports it.
     """
     import importlib.util
     import sys
@@ -5952,9 +5952,10 @@ def _idle_generate_surface(monkeypatch):
         "src.triposg_wrapper.triposg_pipeline_wrapper": {
             "TripoSGPipelineWrapper": object()
         },
-        "src.triposg_wrapper.utils": {
+        "src.triposg_wrapper.utils": {"sdf2surfacemesh": lambda *a, **k: None},
+        "core": {},
+        "core.octree_hierarchy": {
             "filter_largest_interior_component": lambda *a, **k: None,
-            "sdf2surfacemesh": lambda *a, **k: None,
         },
     }
     for name, attributes in stubs.items():

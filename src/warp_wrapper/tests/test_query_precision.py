@@ -27,7 +27,7 @@ for p in (ROOT_DIR, TESTS_DIR):
         sys.path.insert(0, str(p))
 
 import test_octree_cut_legacy_parity as C1A  # noqa: E402
-from core.octree_cut import cast_query_points  # noqa: E402
+from core.octree_cut import cast_query_points, lattice_query_points  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -41,9 +41,9 @@ def _skip_slow_unless_selected(request):
 
 
 def _he():
-    return C1A._load_source_module(
-        "_c1d_he", C1A.PROJECT_SRC / "triposg_wrapper" / "hierarchical_extraction.py"
-    )
+    from core import octree_hierarchy
+
+    return octree_hierarchy
 
 
 def test_cast_query_points():
@@ -55,11 +55,10 @@ def test_cast_query_points():
 
 
 def test_lattice_points_are_correctly_rounded():
-    he = _he()
     half = 0.58
     lo, hi = torch.tensor([-half] * 3, dtype=torch.float64), torch.tensor([half] * 3, dtype=torch.float64)
     idx = torch.randint(0, 257, (5000, 3), generator=torch.Generator().manual_seed(1))
-    got = he.lattice_query_points(idx, lo, hi, 8)
+    got = lattice_query_points(idx, lo, hi, 8)
     exact = lo + idx.double() * (2 * half / 256)
     assert got.dtype == torch.float32
     assert torch.equal(got, exact.float())

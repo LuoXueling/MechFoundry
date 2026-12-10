@@ -44,6 +44,7 @@ for p in (ROOT_DIR, ROOT_DIR / "tests"):
 
 from core import octree_surface as S  # noqa: E402
 from core.octree_cut import LatticeFrame, OctreeCut, leaves_from_dense, leaves_to_mesh  # noqa: E402
+from core.octree_hierarchy import hierarchical_extraction  # noqa: E402
 
 import test_octree_cut_legacy_parity as C1A  # noqa: E402  (geometry and extractor helpers)
 
@@ -89,7 +90,7 @@ def _analytic_cut(kind, depth):
         return f(x.squeeze(0).float()).half()[None, :, None]
 
     _, ts = C1A._modules()
-    grid, anchors = ts.hierarchical_extraction(gf, (-1, -1, -1, 1, 1, 1), 4, depth, "cpu")
+    grid, anchors = hierarchical_extraction(gf, (-1, -1, -1, 1, 1, 1), 4, depth, "cpu")
     codes, levels = leaves_from_dense(anchors)
     return leaves_to_mesh(codes, levels, depth, LatticeFrame.centered_cube(2.0, depth), grid)
 

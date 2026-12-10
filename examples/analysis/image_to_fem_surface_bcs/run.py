@@ -42,10 +42,8 @@ from src.dependency.TripoSG.scripts.briarmbg import BriaRMBG
 from src.dependency.TripoSG.scripts.image_process import prepare_image
 from src.triposg_wrapper.triposg_pipeline_wrapper import TripoSGPipelineWrapper
 from core.shape_opt import ShapeOptTrimmed
-from src.triposg_wrapper.utils import (
-    filter_largest_interior_component,
-    sdf2surfacemesh,
-)
+from src.triposg_wrapper.utils import sdf2surfacemesh
+from core.octree_hierarchy import filter_largest_interior_component
 from core.bc_surface_selectors import (
     AlignedNormalSelector,
     LowestSelector,

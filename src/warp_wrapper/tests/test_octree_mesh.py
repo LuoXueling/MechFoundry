@@ -15,36 +15,7 @@ import warp as wp
 from core.neoHookean import NeoHookean, OctreeNeoHookean
 
 
-def _import_sdf2octree():
-    """Import sdf2octree from the project-level src/utils.py.
-
-    The test's sys.path makes 'src' resolve to src/warp_wrapper/src/ (regular
-    package with __init__.py), shadowing the outer project 'src/' (namespace
-    package).  We work around this by loading the file directly, stubbing out
-    relative imports that sdf2octree does not need.
-    """
-    import types
-
-    utils_path = ROOT_DIR.parent.parent / "src" / "triposg_wrapper" / "utils.py"
-    source = utils_path.read_text()
-
-    # Strip relative imports (only used by sdf2surfacemesh / octree2vtu,
-    # not by sdf2octree which only uses torch + numpy).
-    lines = source.split("\n")
-    clean = []
-    for line in lines:
-        if line.strip().startswith("from ."):
-            clean.append("pass  # skipped relative import")
-        else:
-            clean.append(line)
-
-    mod = types.ModuleType("_proj_utils")
-    mod.__file__ = str(utils_path)
-    exec(compile("\n".join(clean), str(utils_path), "exec"), mod.__dict__)
-    return mod.sdf2octree
-
-
-sdf2octree = _import_sdf2octree()
+from core.octree_cut import sdf2octree  # noqa: E402
 
 
 def make_uniform_hex_mesh(nx, ny, nz, bounds_lo, bounds_hi):

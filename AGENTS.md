@@ -71,7 +71,7 @@ src/
     core/                 production code, imported as `core.*` (see §3)
     configs/              dotdict configs for the classic examples (cantilever 2D/3D, Nitsche, shape-opt)
     tests/                pytest suite; run_all.sh runs it in two processes (AMGX quirk)
-  triposg_wrapper/        TripoSG image/text→latent→SDF pipeline, hierarchical octree extraction, trimesh SDF
+  triposg_wrapper/        TripoSG image/text→latent→SDF pipeline, trimesh SDF (octree extraction and meshing: core/octree_hierarchy.py, core/octree_cut.py)
   agents_wrapper/         LLM provider clients (deepseek.py, groq.py, gemini.py, wrapper.py, environment.py)
     fem_workflow/         the LangGraph workflow runtime (see §5)
       graph.py            nodes and routes of the state machine (build_graph)

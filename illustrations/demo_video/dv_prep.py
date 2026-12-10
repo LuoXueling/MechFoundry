@@ -317,7 +317,7 @@ def full_octree(session, vtu, work):
     import trimesh
     from core.remeshing import (build_initial_octree_from_trimesh, clip_octree_to_bbox,
                                 scale_octree_nodes_to_physical)
-    from src.triposg_wrapper.utils import sdf2octree
+    from core.octree_cut import sdf2octree
     sys.path.insert(0, os.path.join(ar_prep.REPO, "src", "agents_wrapper", "fem_workflow", "scripts"))
     case = json.load(open(os.path.join(session, "case", "case.json")))
     so = case["shape_opt"]

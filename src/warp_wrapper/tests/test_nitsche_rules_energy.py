@@ -32,9 +32,7 @@ for _path in (str(WRAPPER_ROOT), str(REPO_ROOT)):
         sys.path.insert(0, _path)
 
 from tests.test_octree_mesh import sdf2octree  # noqa: E402
-from src.triposg_wrapper.hierarchical_extraction import (  # noqa: E402
-    hierarchical_extraction,
-)
+from core.octree_hierarchy import hierarchical_extraction  # noqa: E402
 
 scipy_sparse = pytest.importorskip("scipy.sparse")
 

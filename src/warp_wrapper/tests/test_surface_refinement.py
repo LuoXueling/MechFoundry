@@ -17,9 +17,7 @@ from core.remeshing import (  # noqa: E402
     _surface_vertices_to_must_query_positions,
     resolve_explicit_surface_sdf_truncation,
 )
-from src.triposg_wrapper.hierarchical_extraction import (  # noqa: E402
-    hierarchical_extraction,
-)
+from core.octree_hierarchy import hierarchical_extraction  # noqa: E402
 
 
 def _legacy_surface_chain(vertices, init_depth, final_depth):

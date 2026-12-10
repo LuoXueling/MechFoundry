@@ -1,8 +1,29 @@
-"""Octree lattice keys, hanging-node invariants and cuts.
+"""Octree leaf mesher, lattice keys, hanging-node invariants and cuts.
 
-Three parts, in this order: the integer lattice keys every octree structure
-uses, the hanging-node invariant check of a solver mesh, and the octree cut
-(keyed leaf meshes, the legacy adapter, clamp and locate, the cut builder).
+Four parts, in this order: the keyed leaf mesher (leaves to the hex mesh that
+``sdf2octree`` returns), the integer lattice keys every octree structure uses,
+the hanging-node invariant check of a solver mesh, and the octree cut (keyed
+leaf meshes, the legacy adapter, clamp and locate, the cut builder).  Torch
+only; no Warp kernels.
+
+Leaf mesher for 2:1-balanced octrees on a cubic lattice (torch only)
+--------------------------------------------------------------------
+This part turns a set of octree leaves into the hex mesh that
+``sdf2octree`` returns: unique nodes, VTK-ordered elements, and the edge and
+face hanging-node rows.  It needs no dense lookup table.  Nodes are numbered
+by an integer *node key* packed from their finest-lattice coordinates, and
+hanging nodes are found by ``torch.searchsorted`` over the sorted node keys.
+
+Lattice and keys.  A depth-``D`` octree lives on the finest lattice
+``{0..N}^3`` with ``N = 2**D``.  A leaf at level ``m`` has its lowest corner (the *anchor*) at a
+multiple of its size ``s = 2**(D - m)``.  The node key of a lattice point is
+
+    key(i, j, k) = (i * (N + 1) + j) * (N + 1) + k,
+
+so sorting by key is lexicographic ``(i, j, k)`` order, which is the order of
+``torch.unique(coords, dim=0)``.  The key is linear in ``(i, j, k)``, so the key
+of a corner, edge midpoint or face centre is the anchor key plus a fixed
+multiple of ``s``.  Keys fit in int64 up to ``D = MAX_DEPTH``.
 
 Integer lattice keys for octree nodes and cells (stage C1a)
 -----------------------------------------------------------
@@ -11,8 +32,7 @@ the global cube lattice ``{0..N}^3``, ``N = 2**D``:
 
 * **Node key** ``(i*(N+1) + j)*(N+1) + k`` of the finest-lattice coordinates.
   Sorting by it is lexicographic ``(i, j, k)`` order, which is the node order
-  of ``sdf2octree``.  (Implemented in ``triposg_wrapper/octree_mesher.py`` and
-  re-exported here, so there is one formula.)
+  of ``sdf2octree``.  (Implemented once, in the leaf mesher above.)
 * **Morton code** of a cell at level ``l``: the bits of its level-``l``
   coordinates ``(x, y, z)`` interleaved as ``... x1 y1 z1 x0 y0 z0``.  The
   parent code is ``code >> 3``; the 8 children of a cell are its code ``<< 3``
@@ -63,7 +83,7 @@ it converts back to that dictionary (``to_octree_dict``).
 
 ``leaves_to_mesh`` reproduces ``sdf2octree`` bit for bit: node order, element
 order (VTK corners), edge and face hanging rows, SDF values and dtypes.  Both
-use ``triposg_wrapper/octree_mesher.py``.
+use the leaf mesher of the first part.
 
 Coarse levels for multigrid come from ``clamp_cut``; point location from
 ``locate`` (one Morton ``searchsorted``).  ``check_cut_invariants`` verifies
@@ -87,8 +107,6 @@ from __future__ import annotations
 
 import dataclasses
 import math
-import os
-import sys
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -97,20 +115,18 @@ from typing import Callable, Dict, List, Optional, Sequence, Union
 import numpy as np
 import torch
 
-_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
-
-from src.triposg_wrapper.octree_mesher import (  # noqa: E402
-    MAX_DEPTH,
-    hanging_rows,
-    key_to_ijk,
-    mesh_leaves,
-    node_key,
-)
-from src.triposg_wrapper.hierarchical_extraction import cast_query_points  # noqa: E402
-
 __all__ = [
+    # keyed leaf mesher
+    "HEX_CORNERS",
+    "HEX_EDGES",
+    "HEX_FACES",
+    "centered_frame_dict",
+    "centered_positions",
+    "hanging_rows",
+    "mesh_leaves",
+    "sdf2octree",
+    "octree_frame_dict",
+    "octree2vtu",
     # lattice keys
     "MAX_DEPTH",
     "node_key",
@@ -124,6 +140,7 @@ __all__ = [
     "CutInvariantReport",
     "check_hanging_tables",
     "cast_query_points",
+    "lattice_query_points",
     # hanging-node invariants of a mesh
     "InvariantReport",
     "check_hanging_invariants",
@@ -156,7 +173,358 @@ __all__ = [
     "compact_keyed_entries",
     "trimmed_hanging_rows",
     "KEYED_ENTRIES",
-]
+]# ===========================================================================
+# Keyed leaf mesher
+# ===========================================================================
+
+
+# (2**20 + 1)**3 < 2**61: node keys and level-20 Morton codes fit in int64.
+MAX_DEPTH = 20
+
+# VTK hexahedron corner order (the order sdf2octree has always used).
+HEX_CORNERS = (
+    (0, 0, 0),
+    (1, 0, 0),
+    (1, 1, 0),
+    (0, 1, 0),
+    (0, 0, 1),
+    (1, 0, 1),
+    (1, 1, 1),
+    (0, 1, 1),
+)
+# The 12 edges as pairs of local corners (same order as sdf2octree).
+HEX_EDGES = (
+    (0, 1), (1, 2), (2, 3), (3, 0),
+    (4, 5), (5, 6), (6, 7), (7, 4),
+    (0, 4), (1, 5), (2, 6), (3, 7),
+)
+# The 6 faces as quadruples of local corners (same order as sdf2octree).
+HEX_FACES = (
+    (0, 1, 2, 3),
+    (4, 5, 6, 7),
+    (0, 1, 5, 4),
+    (1, 2, 6, 5),
+    (2, 3, 7, 6),
+    (3, 0, 4, 7),
+)
+
+
+def _check_depth(depth):
+    depth = int(depth)
+    if not 0 <= depth <= MAX_DEPTH:
+        raise ValueError(f"octree depth {depth} outside [0, {MAX_DEPTH}]")
+    return depth
+
+
+def node_key(ijk, depth):
+    """Pack finest-lattice coordinates ``ijk[..., 3]`` into int64 node keys."""
+    n1 = (1 << _check_depth(depth)) + 1
+    ijk = ijk.long()
+    return (ijk[..., 0] * n1 + ijk[..., 1]) * n1 + ijk[..., 2]
+
+
+def key_to_ijk(key, depth):
+    """Inverse of :func:`node_key`: int64 keys -> ``(..., 3)`` coordinates."""
+    n1 = (1 << _check_depth(depth)) + 1
+    key = key.long()
+    k = key % n1
+    ij = key // n1
+    return torch.stack((ij // n1, ij % n1, k), dim=-1)
+
+
+def centered_frame_dict(domain_length, depth):
+    """The lattice frame of ``sdf2octree(..., domain_length)`` as a plain dict.
+
+    The cube ``[-L/2, L/2]^3`` with ``2**depth`` cells per side: ``origin`` is
+    the position of lattice point (0, 0, 0) and ``spacing`` the finest cell
+    size, per axis.  Producers store it as the mesh dictionary's ``frame``
+    entry; ``LatticeFrame.from_dict`` reads it
+    (``LatticeFrame.centered_cube(L, depth).to_dict()`` is the same dict).
+    """
+    L = float(domain_length)
+    h = L / (2 ** _check_depth(depth))
+    return {"origin": [-L / 2] * 3, "spacing": [h] * 3, "depth": int(depth), "domain_length": L}
+
+
+def centered_positions(ijk, domain_length, depth):
+    """Exact float64 positions of lattice points in the centred cube.
+
+    ``origin + ijk * spacing`` with ``origin = -L/2`` and ``spacing = L/2**D``
+    (``centered_frame_dict``), the same arithmetic as
+    ``LatticeFrame.positions``.  Rounding the
+    result once to float32 gives the correctly rounded float32 position.
+    """
+    L = float(domain_length)
+    h = L / (2 ** _check_depth(depth))
+    return ijk.to(torch.float64) * h + (-L / 2)
+
+
+def _corner_offset_keys(depth, device):
+    """Keys of the 8 unit corner offsets (key is linear, so offsets add)."""
+    n1 = (1 << depth) + 1
+    return torch.tensor(
+        [(dx * n1 + dy) * n1 + dz for dx, dy, dz in HEX_CORNERS],
+        dtype=torch.long,
+        device=device,
+    )
+
+
+def _lookup(sorted_keys, queries):
+    """Index of each query in ``sorted_keys``, or -1 when absent."""
+    if sorted_keys.numel() == 0:
+        return torch.full_like(queries, -1)
+    pos = torch.searchsorted(sorted_keys, queries)
+    pos_c = pos.clamp(max=sorted_keys.numel() - 1)
+    hit = sorted_keys[pos_c] == queries
+    return torch.where(hit, pos_c, torch.full_like(pos_c, -1))
+
+
+def hanging_rows(node_keys, elements, anchor_key, scale, depth):
+    """Edge and face hanging rows of a leaf mesh, by ``searchsorted``.
+
+    A leaf coarser than the finest level has integer edge midpoints and face
+    centres.  If one of them is a mesh node, it is a slave whose masters are
+    the edge ends (edge row) or the face corners (face row).  Masters are
+    sorted inside each row and the rows are deduplicated with
+    ``torch.unique(dim=0)``, exactly as ``sdf2octree`` has always done.
+    Finest leaves never contribute (their midpoints are not lattice points),
+    so only coarse leaves are scanned.
+
+    Args:
+        node_keys: sorted unique int64 node keys ``[V]``.
+        elements: int64 ``[M, 8]`` connectivity into ``node_keys`` (VTK order).
+        anchor_key: int64 ``[M]`` node key of each leaf's corner 0.
+        scale: int64 ``[M]`` leaf size in finest cells (``2**(D - level)``).
+        depth: the finest level ``D``.
+
+    Returns:
+        ``(edge_hanging [He, 3], face_hanging [Hf, 5])`` int64 tensors.
+    """
+    device = elements.device
+    coarse = torch.nonzero(scale > 1).squeeze(1)
+    empty_e = torch.empty((0, 3), device=device, dtype=torch.long)
+    empty_f = torch.empty((0, 5), device=device, dtype=torch.long)
+    if coarse.numel() == 0:
+        return empty_e, empty_f
+
+    off = _corner_offset_keys(depth, device)
+    ak = anchor_key[coarse].unsqueeze(1)
+    half = (scale[coarse] // 2).unsqueeze(1)
+    elems = elements[coarse]
+
+    # --- edges: midpoint = anchor + (s/2) * (off_a + off_b)
+    e = torch.tensor(HEX_EDGES, dtype=torch.long, device=device)
+    mid_keys = ak + half * (off[e[:, 0]] + off[e[:, 1]]).unsqueeze(0)  # (C, 12)
+    mid_idx = _lookup(node_keys, mid_keys)
+    hit = mid_idx >= 0
+    if hit.any():
+        ends = elems[:, e.reshape(-1)].reshape(-1, 12, 2)[hit]  # (H, 2)
+        ends, _ = ends.sort(dim=1)
+        raw = torch.cat([mid_idx[hit].unsqueeze(1), ends], dim=1)
+        edge_hanging = torch.unique(raw, dim=0)
+    else:
+        edge_hanging = empty_e
+
+    # --- faces: centre = anchor + (s/2) * (sum of the 4 corner offsets) / 2
+    f = torch.tensor(HEX_FACES, dtype=torch.long, device=device)
+    ctr_keys = ak + half * (off[f].sum(dim=1) // 2).unsqueeze(0)  # (C, 6)
+    ctr_idx = _lookup(node_keys, ctr_keys)
+    hit = ctr_idx >= 0
+    if hit.any():
+        corners = elems[:, f.reshape(-1)].reshape(-1, 6, 4)[hit]  # (H, 4)
+        corners, _ = corners.sort(dim=1)
+        raw = torch.cat([ctr_idx[hit].unsqueeze(1), corners], dim=1)
+        face_hanging = torch.unique(raw, dim=0)
+    else:
+        face_hanging = empty_f
+
+    return edge_hanging, face_hanging
+
+
+def mesh_leaves(anchors, levels, depth):
+    """Build nodes, elements and hanging rows from a set of octree leaves.
+
+    The leaves may be any set of disjoint, lattice-aligned cells; hanging rows
+    are meaningful for 2:1-balanced sets.  Elements are returned in
+    lexicographic anchor order (the order of ``torch.nonzero`` on a dense
+    level array) and nodes in lexicographic coordinate order (the order of
+    ``torch.unique(dim=0)``), so the result equals ``sdf2octree`` bit for bit.
+
+    Args:
+        anchors: ``[M, 3]`` integer finest-lattice coordinates of each leaf's
+            lowest corner.
+        levels: ``[M]`` integer leaf levels (``1 <= level <= depth``).
+        depth: finest level ``D``.
+
+    Returns:
+        dict with
+          ``node_keys``  int64 ``[V]`` sorted node keys,
+          ``elements``   int64 ``[M, 8]`` VTK-ordered connectivity,
+          ``edge_hanging`` int64 ``[He, 3]``, ``face_hanging`` int64 ``[Hf, 5]``,
+          ``order``      int64 ``[M]`` input index of each output element, or
+                         ``None`` when the input was already in anchor order,
+          ``scale``      int64 ``[M]`` element size in finest cells (output order).
+    """
+    depth = _check_depth(depth)
+    anchors = anchors.long()
+    levels = levels.long()
+    device = anchors.device
+    if anchors.ndim != 2 or anchors.shape[1] != 3:
+        raise ValueError(f"anchors must be [M, 3], got {tuple(anchors.shape)}")
+    if levels.shape != anchors.shape[:1]:
+        raise ValueError("levels must be [M] and match anchors")
+
+    anchor_key = node_key(anchors, depth)
+    order = None
+    if anchor_key.numel() > 1 and not bool((anchor_key[1:] > anchor_key[:-1]).all()):
+        anchor_key, order = anchor_key.sort()
+        levels = levels[order]
+        if not bool((anchor_key[1:] > anchor_key[:-1]).all()):
+            raise ValueError("two leaves share an anchor")
+
+    scale = torch.ones_like(levels) << (depth - levels)
+    off = _corner_offset_keys(depth, device)
+    corner_keys = anchor_key.unsqueeze(1) + scale.unsqueeze(1) * off.unsqueeze(0)
+    node_keys, inverse = torch.unique(
+        corner_keys.reshape(-1), sorted=True, return_inverse=True
+    )
+    del corner_keys
+    elements = inverse.reshape(-1, 8)
+
+    edge_hanging, face_hanging = hanging_rows(
+        node_keys, elements, anchor_key, scale, depth
+    )
+    return {
+        "node_keys": node_keys,
+        "elements": elements,
+        "edge_hanging": edge_hanging,
+        "face_hanging": face_hanging,
+        "order": order,
+        "scale": scale,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dense level arrays (the extractor's output) to meshes
+# ---------------------------------------------------------------------------
+
+
+def octree_frame_dict(domain_length, depth):
+    """Lattice frame of ``sdf2octree(..., domain_length)`` at ``depth`` (a plain
+    dict; see ``centered_frame_dict``)."""
+    return centered_frame_dict(domain_length, depth)
+
+
+def sdf2octree(cell_tensor, sdf_tensor, domain_length=1.0):
+    """
+    Generates a Hex mesh directly from an explicit octree cell tracking tensor,
+    including hanging node constraints for non-conforming interfaces.
+
+    Assumes a 2:1 balanced octree.
+
+    Nodes are numbered by integer lattice keys and hanging nodes are found by
+    ``searchsorted`` over the sorted keys (``mesh_leaves``), so
+    no dense ``(2**depth+1)**3`` lookup table is built.  The output is
+    bit-identical to the former dense-table implementation.
+
+    Args:
+        cell_tensor (Tensor): (2**depth, 2**depth, 2**depth) tensor where non-zero
+                              values represent the refinement level 'm' of an element anchor.
+        sdf_tensor (Tensor): (2**depth+1, 2**depth+1, 2**depth+1) tensor of nodal SDF values.
+        domain_length (float): The physical size of the cubic domain.
+
+    Returns:
+        nodes (Tensor): (V, 3) float32 unique vertices in physical space, in
+            lexicographic (i, j, k) lattice order: the float64 lattice
+            positions rounded once (correctly rounded).
+        node_sdf (Tensor): (V,) SDF values strictly for the active nodes.
+        elements (Tensor): (M, 8) Hex connectivity indices (VTK corner order),
+            in lexicographic anchor order.
+        edge_hanging (Tensor): (H_e, 3) Edge hanging node constraints. Each row is
+            [hanging_node_idx, neighbor1_idx, neighbor2_idx] where the hanging node
+            sits at the midpoint of the parent edge. Neighbors are sorted.
+        face_hanging (Tensor): (H_f, 5) Face hanging node constraints. Each row is
+            [hanging_node_idx, n1, n2, n3, n4] where the hanging node sits at the
+            center of the parent face. Neighbors are sorted.
+    """
+    # 1. Leaves: anchors in lexicographic order and their levels
+    active_mask = cell_tensor > 0
+    anchors = torch.nonzero(active_mask)  # Shape: (N, 3) grid indices
+    levels = cell_tensor[active_mask]  # Shape: (N,) refinement levels (m)
+    depth = int(np.log2(cell_tensor.shape[0]))
+
+    # 2. Nodes, connectivity and hanging rows from sorted lattice keys
+    mesh = mesh_leaves(anchors, levels, depth)
+    unique_grid_coords = key_to_ijk(mesh["node_keys"], depth)
+
+    # 3. Physical coordinates (the grid ranges from 0 to 2**depth): exact
+    #    float64 positions from the lattice keys, rounded once to float32
+    nodes = centered_positions(unique_grid_coords, domain_length, depth).float()
+
+    # 4. Exact SDF values of the active nodes
+    i, j, k = (
+        unique_grid_coords[:, 0],
+        unique_grid_coords[:, 1],
+        unique_grid_coords[:, 2],
+    )
+    node_sdf = sdf_tensor[i, j, k]
+
+    return nodes, node_sdf, mesh["elements"], mesh["edge_hanging"], mesh["face_hanging"]
+
+
+def octree2vtu(nodes, node_sdf, elements, output_dir="octree_output"):
+    """
+    Exports the generated PyTorch octree mesh to ParaView VTU format
+    using the custom VTUWriter class.
+
+    Args:
+        nodes (torch.Tensor): (V, 3) tensor of vertices.
+        node_sdf (torch.Tensor): (V,) tensor of SDF values.
+        elements (torch.Tensor): (M, 8) tensor of hexahedral connectivity.
+        output_dir (str): Folder to save the .vtu and .pvd files.
+    """
+    from .vtu_writer import VTUWriter
+
+    print(
+        f"Preparing mesh for export ({nodes.shape[0]} nodes, {elements.shape[0]} elements)..."
+    )
+
+    # 1. Safely move PyTorch tensors from CUDA to CPU NumPy arrays
+    points_np = nodes.detach().cpu().numpy()
+    cells_np = elements.detach().cpu().numpy()
+    sdf_np = node_sdf.detach().cpu().numpy()
+
+    # 2. Setup the VTK cell types
+    # 12 is the universal VTK identifier for VTK_HEXAHEDRON
+    n_elements = cells_np.shape[0]
+    cell_types_np = np.full(n_elements, 12, dtype=np.uint8)
+
+    # 3. Construct the mesh_info dictionary expected by VTUWriter
+    mesh_info = {
+        "dim": 3,
+        "points": points_np,
+        "cells": cells_np,
+        "cell_types": cell_types_np,
+    }
+
+    # 4. Initialize the writer
+    # Note: VTUWriter will automatically call _fix_hex_orientation()
+    # ensuring your elements don't look twisted in ParaView!
+    writer = VTUWriter(
+        output_dir=output_dir, mesh_info=mesh_info, fix_orientation=False
+    )
+
+    # 5. Define the Nodal Fields (PointData)
+    fields = {"SDF": sdf_np}
+
+    # 6. Save the data
+    # We use time=0.0 since this is a static mesh
+    writer.save_timestep(time=0.0, fields=fields)
+
+    # 7. Write the PVD collection file
+    pvd_path = writer.write_pvd()
+
+    print(f"Export successful! You can now open {pvd_path} in ParaView.")
 
 
 # ===========================================================================
@@ -310,7 +678,7 @@ class LatticeFrame:
     the position of lattice point (0, 0, 0), the cube corner.  ``domain_length``
     is set only for the centred cube that ``sdf2octree`` uses.  Node positions
     are these float64 values, rounded once to float32 where float32 is stored
-    (``sdf2octree`` uses the same arithmetic, ``octree_mesher.centered_positions``).
+    (``sdf2octree`` uses the same arithmetic, ``centered_positions``).
     """
 
     origin: tuple
@@ -407,6 +775,33 @@ def keys_from_positions(nodes: torch.Tensor, frame: LatticeFrame, tol: float = 1
     """Node keys of positions in ``frame``; checks the rounding residual."""
     ijk, _ = frame.ijk_from_positions(nodes, tol)
     return node_key(ijk, frame.depth)
+
+
+# ---------------------------------------------------------------------------
+# Query points
+# ---------------------------------------------------------------------------
+
+
+def cast_query_points(x: torch.Tensor) -> torch.Tensor:
+    """Cast SDF query coordinates to the dtype every SDF source receives.
+
+    float32.  Lattice positions are computed in float64 and rounded once
+    here, so a query point is the correctly rounded lattice point (float16
+    moved points by up to 4.6% of a finest cell at depth 8 when the cube's
+    half-side is not a power of two; Probe A).  Every SDF query path
+    (``hierarchical_extraction``, the sub-cell quadrature, the
+    shape-optimization samplers) goes through this function.
+    """
+    return x.to(torch.float32)
+
+
+def lattice_query_points(idx: torch.Tensor, bbox_min, bbox_max, level: int) -> torch.Tensor:
+    """Query positions of level-``level`` lattice indices ``idx[..., 3]``:
+    ``bbox_min + idx * (bbox_max - bbox_min) / 2**level`` in float64, rounded
+    once to float32."""
+    lo = torch.as_tensor(bbox_min, dtype=torch.float64, device=idx.device)
+    hi = torch.as_tensor(bbox_max, dtype=torch.float64, device=idx.device)
+    return cast_query_points(lo + idx.to(torch.float64) * ((hi - lo) / (2**level)))
 
 
 # ---------------------------------------------------------------------------
@@ -1507,8 +1902,7 @@ class CutSpec:
         ``frame``, ...) are kept: shape optimization reads them.
 
         Producers call it when they get an ``octree_cut_request``; it is a
-        method so that ``triposg_wrapper`` producers can call it without
-        importing ``warp_wrapper.core``.
+        method, so producers that hold the class need no other import.
         """
         from .octree_hierarchy import HierarchicalOctree
 

@@ -5,7 +5,7 @@ Drop-in replacement for ``pipe.latent2sdf`` that uses
 The resulting ``(grid_sdf, anchors)`` tensors feed directly into ``sdf2octree``.
 """
 
-import types
+import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
@@ -14,8 +14,6 @@ import torch
 import trimesh
 import trimesh.proximity
 import warp as wp
-
-from .hierarchical_extraction import hierarchical_extraction
 
 
 # ---------------------------------------------------------------------------
@@ -41,38 +39,23 @@ def _sdf_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Lazy import for sdf2octree (avoids triggering TripoSG dependency chain
-# in src/utils.py's top-level ``from .dependency.TripoSG...`` imports).
+# The solver's octree code (``core.octree_cut``, ``core.octree_hierarchy``)
 # ---------------------------------------------------------------------------
 
-_sdf2octree_fn = None
-_utils_mod = None
 
+def _octree_core():
+    """``(core.octree_cut, core.octree_hierarchy)``, imported on first use.
 
-def _get_sdf2octree():
-    return _get_utils().sdf2octree
+    They are imported under the solver's own package name ``core`` (with
+    ``src/warp_wrapper`` on ``sys.path``), so a process that also runs the
+    solver loads them once.  Importing this module itself stays light.
+    """
+    root = str(Path(__file__).resolve().parents[1] / "warp_wrapper")
+    if root not in sys.path:
+        sys.path.append(root)
+    from core import octree_cut, octree_hierarchy
 
-
-def _get_utils():
-    global _utils_mod, _sdf2octree_fn
-    if _utils_mod is not None:
-        return _utils_mod
-
-    utils_path = Path(__file__).parent / "utils.py"
-    source = utils_path.read_text()
-    lines = source.split("\n")
-    clean = []
-    for line in lines:
-        if line.strip().startswith("from ."):
-            clean.append("pass  # skipped relative import")
-        else:
-            clean.append(line)
-    mod = types.ModuleType("_proj_utils")
-    mod.__file__ = str(utils_path)
-    exec(compile("\n".join(clean), str(utils_path), "exec"), mod.__dict__)
-    _sdf2octree_fn = mod.sdf2octree
-    _utils_mod = mod
-    return mod
+    return octree_cut, octree_hierarchy
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +259,7 @@ def trimesh_to_sdf(
     geometric_func = make_trimesh_geometric_func(
         mesh, device=device, chunk_size=chunk_size
     )
-    return hierarchical_extraction(
+    return _octree_core()[1].hierarchical_extraction(
         geometric_func=geometric_func,
         bounds=bounds,
         init_octree_depth=init_octree_depth,
@@ -327,8 +310,7 @@ def trimesh_to_octree(
     octree_cut_request : CutSpec or None
         Optional ``warp_wrapper.core.octree_cut.CutSpec`` (regions in the
         frame of the nodes).  With it, the mesh is a cut of the extractor's
-        hierarchy, made by the request's own ``apply_to`` (so this module
-        does not import ``warp_wrapper.core``), and the dictionary also
+        hierarchy, made by the request's own ``apply_to``, and the dictionary also
         carries ``node_keys``, ``elem_level``, ``elem_code`` and
         ``octree_cut``.  ``None`` meshes the extractor's leaves.
 
@@ -341,7 +323,7 @@ def trimesh_to_octree(
         plain dict) and, when non-empty, ``"edge_hanging"``,
         ``"face_hanging"``.
     """
-    sdf2octree = _get_sdf2octree()
+    octree_cut = _octree_core()[0]
 
     grid_sdf, anchors = trimesh_to_sdf(
         mesh,
@@ -361,14 +343,14 @@ def trimesh_to_octree(
                 "octree_depth": octree_depth,
                 "bounds": bounds,
                 "domain_length": domain_length,
-                "frame": _get_utils().octree_frame_dict(domain_length, octree_depth),
+                "frame": octree_cut.octree_frame_dict(domain_length, octree_depth),
             },
             base_level=init_octree_depth,
             position_mode="f32",
             sdf_key="node_sdf",
         )
 
-    nodes, node_sdf, elements, edge_h, face_h = sdf2octree(
+    nodes, node_sdf, elements, edge_h, face_h = octree_cut.sdf2octree(
         anchors,
         grid_sdf,
         domain_length,
@@ -384,7 +366,7 @@ def trimesh_to_octree(
         "octree_depth": octree_depth,
         "bounds": bounds,
         "domain_length": domain_length,
-        "frame": _get_utils().octree_frame_dict(domain_length, octree_depth),
+        "frame": octree_cut.octree_frame_dict(domain_length, octree_depth),
     }
     if edge_h is not None and len(edge_h) > 0:
         result["edge_hanging"] = edge_h

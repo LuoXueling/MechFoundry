@@ -451,19 +451,7 @@ class TestIntegrationWithSolver:
         import types
         import torch
 
-        # Import sdf2octree
-        PROJECT_SRC = ROOT_DIR.parent.parent / "src"
-        utils_path = PROJECT_SRC / "triposg_wrapper" / "utils.py"
-        source = utils_path.read_text()
-        lines = source.split("\n")
-        clean = [
-            "pass  # skipped relative import" if l.strip().startswith("from .") else l
-            for l in lines
-        ]
-        mod = types.ModuleType("_proj_utils")
-        mod.__file__ = str(utils_path)
-        exec(compile("\n".join(clean), str(utils_path), "exec"), mod.__dict__)
-        sdf2octree = mod.sdf2octree
+        from core.octree_cut import sdf2octree
 
         from core.neoHookean import OctreeNeoHookean
 
@@ -537,18 +525,7 @@ class TestIntegrationWithSolver:
         import types
         import torch
 
-        PROJECT_SRC = ROOT_DIR.parent.parent / "src"
-        utils_path = PROJECT_SRC / "triposg_wrapper" / "utils.py"
-        source = utils_path.read_text()
-        lines = source.split("\n")
-        clean = [
-            "pass  # skipped relative import" if l.strip().startswith("from .") else l
-            for l in lines
-        ]
-        mod = types.ModuleType("_proj_utils")
-        mod.__file__ = str(utils_path)
-        exec(compile("\n".join(clean), str(utils_path), "exec"), mod.__dict__)
-        sdf2octree = mod.sdf2octree
+        from core.octree_cut import sdf2octree
 
         from core.neoHookean import OctreeNeoHookean
 

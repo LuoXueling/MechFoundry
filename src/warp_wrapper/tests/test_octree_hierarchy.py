@@ -164,9 +164,7 @@ def _recorded_extraction(name, depth):
     """Run today's extractor with a recording SDF source; return
     ``(grid_sdf, anchors, L, queried_keys)``."""
     utils, ts = C1A._modules()
-    he = C1A._load_source_module(
-        "_c1b_he", C1A.PROJECT_SRC / "triposg_wrapper" / "hierarchical_extraction.py"
-    )
+    he = _he()
     mesh, half = C1A._mesh(name)
     base = ts.make_trimesh_geometric_func(mesh, device="cpu")
     seen = []
@@ -266,9 +264,9 @@ def test_sdf_at_keys_and_sample():
 # Analytic SDFs: classes and eta
 # ---------------------------------------------------------------------------
 def _he():
-    return C1A._load_source_module(
-        "_c1b_he2", C1A.PROJECT_SRC / "triposg_wrapper" / "hierarchical_extraction.py"
-    )
+    from core import octree_hierarchy
+
+    return octree_hierarchy
 
 
 @functools.lru_cache(maxsize=None)
