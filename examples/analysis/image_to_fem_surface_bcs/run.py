@@ -204,7 +204,6 @@ def main():
         "neumann_bcs_dict": {neumann_sel: (0.0, -0.005, 0.0)},
         # ---- Nitsche ----
         "phase_field_epsilon": 0.5 * h_target,
-        "update_beta_per_newton": False,
         "sharp_volumetric": False,
         # ---- precision ----
         "use_mixed_precision": True,

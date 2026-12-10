@@ -73,15 +73,14 @@ def test_the_supports_row_names_one_change_and_no_solver_setting(tmp_path):
     assert "scale_system" not in section and "beta_max_over_e" not in section
     # thresholds and remedies only: no held-out case's measurements
     assert "held-out" not in section and "Newton iteration" not in section
-    # and the scaling is the ladder's last rung, after the β cap, never earlier
+    # and the scaling is the ladder's last rung, never earlier; the β cap is no rung (Probe D: PCG
+    # diverged with it)
     settings = (SCRIPTS.parent / "references" / "solver_settings.md").read_text(encoding="utf-8")
     ladder = settings.split("- **Linear solver fails**", 1)[1].split("- **Large deformation**", 1)[0]
-    assert "2. `beta_max_over_e: 500`" in ladder and "3. last resort" in ladder
-    assert ladder.index("2. `beta_max_over_e") < ladder.index("`scale_system_to_unit_diagonal: true`")
-    assert "`scale_system_to_unit_diagonal: true`" not in ladder.split("3. last resort", 1)[0]
-    # the ladder row says beta_max_over_e does nothing with parts
-    assert "a uniform material only" in text
-    settings = (SCRIPTS.parent / "references" / "solver_settings.md").read_text(encoding="utf-8")
+    assert "1. `use_mixed_precision: true`" in ladder and "2. last resort" in ladder
+    assert "beta_max_over_e" not in ladder
+    assert "`scale_system_to_unit_diagonal: true`" not in ladder.split("2. last resort", 1)[0]
+    # the settings table says beta_max_over_e does nothing with parts
     assert "1 or more" in settings and "not applied" in settings
     nxt = drive.solve_failure_next(tmp_path, {}, _stall("5.137e+01"), {"solve": 4})
     assert "no fallback ran" in nxt and "Supports, components and parts" in nxt
@@ -93,19 +92,26 @@ def test_the_supports_row_names_one_change_and_no_solver_setting(tmp_path):
 
 def test_a_stall_names_the_solvers_own_remedy_first_and_its_retry_is_free(tmp_path):
     (tmp_path / "operator").mkdir()
-    plan = {"material": {"mode": "uniform"}}
-    nxt = drive.solve_failure_next(tmp_path, plan, _stall("2.0e-02"), {"solve": 2})
-    assert "plan.settings.beta_max_over_e: 500" in nxt and "not counted" in nxt
+    plan = {"material": {"mode": "uniform"}, "settings": {"use_mixed_precision": False}}
+    stall = _stall("2.0e-02", float32=True) + ", then use_mixed_precision=True, to assemble in float64"
+    nxt = drive.solve_failure_next(tmp_path, plan, stall, {"solve": 2})
+    assert "plan.settings.use_mixed_precision: true" in nxt and "not counted" in nxt
     assert "scale_system_to_unit_diagonal" not in nxt          # measured to rescue none
+    assert "beta_max_over_e" not in nxt                         # PCG diverged with it (Probe D)
     # the plan sets it: that retry is the uncounted one, once
     assert not drive.remedy_retry(tmp_path, plan)
-    tried = {**plan, "settings": {"beta_max_over_e": 500}}
+    tried = {**plan, "settings": {"use_mixed_precision": True}}
     # a retry that changes anything else as well is counted
-    assert not drive.remedy_retry(tmp_path, {**tried, "settings": {"beta_max_over_e": 500, "load_steps": 5}})
+    assert not drive.remedy_retry(tmp_path, {**tried, "settings": {"use_mixed_precision": True, "load_steps": 5}})
     assert not drive.remedy_retry(tmp_path, {**tried, "regions": "Fix the other end."})
     assert drive.remedy_retry(tmp_path, tried) and not drive.remedy_retry(tmp_path, tried)
     # named once: a later stall goes on to the ladder
-    assert "not counted" not in drive.solve_failure_next(tmp_path, plan, _stall("2.0e-02"))
+    assert "not counted" not in drive.solve_failure_next(tmp_path, plan, stall)
+    # a float64 stall names only the β cap the runner no longer takes: no remedy, the ladder
+    other = tmp_path / "f64"
+    (other / "operator").mkdir(parents=True)
+    nxt = drive.solve_failure_next(other, {"material": {"mode": "uniform"}}, _stall("2.0e-02"), {"solve": 2})
+    assert "not counted" not in nxt and "beta_max_over_e: 500" not in nxt
 
 
 def test_unit_diagonal_is_the_last_rung_once_the_others_are_spent(tmp_path):
@@ -150,15 +156,15 @@ def test_a_failed_fallback_names_the_triage_change_before_the_ladder(tmp_path, m
     value = drive.solve_fallback(args, session, _stall("4.1e-02"), {})
     assert "did not converge either" in value["next"] and "The one change: nu 0.45" in value["next"]
     assert "thin-member row" not in value["next"]
-    # with no triage cause the setting the solver's message names is next, then the ladder: with the
-    # β cap spent and solves left, its last rung, the unit-diagonal scaling
+    # with no triage cause (and no setting the runner takes from the message: not the β cap) the
+    # ladder, then, one ladder change spent and solves left, its last rung, the unit-diagonal scaling
     plain = _parts_session(tmp_path / "plain", [(0, 7e10, 0.33)], mode="uniform")
     value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {})
-    assert "plan.settings.beta_max_over_e: 500" in value["next"]
-    value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {"settings": {"beta_max_over_e": 500}})
+    assert "thin-member row" in value["next"] and "beta_max_over_e" not in value["next"]
+    value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {})
     assert "last resort" in value["next"] and "scale_system_to_unit_diagonal: true" in value["next"]
     # once: the next failure is back on the ladder's text
-    value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {"settings": {"beta_max_over_e": 500}})
+    value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {})
     assert "thin-member row" in value["next"]
 
 

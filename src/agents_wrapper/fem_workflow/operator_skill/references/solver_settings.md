@@ -20,7 +20,7 @@ keeps the rest (the driver's `notes` name them). The card also shows
 | `phase_field_epsilon_factor` | 0.5 | diffuse-boundary width ε = f·h | leave it; 1.0 smooths slivers at a cost in accuracy |
 | `line_search_enabled` | false | Armijo backtracking in Newton | when Newton oscillates or diverges (rel > 1) under large loads |
 | `scale_system_to_unit_diagonal` | false | Jacobi-scales the linear system; the reported ‖b − Kx‖/‖b‖ is then the scaled system's | §2's last rung only (it once raised the residual); failed with it on earlier: remove it first |
-| `beta_max_over_e` | null | caps the Nitsche penalty β at this multiple of E (uniform only) | the same stall message; try 100–1000. It weakens support enforcement: check support motion. Keep it only if ‖b − Kx‖/‖b‖ drops |
+| `beta_max_over_e` | null | caps the Nitsche penalty β at this multiple of E (with `parts` or `vomp` not applied) | never: 200–500 made PCG diverge, 1000 did nothing (depth 8) |
 | `sdf_bc_fix_method` | `mask` | how BC patches survive optimization remeshes: the SDF is frozen there (faces may drift slightly) | keep it; `zip` (iteration-0 patch stitched back) needs clean BC patches (§4) |
 | `gd_lr` | 0.01 | the gradient step on the SDF (units of length²) | **calibrate for every optimization** (§4) |
 | `gd_lr_auto` | false | sizes `gd_lr` at each update so the largest SDF move is a·ε (a: `gd_lr_auto_fraction`, 0.5); steps never shrink: runs end at `max_optimize_iters` | a calibrated or recommended `gd_lr` fails; then lower a |
@@ -36,7 +36,7 @@ keeps the rest (the driver's `notes` name them). The card also shows
 `reinit_n_iters` is gone; a plan's is dropped.
 
 **Fixed by the workflow:** gradient descent on the SDF, marching-cubes re-initialisation, the
-AMG backend, neo-Hookean material, no output of deformed GLBs.
+linear solver (GMG, AMG fallback; others via `solve-backend`), neo-Hookean material, no output of deformed GLBs.
 
 ## 2. Forward-solve recipes
 
@@ -49,13 +49,11 @@ AMG backend, neo-Hookean material, no output of deformed GLBs.
   setting below helps; the stop's `next` names the change in the supports, components or parts.
 - **Linear solver fails** (`JAX-AMG solve failed … NOT_CONVERGED after 1000 iterations
   (||b - Kx||/||b||=…)`, under 1): SKILL.md's order (procedure step 3): `solve-backend` first
-  (the runner runs it); then a triage cause the stop's `next` names; only then one change at a
-  time, comparing ‖b − Kx‖/‖b‖ after each:
+  (the runner runs it); then a triage cause the stop's `next` names; then, comparing
+  ‖b − Kx‖/‖b‖:
   1. `use_mixed_precision: true`, if the run was float32;
-  2. `beta_max_over_e: 500` (uniform material only: with `parts` or `vomp` it is not applied; on
-     members under about 4 leaves it makes the residual worse: skip it);
-  3. last resort, all above failed and a solve left (`next` names it):
-     `scale_system_to_unit_diagonal: true`, once. Its residual is the scaled system's: only
+  2. last resort, with a solve left (`next` names it): `scale_system_to_unit_diagonal: true`,
+     once. Its residual is the scaled system's: only
      Newton's unscaled check validates it; the report says so. Failed too: remove it, report it.
 
   No scaling earlier (§1). Do not lower the depth to escape it. A `solve-backend` result
@@ -67,8 +65,7 @@ AMG backend, neo-Hookean material, no output of deformed GLBs.
   should change by 10 % or less. Peak stress at a clamped edge or re-entrant corner keeps
   rising (singular): quote stresses away from it (judging_results.md).
 
-**Measured** (scales with node count): depth 7, 45–83k nodes, float64: one Newton
-step, 7–12 s, +4.5–6.1 GB; depth 8, 210–264k nodes: 18–19 s, about 19–20 GB.
+**Measured** time and VRAM per depth: gpu_usage.md (scales with node count).
 
 ## 3. Reading a failed solve
 

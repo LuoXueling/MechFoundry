@@ -8784,26 +8784,28 @@ def test_the_solver_panel_shows_no_error_box_for_a_failed_solve(tmp_path):
     assert "solver_failure_notes(failure)" in ast.get_source_segment(app, panel)
 
 
-def test_the_linear_solver_setting_defaults_to_jaxamg_and_offers_pyamgx():
+def test_the_linear_solver_setting_defaults_to_gmg_and_offers_amgx():
     from pydantic import ValidationError
 
     from src.agents_wrapper.fem_workflow.models import (
         LINEAR_SOLVER_LABELS, LINEAR_SOLVERS, ShapeOptSettings, WorkflowState,
     )
 
-    assert ShapeOptSettings().linear_solver == "jaxamg"
-    assert LINEAR_SOLVERS == ("jaxamg", "pyamgx")
-    assert LINEAR_SOLVER_LABELS == {"jaxamg": "JAX-AMG (default)", "pyamgx": "pyamgx"}
+    assert ShapeOptSettings().linear_solver == "gmg"
+    assert LINEAR_SOLVERS == ("gmg", "jaxamg", "pyamgx")
+    assert LINEAR_SOLVER_LABELS == {
+        "gmg": "Geometric multigrid (default)", "jaxamg": "JAX-AMG", "pyamgx": "pyamgx"}
+    assert ShapeOptSettings(linear_solver="jaxamg").linear_solver == "jaxamg"
     assert ShapeOptSettings(linear_solver="pyamgx").linear_solver == "pyamgx"
     for other in ("amgx", "native", "PyAMGX", ""):
         with pytest.raises(ValidationError):
             ShapeOptSettings(linear_solver=other)
-    # A session (or a case.json) stored before the setting existed runs JAX-AMG.
+    # A session (or a case.json) stored without the setting runs the default.
     old = WorkflowState(session_id="s", session_dir="/tmp/s").model_dump(mode="json")
     old["shape_opt"].pop("linear_solver")
-    assert WorkflowState.model_validate(old).shape_opt.linear_solver == "jaxamg"
+    assert WorkflowState.model_validate(old).shape_opt.linear_solver == "gmg"
     assert ShapeOptSettings.model_validate(
-        {"relative_tol": 1e-6, "absolute_tol": 1e-8}).linear_solver == "jaxamg"
+        {"relative_tol": 1e-6, "absolute_tol": 1e-8}).linear_solver == "gmg"
 
     # The settings card offers the two, labelled, and sends the choice.
     app = (Path(__file__).parents[2] / "ui" / "app.py").read_text(encoding="utf-8")
@@ -8904,6 +8906,7 @@ def test_run_forward_hands_the_solver_the_chosen_linear_backend(tmp_path, monkey
 
     from src.agents_wrapper.fem_workflow.scripts import workflow_tool
 
+    assert workflow_tool.assembled_backend("gmg") == "gmg"
     assert workflow_tool.assembled_backend("jaxamg") == "amgx"
     assert workflow_tool.assembled_backend("pyamgx") == "pyamgx"
     built = []
@@ -8911,7 +8914,7 @@ def test_run_forward_hands_the_solver_the_chosen_linear_backend(tmp_path, monkey
     for name in workflow_tool._JAXAMG_NATIVE:
         monkeypatch.delitem(sys.modules, name, raising=False)
     assert "jaxamg._amgx" in workflow_tool._JAXAMG_NATIVE
-    for choice, backend in ((None, "amgx"), ("jaxamg", "amgx"), ("pyamgx", "pyamgx")):
+    for choice, backend in ((None, "gmg"), ("gmg", "gmg"), ("jaxamg", "amgx"), ("pyamgx", "pyamgx")):
         case = _stub_case(tmp_path, **({"linear_solver": choice} if choice else {}))
         with pytest.raises(StopIteration):
             workflow_tool.run_forward(argparse.Namespace(case=case))

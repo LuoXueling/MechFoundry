@@ -29,7 +29,6 @@ params = dotdict(
     dirichlet_bcs_dict={},
     neumann_bcs_dict={},
     phase_field_epsilon=0.01,
-    update_beta_per_newton=False,
     sharp_volumetric=False,
     use_mixed_precision=True,
     tangent_f64=False,

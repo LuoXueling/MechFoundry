@@ -938,7 +938,7 @@ def test_the_judgement_form_names_every_problem_at_once():
 # ---------------------------------------------------------------------- other --
 
 SKILL = SCRIPTS.parent
-TEXT_BUDGET = 157_338          # the skill's text at fd61387, before the object-category rules
+TEXT_BUDGET = 158_374          # the skill's text after the Part 1 solver update (783512c); was 157_338 at fd61387
 
 
 def test_skill_text_within_budget():

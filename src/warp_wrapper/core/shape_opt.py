@@ -34,7 +34,9 @@ from warp.fem import Coords
 from .nitsche_field import NitscheNeoHookean, _STD_GAUSS_PTS, _STD_GAUSS_W
 from .nitsche_kernels import sdf_to_phi_f32, sdf_to_phi_f64
 from .sdf_reinit import reinitialize_sdf_sussman
+from .utils import _apply_bc_to_field
 from .vtu_writer import VTUSurfaceWriter
+from . import profiling as _prof
 
 # ---------------------------------------------------------------------------
 # φ ↔ SDF converters (used by phase_field design mode only)
@@ -534,6 +536,7 @@ class ShapeOpt(NitscheNeoHookean):
         )
         self._copy_design_tensor(ones, self.e_phi.dof_values)
 
+    @_prof.timed("reinit_with_sdf")
     def reinit_with_sdf(self, new_octree_mesh):
         """Reinitialize mesh-dependent state from a new (untrimmed) octree mesh.
 
@@ -609,6 +612,7 @@ class ShapeOpt(NitscheNeoHookean):
     # Objective quadrature (regular Gauss weights, no phi_weight)
     # ------------------------------------------------------------------
 
+    @_prof.timed("objective_quadrature")
     def _build_objective_quadrature(self):
         """Build quadrature for objective integration.
 
@@ -1223,7 +1227,7 @@ class ShapeOptTrimmed(ShapeOpt):
     **Path B — implicit geometry function** (``remeshing_geo_func`` key)
         A dict with keys:
 
-        ``"geo_func"`` : callable ``(1, N, 3) float16 → (1, N, 1) float``
+        ``"geo_func"`` : callable ``(1, N, 3) float32 → (1, N, 1) float``
             Signed-distance function in physical units (negative inside).
             Takes cube-normalised query points ``(1, N, 3)`` in
             ``[-1,1]^3`` and returns physical SDF ``(1, N, 1)``.
@@ -1404,9 +1408,10 @@ class ShapeOptTrimmed(ShapeOpt):
 
     ``warm_start_u`` : bool, default ``True``
         When ``True``, the displacement field from the previous iteration's
-        inner mesh is interpolated onto the new inner mesh via
-        ``_interpolate_displacement`` (exact position matching for shared
-        nodes, trilinear fallback for newly introduced nodes).  Reduces the
+        inner mesh is transferred onto the new inner mesh via
+        ``_interpolate_displacement`` (the keyed ``TransferOp``: exact copies
+        at shared nodes, the old field evaluated at new nodes, the nearest
+        node copied outside the old trimmed mesh, hanging nodes tied).  Reduces the
         number of Newton iterations needed to converge the forward solve at
         each step.
 
@@ -1450,11 +1455,11 @@ class ShapeOptTrimmed(ShapeOpt):
         recomputed.
 
     **D. Warm-start displacement** (``step()``, if ``warm_start_u=True``)
-        The previous inner displacement is interpolated from
-        ``(_prev_octree_nodes, u_old, _prev_octree_elements)`` onto the
-        new inner node set.  Nodes present in both old and new meshes are
-        copied exactly; new nodes use trilinear interpolation from the old
-        element that contains them.
+        The previous inner displacement is moved onto the new inner mesh
+        by a keyed ``TransferOp`` (``transfer.py``).  Nodes present in both
+        meshes are copied exactly; new nodes take the old field's value in
+        the old element that contains them; nodes outside the old trimmed
+        mesh copy the nearest assigned node; hanging nodes are tied.
 
     **E. Forward solve** (``step()`` → ``_inner.step()``)
         The Nitsche FEM linear system is assembled and solved on the
@@ -1591,6 +1596,11 @@ class ShapeOptTrimmed(ShapeOpt):
         self._remesh_init_octree_depth = int(
             override_params.get("remesh_init_octree_depth", 4)
         )
+        # Optional ``octree_cut.CutSpec`` for the outer remesh octree (C1c).
+        # ``None`` meshes the extractor's leaves, as always.  Only the outer
+        # builds octrees; the inner gets its mesh handed in, so it is dropped
+        # from the inner override below.
+        self._octree_cut_request = override_params.get("octree_cut_request", None)
 
         if (
             self._design_variable == "phase_field"
@@ -1630,6 +1640,7 @@ class ShapeOptTrimmed(ShapeOpt):
         # Create inner ShapeOpt on trimmed mesh
         self._inner_override = dict(self._override_params)
         self._inner_override["trim_exterior"] = True
+        self._inner_override.pop("octree_cut_request", None)
 
         # Initialize outer on full (untrimmed) mesh
         outer_override = dict(override_params)
@@ -1699,6 +1710,7 @@ class ShapeOptTrimmed(ShapeOpt):
     # Delegate forward/backward to the trimmed inner instance
     # ------------------------------------------------------------------
 
+    @_prof.timed("trimmed_step")
     def step(self, tape=None):
         """Sync outer SDF to inner, then solve on trimmed mesh."""
         # Apply any deferred outer remesh from the previous iter's
@@ -1761,54 +1773,32 @@ class ShapeOptTrimmed(ShapeOpt):
             else None
         )
 
-        # Build a fresh octree_mesh dict with the current outer SDF
+        # Bring the trimmed inner solver up to the current outer mesh and SDF,
+        # by the cheapest route that gives the same inner problem:
+        # * "no_change": neither changed since the last build (a load-ramp
+        #   step, a repeated solve of one design).  Mesh, spaces, BCs,
+        #   quadrature, beta and matrix pattern are current; only the
+        #   per-solve state a rebuild resets is reset (_reuse_current_inner).
+        # * "same_topology": the outer mesh is the same and the new SDF trims
+        #   it to the same elements, so the inner mesh is unchanged; only the
+        #   SDF-dependent state is recomputed (_update_inner_design).
+        # * "rebuild": otherwise (first step, remesh, trim mask changed).
+        _ptok = _prof.start("inner_rebuild")
         orig_mesh = self.params.get("octree_mesh")
-        _inner_mesh = {
-            k: (v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
-            for k, v in orig_mesh.items()
-        }
-        sdf_key = "sdf" if "sdf" in _inner_mesh else "node_sdf"
-        _inner_mesh[sdf_key] = wp.to_torch(self.e.dof_values).detach().to(torch.float32)
-
-        if getattr(self, "_inner", None) is None:
-            # First call: create the inner solver
-            inner_override = dict(self._inner_override)
-            inner_override["octree_mesh"] = _inner_mesh
-            self._inner = ShapeOpt(self._config_module, override_params=inner_override)
-            # Share output directory and logger with outer
-            import shutil
-
-            inner_old_path = self._inner.path
-            self._inner.path = self.path
-            self._inner.log = self.log
-            # Redirect VTU writer to outer's directory (inner has trimmed mesh)
-            self._inner.vtu_writer.output_dir = self.path
-            self._inner.vtu_writer.vtu_dir = os.path.join(self.path, "vtu")
-            self._inner.vtu_writer._log = self.log
-            if inner_old_path != self.path:
-                shutil.rmtree(inner_old_path, ignore_errors=True)
-            # Skip redundant _preprocess_optimized — __init__ just built
-            # all Nitsche state via _build_mesh_state.
-            self._inner._skip_next_preprocess = True
+        sdf_src = wp.to_torch(self.e.dof_values).detach()
+        if pending is None and self._inner_is_current(orig_mesh, sdf_src):
+            self._reuse_current_inner()
+            path = "no_change"
+        elif pending is None and self._inner_same_topology(orig_mesh, sdf_src):
+            self._update_inner_design(orig_mesh, sdf_src)
+            path = "same_topology"
         else:
-            # Capture warm-start state before reinit zeros the displacement.
-            old_inner_state = None
-            if self._warm_start_u:
-                old_inner_state = (
-                    self._inner._prev_octree_nodes.clone(),
-                    wp.to_torch(self._inner.u.dof_values).clone(),
-                    self._inner._prev_octree_elements.clone(),
-                )
-
-            # Subsequent calls: reinit in-place (no new allocation)
-            # (reinit_with_sdf sets _skip_next_preprocess = True)
-            self._inner.reinit_with_sdf(_inner_mesh)
-
-            # Warm-start: interpolate displacement onto new inner mesh
-            if old_inner_state is not None:
-                self._inner._interpolate_displacement(*old_inner_state)
-
-        self._trim_active_indices = _inner_mesh["trim_active_indices"]
+            self._build_inner(orig_mesh, sdf_src)
+            path = "rebuild"
+        # Steps per path, for diagnostics and the fast-path tests.
+        counts = getattr(self, "inner_path_counts", None) or {}
+        counts[path] = counts.get(path, 0) + 1
+        self.inner_path_counts = counts
 
         # No need to sync outer e_phi → inner e_phi: in both modes the
         # inner's _objective_function repopulates inner.e_phi on tape
@@ -1835,10 +1825,235 @@ class ShapeOptTrimmed(ShapeOpt):
         self.log(
             f"ShapeOptTrimmed: outer {self.e_space.node_count()} nodes, "
             f"inner {self._inner.e_space.node_count()} nodes "
-            f"(trimmed {self.e_space.node_count() - self._inner.e_space.node_count()})"
+            f"(trimmed {self.e_space.node_count() - self._inner.e_space.node_count()}); "
+            f"inner path: {path}"
         )
+        _prof.stop(_ptok)
         self._inner.current_load_scale = self.current_load_scale
         self._inner.step(tape=tape)
+
+    def _build_inner(self, orig_mesh, sdf_src):
+        """Build (first call) or rebuild the trimmed inner ShapeOpt."""
+        # Build a fresh octree_mesh dict with the current outer SDF
+        _inner_mesh = {
+            k: (v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+            for k, v in orig_mesh.items()
+        }
+        sdf_key = "sdf" if "sdf" in _inner_mesh else "node_sdf"
+        _inner_mesh[sdf_key] = sdf_src.to(torch.float32)
+
+        if getattr(self, "_inner", None) is None:
+            # First call: create the inner solver
+            inner_override = dict(self._inner_override)
+            inner_override["octree_mesh"] = _inner_mesh
+            self._inner = ShapeOpt(self._config_module, override_params=inner_override)
+            # Share output directory and logger with outer
+            import shutil
+
+            inner_old_path = self._inner.path
+            self._inner.path = self.path
+            self._inner.log = self.log
+            # Redirect VTU writer to outer's directory (inner has trimmed mesh)
+            self._inner.vtu_writer.output_dir = self.path
+            self._inner.vtu_writer.vtu_dir = os.path.join(self.path, "vtu")
+            self._inner.vtu_writer._log = self.log
+            if inner_old_path != self.path:
+                shutil.rmtree(inner_old_path, ignore_errors=True)
+            # Skip redundant _preprocess_optimized — __init__ just built
+            # all Nitsche state via _build_mesh_state.
+            self._inner._skip_next_preprocess = True
+        else:
+            # Capture warm-start state before reinit zeros the displacement.
+            old_inner_state = None
+            if self._warm_start_u:
+                from .transfer import field_mesh
+
+                old_inner_state = (
+                    field_mesh(self._inner),
+                    wp.to_torch(self._inner.u.dof_values).clone(),
+                )
+
+            # Subsequent calls: reinit in-place (no new allocation)
+            # (reinit_with_sdf sets _skip_next_preprocess = True)
+            self._inner.reinit_with_sdf(_inner_mesh)
+
+            # Warm-start: interpolate displacement onto new inner mesh
+            if old_inner_state is not None:
+                self._inner._interpolate_displacement(*old_inner_state)
+
+        self._trim_active_indices = _inner_mesh["trim_active_indices"]
+        # The mask the outer mesh was trimmed with, for the same-topology test.
+        self._inner_keep_mask = _inner_mesh.get("trim_keep_mask")
+        # What this inner mesh was built from, for the no-change test.
+        self._inner_source = (orig_mesh, sdf_src.clone())
+
+    def _inner_is_current(self, orig_mesh, sdf_src):
+        """True if the inner solver was built from this outer mesh and SDF.
+
+        The inner problem is a function of the outer octree (replaced only by
+        a remesh, which installs a new dict), the outer SDF and the fixed
+        parameters.  The SDF is compared bit for bit with the copy taken at
+        the last build: one device comparison, ~0.1 ms on 10^5 nodes.
+        """
+        src = getattr(self, "_inner_source", None)
+        if getattr(self, "_inner", None) is None or src is None:
+            return False
+        mesh, sdf = src
+        return (
+            mesh is orig_mesh
+            and sdf.shape == sdf_src.shape
+            and sdf.dtype == sdf_src.dtype
+            and bool(torch.equal(sdf, sdf_src))
+        )
+
+    def _inner_same_topology(self, orig_mesh, sdf_src):
+        """True if the new SDF trims the inner's outer mesh to the same elements.
+
+        The trimmed mesh (elements, surviving hanging constraints, compacted
+        nodes and their order) is a function of the outer mesh and the trim
+        keep-mask alone (``NitscheNeoHookean._trim_keep_mask``), so equal masks
+        on the same outer mesh mean the inner mesh, its spaces, constraint
+        data, BC projector and matrix pattern are all unchanged.  Costs one
+        elementwise pass over the outer elements.
+        """
+        src = getattr(self, "_inner_source", None)
+        keep_ref = getattr(self, "_inner_keep_mask", None)
+        inner = getattr(self, "_inner", None)
+        if inner is None or src is None or keep_ref is None or src[0] is not orig_mesh:
+            return False
+        probe = {
+            "nodes": orig_mesh["nodes"],
+            "elements": orig_mesh["elements"],
+            "sdf": sdf_src.to(torch.float32),
+        }
+        keep, _, _ = inner._trim_keep_mask(
+            probe,
+            float(inner.params.phase_field_epsilon),
+            inner.device,
+            phi_threshold=float(inner.params.get("trim_phi_threshold", 1e-3)),
+            sampled_inside=inner._subcell_quadrature_on(),
+        )
+        return keep.shape == keep_ref.shape and bool(torch.equal(keep, keep_ref))
+
+    @_prof.timed("inner_design_update")
+    def _update_inner_design(self, orig_mesh, sdf_src):
+        """Move the inner solver to a new SDF on an unchanged trimmed mesh.
+
+        Does what ``reinit_with_sdf`` followed by the warm start does when the
+        trimmed mesh is the same, without rebuilding anything that depends on
+        the mesh alone.  Recomputed, in ``reinit_with_sdf``'s order of effect:
+
+        * the trimmed SDF in the inner octree dict, ``_sdf_nodal`` and
+          ``_phi_nodal`` (as ``NitscheNeoHookean._build_mesh_state``);
+        * surface-selector resolution (a no-op once resolved, as on a rebuild);
+        * the solver reset of ``_reuse_current_inner``: bookkeeping, design
+          fields (e = SDF, e_phi = phi(SDF) or one), displacement (warm start
+          is the identity here) and the preprocess flags;
+        * ``_rebuild_nitsche_state``: adaptive and standard quadrature, QP
+          fields, BC masks, beta, correction domains, the Neumann rescale
+          (whose factors are kept for the solver's lifetime, as on a rebuild)
+          and the forward body load, assembled from the e_phi set above;
+        * the quadrature-mesh VTU, the SDF freeze mask and the objective
+          quadrature.
+
+        Kept: geometry, function spaces, constraint data, the BC projector,
+        the VTU writer, ``_trim_active_indices`` and the whole mesh cache: K,
+        K_extended and the scatter mapping, the values-only tangent pattern
+        (its per-QP inputs are re-read, keyed on the new quadratures), the
+        JAX-AMG pattern cache and hierarchy, and the GMG hierarchy, whose
+        topology depends on the mesh, free mask and constraint groups only and
+        whose values ``gmg_backend.update`` refreshes from every tangent.  A
+        light GMG update may reuse lambda_max and the coarse factor of the
+        previous design; it falls back to a full update if the solve slows.
+        """
+        inner = self._inner
+        mesh = dict(inner.params["octree_mesh"])
+        sdf_key = "sdf" if "sdf" in mesh else "node_sdf"
+        sdf = sdf_src.to(torch.float32)[self._trim_active_indices.long()]
+        sdf = torch.as_tensor(sdf, dtype=torch.float32, device=inner.device)
+        mesh[sdf_key] = sdf
+        inner.params["octree_mesh"] = mesh
+
+        inner._sdf_nodal = sdf
+        eps = float(inner.params.phase_field_epsilon)
+        inner._phi_nodal = (0.5 * (1.0 - torch.tanh(sdf / eps))).clamp(0.0, 1.0)
+        inner._resolve_surface_selector_bcs()
+
+        self._reuse_current_inner()
+        inner._rebuild_nitsche_state()
+        inner._save_quad_mesh_vtu()
+        inner._build_e_fixed_mask()
+        inner._build_objective_quadrature()
+        self._inner_source = (orig_mesh, sdf_src.clone())
+
+    def _reuse_current_inner(self):
+        """Reset the inner solver as a rebuild from the same mesh and SDF would.
+
+        ``reinit_with_sdf`` on an unchanged mesh and SDF recreates identical
+        geometry, spaces, BC data, quadratures, beta, correction domains and
+        objective quadrature, and ``_rebuild_outer_free_mask`` and
+        ``_trim_active_indices`` stay valid.  What a rebuild changes, and this
+        replicates:
+
+        * the solver bookkeeping ``OctreeField._build_mesh_state`` resets
+          (residual histories, Newton count, line-search alphas);
+        * the design fields as ``reinit_with_sdf`` leaves them: ``e`` = the
+          trimmed SDF, ``e_phi`` = phi(SDF) (one in phase-field mode), no
+          accumulated gradients (a rebuild allocates fresh arrays);
+        * the displacement: with ``warm_start_u`` the warm start matches every
+          node exactly, so u is kept and the BCs and hanging-node constraints
+          are re-applied as ``_interpolate_displacement`` does (with the
+          unscaled BC values a rebuild starts from); without it u is zero;
+        * ``_skip_next_preprocess`` (the Nitsche state is current) and the
+          cleared ``_current_preprocessed_e``.
+
+        What it deliberately keeps: the assembled matrix pattern and extended
+        pattern, and the JAX-AMG pattern cache and AMG hierarchy.  A rebuild
+        forced a fresh AMG set-up on the first solve; reusing the hierarchy
+        is what JAX-AMG already does across Newton iterations and load steps
+        on one mesh (it re-sets up by itself when a lagged hierarchy stops
+        converging), so the solution changes only within the solver tolerance.
+        The forward body load (``_mesh_cache["body"]``) is unchanged: it was
+        assembled at the last build from the same e_phi values restored here.
+        """
+        inner = self._inner
+        inner.residual_history = []
+        inner.relative_residual_history = []
+        inner.newton_iterations = 0
+        inner.initial_residual = None
+        inner.final_residual = None
+        inner.final_relative_residual = None
+        inner.line_search_alphas = []
+
+        for field in (inner.u, inner.e, getattr(inner, "e_phi", None)):
+            if field is not None and field.dof_values.grad is not None:
+                field.dof_values.grad.zero_()
+        inner._copy_design_tensor(inner._sdf_nodal, inner.e.dof_values)
+        if inner.e_phi is not None:
+            inner._copy_design_tensor(inner._phi_nodal, inner.e_phi.dof_values)
+            if inner._use_phase_field_design():
+                inner._set_e_phi_to_one()
+
+        if self._warm_start_u:
+            inner._scale_dirichlet_bc_values(1.0)
+            wp.launch(
+                _apply_bc_to_field,
+                dim=inner.space.node_count(),
+                inputs=[
+                    inner.u.dof_values,
+                    inner.bc_values_f32,
+                    inner.free_mask_f32,
+                    inner.bc_mask_f32,
+                ],
+                device=inner.device,
+            )
+            if inner._has_affine_constraints:
+                inner._enforce_affine_constraints(inner.bc_values_f32)
+        else:
+            inner.u.dof_values.zero_()
+
+        inner._skip_next_preprocess = True
+        inner._current_preprocessed_e = None
 
     def _rebuild_outer_free_mask(self):
         """Map inner's _e_fixed_bool to outer mesh and rebuild outer mask."""
@@ -1997,7 +2212,7 @@ class ShapeOptTrimmed(ShapeOpt):
 
         **Path B — implicit geometry function** (``remeshing_geo_func`` key):
 
-            ``geo_func``     — callable ``(1, N, 3) float16 → (1, N, 1) float``
+            ``geo_func``     — callable ``(1, N, 3) float32 → (1, N, 1) float``
                                Takes cube-normalised query pts in ``[-1,1]^3``
                                and returns signed distance in **physical units**
                                (negative inside).  Matches the convention of
@@ -2025,7 +2240,7 @@ class ShapeOptTrimmed(ShapeOpt):
         ``reinit_sdf_method``):
 
           1. Run ``hierarchical_extraction`` on the geometry source → raw
-             ``grid_sdf`` (float16) + cell-refinement ``anchors``.
+             ``grid_sdf`` (float32) + cell-refinement ``anchors``.
           2. MC surface extraction + BVH query at all bg-grid pts → clean
              signed-distance SDF with ``|∇φ| ≈ 1``.
           3. Call ``sdf2octree(anchors, grid_sdf)`` to build the initial octree
@@ -2301,24 +2516,46 @@ class ShapeOptTrimmed(ShapeOpt):
             except ImportError:
                 from triposg_wrapper.utils import sdf2octree as _sdf2octree
 
+            from .octree_keys import LatticeFrame, cast_query_points
+
             trilinear_func = make_trilinear_geo_func(clean_sdf)
-            nodes, _, elements, edge_h, face_h = _sdf2octree(
-                cell_tensor=_init_anchors,
-                sdf_tensor=_init_grid_h16,
-                domain_length=2.0,
+            _init_frame = LatticeFrame.centered_cube(
+                2.0, int(_init_anchors.shape[0]).bit_length() - 1
+            ).to_dict()
+            if self._octree_cut_request is not None:
+                octree_norm = self._octree_cut_request.apply_to(
+                    {
+                        "grid_sdf": _init_grid_h16,
+                        "existing_anchors": _init_anchors,
+                        "frame": _init_frame,
+                    },
+                    base_level=self._remesh_init_octree_depth,
+                    position_mode="f32",
+                    sdf_key="sdf",
+                )
+                nodes = octree_norm["nodes"]
+            else:
+                nodes, _, elements, edge_h, face_h = _sdf2octree(
+                    cell_tensor=_init_anchors,
+                    sdf_tensor=_init_grid_h16,
+                    domain_length=2.0,
+                )
+                octree_norm = {
+                    "nodes": nodes,
+                    "elements": elements,
+                    "grid_sdf": _init_grid_h16,
+                    "existing_anchors": _init_anchors,
+                    "frame": _init_frame,
+                }
+                if edge_h is not None and len(edge_h) > 0:
+                    octree_norm["edge_hanging"] = edge_h
+                if face_h is not None and len(face_h) > 0:
+                    octree_norm["face_hanging"] = face_h
+            octree_norm["sdf"] = (
+                trilinear_func(cast_query_points(nodes.unsqueeze(0)))
+                .squeeze(0)
+                .squeeze(-1)
             )
-            nodes_f16 = nodes.to(torch.float16).unsqueeze(0)
-            octree_norm = {
-                "nodes": nodes,
-                "elements": elements,
-                "sdf": trilinear_func(nodes_f16).squeeze(0).squeeze(-1),
-                "grid_sdf": _init_grid_h16,
-                "existing_anchors": _init_anchors,
-            }
-            if edge_h is not None and len(edge_h) > 0:
-                octree_norm["edge_hanging"] = edge_h
-            if face_h is not None and len(face_h) > 0:
-                octree_norm["face_hanging"] = face_h
 
             octree_phys = scale_octree_nodes_to_physical(
                 octree_norm, self._remesh_axis_scale_t, self._remesh_geo_min_t
@@ -2710,9 +2947,9 @@ class ShapeOptTrimmed(ShapeOpt):
         geo_min_t = self._remesh_geo_min_t
         device = self._remesh_device
 
-        def geo_func(pts_cube_f16):
+        def geo_func(pts_cube):
             pts_phys = (
-                (pts_cube_f16.squeeze(0).to(torch.float64) - geo_min_t) * axis_scale_t
+                (pts_cube.squeeze(0).to(torch.float64) - geo_min_t) * axis_scale_t
             ).float()
             return (
                 compute_nodal_sdf(
@@ -2976,126 +3213,43 @@ class ShapeOptTrimmed(ShapeOpt):
 
     def _carry_over_hidden_phi_parent_interp(self, stash):
         """Re-populate ``self._hidden_phi`` on the NEW outer octree from a
-        stash of the OLD octree (nodes, elements, hidden_phi).
+        stash of the OLD octree (a ``transfer.field_mesh`` snapshot plus
+        ``hidden_phi``), by one keyed ``TransferOp`` (stage C2):
 
-        • Nodes matched to an old octree node by bg-lattice index copy the
-          old ``_hidden_phi`` verbatim.
-        • Unmatched new nodes (refined positions) get trilinear interp
-          from the 8 corner hidden_phi values of the OLD element that
-          contains them, evaluated at the new node's local coord.
+        • Nodes with the same lattice key as an old node copy the old
+          ``_hidden_phi`` verbatim.
+        • Other new nodes (refined positions) take the old field's value in
+          the OLD element that contains them, so refined boundary/void-wall
+          nodes keep the old element's nodal phi.
+        • New nodes outside the old mesh (none for an untrimmed outer mesh)
+          copy the nearest assigned node; today's lookup left them at the
+          first old node's value.
+
+        The mesh lattice is the remesh background grid (``2/(bg_n-1)`` in
+        the normalized cube, scaled to physical space).
         """
-        from .remeshing import octree_node_bg_indices
+        from .octree_keys import LatticeFrame
+        from .transfer import TransferOp, common_cuts, field_mesh
 
         device = str(self.device)
-        bg_n = int(self._sussman_grid_shape[0])
-
-        old_nodes = stash["nodes"].to(device=device, dtype=torch.float64)
-        old_elements = stash["elements"].to(device=device, dtype=torch.long)
         field_torch_dtype = self._design_torch_dtype()
         field_wp_dtype = self._design_wp_dtype()
         old_phi = stash["hidden_phi"].to(device=device, dtype=field_torch_dtype)
-        new_nodes = self._prev_octree_nodes.to(device=device, dtype=torch.float64)
 
-        axis_scale = self._remesh_axis_scale
-        geo_min = self._remesh_geo_min
-
-        # 1. Match new nodes to old nodes by flat bg-lattice key.
-        old_idx = octree_node_bg_indices(
-            old_nodes, bg_n, axis_scale, geo_min, device=device
-        )
-        new_idx = octree_node_bg_indices(
-            new_nodes, bg_n, axis_scale, geo_min, device=device
-        )
-        old_key = old_idx[:, 0] * bg_n * bg_n + old_idx[:, 1] * bg_n + old_idx[:, 2]
-        new_key = new_idx[:, 0] * bg_n * bg_n + new_idx[:, 1] * bg_n + new_idx[:, 2]
-
-        lookup = torch.full((bg_n**3,), -1, dtype=torch.long, device=device)
-        lookup[old_key] = torch.arange(
-            old_key.shape[0], device=device, dtype=torch.long
-        )
-        matched_old = lookup[new_key]  # (N_new,), -1 if unmatched
-        matched_mask = matched_old >= 0
-
-        # Gather matched values; unmatched slots will be overwritten in step 3.
-        new_phi = old_phi[matched_old.clamp_min(0)].clone()
-        unmatched_mask = ~matched_mask
-        if not bool(unmatched_mask.any()):
-            self._hidden_phi = new_phi.clamp(0.0, 1.0).contiguous()
-            return
-
-        # 2. Build a bg-cell → old-element owner lookup in a single
-        # batched scatter (no Python loop over element sizes).  Each old
-        # element is padded to ``max_n`` along each axis; oversized
-        # entries are filtered by a validity mask.  ``max_n`` is small
-        # (≤ 2^(octree_depth - init_depth) + 1, e.g. 9 for depth-7/4).
-        axis_scale_t = torch.as_tensor(axis_scale, device=device, dtype=torch.float64)
-        geo_min_t = torch.as_tensor(geo_min, device=device, dtype=torch.float64)
-        elem_node_pos = old_nodes[old_elements]  # (E, 8, 3)
-        spacing = 2.0 / (bg_n - 1)
-        lo_norm = elem_node_pos.amin(dim=1) / axis_scale_t + geo_min_t
-        hi_norm = elem_node_pos.amax(dim=1) / axis_scale_t + geo_min_t
-        i_lo = ((lo_norm + 1.0) / spacing).round().long().clamp(0, bg_n - 1)  # (E, 3)
-        i_hi = ((hi_norm + 1.0) / spacing).round().long().clamp(0, bg_n - 1)
-        n_per = (i_hi - i_lo + 1).clamp_min(1)  # (E, 3)
-        E = i_lo.shape[0]
-        max_n = int(n_per.max().item())
-
-        off = torch.arange(max_n, device=device)
-        offx = off.view(1, -1, 1, 1)
-        offy = off.view(1, 1, -1, 1)
-        offz = off.view(1, 1, 1, -1)
-        valid3 = (
-            (offx < n_per[:, 0:1].view(E, 1, 1, 1))
-            & (offy < n_per[:, 1:2].view(E, 1, 1, 1))
-            & (offz < n_per[:, 2:3].view(E, 1, 1, 1))
-        )  # (E, max_n, max_n, max_n)
-        gx_all = (i_lo[:, 0].view(E, 1, 1, 1) + offx).expand(E, max_n, max_n, max_n)
-        gy_all = (i_lo[:, 1].view(E, 1, 1, 1) + offy).expand(E, max_n, max_n, max_n)
-        gz_all = (i_lo[:, 2].view(E, 1, 1, 1) + offz).expand(E, max_n, max_n, max_n)
-        e_expand = (
-            torch.arange(E, device=device)
-            .view(E, 1, 1, 1)
-            .expand(E, max_n, max_n, max_n)
-        )
-        owner = torch.full((bg_n, bg_n, bg_n), -1, dtype=torch.long, device=device)
-        owner[gx_all[valid3], gy_all[valid3], gz_all[valid3]] = e_expand[valid3]
-
-        # 3. Lookup parent element per unmatched new node and trilinear
-        # interp its 8 corner phi values at the node's local coord.
-        u_sel = unmatched_mask.nonzero(as_tuple=True)[0]
-        u_idx = new_idx[u_sel]
-        e_idx = owner[u_idx[:, 0], u_idx[:, 1], u_idx[:, 2]]
-        valid_u = e_idx >= 0
-        if not bool(valid_u.any()):
-            self._hidden_phi = new_phi.clamp(0.0, 1.0).contiguous()
-            return
-        u_sel_v = u_sel[valid_u]
-        e_nodes = old_elements[e_idx[valid_u]]  # (U', 8) in VTK hex ordering
-        e_corner_pos = old_nodes[e_nodes]  # (U', 8, 3)
-        e_lo = e_corner_pos.amin(dim=1)
-        e_hi = e_corner_pos.amax(dim=1)
-        local = ((new_nodes[u_sel_v] - e_lo) / (e_hi - e_lo).clamp_min(1e-12)).clamp(
-            0.0, 1.0
-        )
-        # Trilinear weights for VTK hex ordering (x,y,z flags → node idx).
-        fx = local[:, 0:1]
-        fy = local[:, 1:2]
-        fz = local[:, 2:3]
-        wx = torch.cat([1.0 - fx, fx], dim=1)  # (U', 2)  idx: [0]=1-fx, [1]=fx
-        wy = torch.cat([1.0 - fy, fy], dim=1)
-        wz = torch.cat([1.0 - fz, fz], dim=1)
-        # Node i (VTK): (xf, yf, zf) ∈ {0,1}^3. Mapping is:
-        #   0:(0,0,0) 1:(1,0,0) 2:(1,1,0) 3:(0,1,0)
-        #   4:(0,0,1) 5:(1,0,1) 6:(1,1,1) 7:(0,1,1)
-        xf = torch.tensor([0, 1, 1, 0, 0, 1, 1, 0], device=device, dtype=torch.long)
-        yf = torch.tensor([0, 0, 1, 1, 0, 0, 1, 1], device=device, dtype=torch.long)
-        zf = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], device=device, dtype=torch.long)
-        w = wx[:, xf] * wy[:, yf] * wz[:, zf]  # (U', 8)
-        # Coordinates stay f64 through the topology lookup and local-coordinate
-        # calculation; the interpolated phase-field values follow design precision.
-        new_phi[u_sel_v] = (w.to(field_torch_dtype) * old_phi[e_nodes]).sum(dim=1)
-
-        self._hidden_phi = new_phi.clamp(0.0, 1.0).contiguous()
+        new_mesh = field_mesh(self)
+        frame = None
+        bg_cells = int(self._sussman_grid_shape[0]) - 1
+        if bg_cells > 0 and bg_cells & (bg_cells - 1) == 0:
+            frame = LatticeFrame.centered_cube(2.0, bg_cells.bit_length() - 1).scaled(
+                self._remesh_axis_scale, self._remesh_geo_min
+            )
+        try:
+            oc, nc = common_cuts(stash, new_mesh, frame=frame, old_cut=stash.get("cut"))
+        except ValueError:
+            oc, nc = common_cuts(stash, new_mesh, old_cut=stash.get("cut"))
+        op = TransferOp.build(oc, nc)
+        self._transfer_cut = (new_mesh["nodes"], nc)
+        self._hidden_phi = op.apply(old_phi).clamp(0.0, 1.0).contiguous()
         if self._has_affine_constraints:
             phi_wp = wp.from_torch(self._hidden_phi, dtype=field_wp_dtype)
             self._prolongate_vector(phi_wp)
@@ -3300,6 +3454,7 @@ class ShapeOptTrimmed(ShapeOpt):
             "_get_decoder_grid_sdf()"
         )
 
+    @_prof.timed("remesh")
     def _post_optimizer_step_remesh_impl(self, iteration):
         import warp as wp
         from .remeshing import (
@@ -3648,13 +3803,19 @@ class ShapeOptTrimmed(ShapeOpt):
             device=device,
             must_query_positions=mq_norm,
             sdf_truncation=self._sdf_truncation,
+            octree_cut_request=self._octree_cut_request,
         )
         # MC geo_func returns exact BVH distances; replace with bg-grid values
         # so the octree SDF stays consistent with the reinitialized field.
         # (The MC surface is used only to determine octree structure / refinement.)
+        from .octree_keys import cast_query_points
+
         if self._remeshing_method in ("marchingcubes", "decoder_marchingcubes"):
-            nodes_f16 = octree_norm["nodes"].to(torch.float16).unsqueeze(0)
-            octree_norm["sdf"] = trilinear_func(nodes_f16).squeeze(0).squeeze(-1)
+            octree_norm["sdf"] = (
+                trilinear_func(cast_query_points(octree_norm["nodes"].unsqueeze(0)))
+                .squeeze(0)
+                .squeeze(-1)
+            )
         octree_phys = scale_octree_nodes_to_physical(
             octree_norm,
             self._remesh_axis_scale_t,
@@ -3680,7 +3841,7 @@ class ShapeOptTrimmed(ShapeOpt):
             self._prev_octree_nodes.to(dtype=torch.float64)
         )
         cur_sdf = (
-            trilinear_func(cur_nodes_norm.to(torch.float16).unsqueeze(0))
+            trilinear_func(cast_query_points(cur_nodes_norm.unsqueeze(0)))
             .squeeze(0)
             .squeeze(-1)
         )
@@ -3717,9 +3878,10 @@ class ShapeOptTrimmed(ShapeOpt):
             # is applied).  Matched new nodes (same bg-lattice index as
             # an old node) copy verbatim; unmatched new nodes get
             # trilinear interp from the OLD element that contains them.
+            from .transfer import field_mesh
+
             self._pending_old_hidden_phi_stash = {
-                "nodes": self._prev_octree_nodes.clone(),
-                "elements": self._prev_octree_elements.clone(),
+                **field_mesh(self),
                 "hidden_phi": self._hidden_phi.clone(),
             }
 
@@ -4028,3 +4190,4 @@ class ShapeOptTrimmed(ShapeOpt):
             surf_pvd = self._surface_writer.write_pvd()
             self._surface_writer.shutdown()
             self.log(f"Surface meshes saved. Open {surf_pvd} in ParaView.")
+        self._write_phase_timings()

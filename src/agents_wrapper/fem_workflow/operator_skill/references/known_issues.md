@@ -7,13 +7,13 @@ that touched the run.
 ## Solver
 
 **1. Load-bearing members only a few leaves thick make the linear system ill-conditioned.**
-- **Evidence** (a06a628ccc5c, members 1.5–2 leaves thick at depth 7, about 3 at depth 8, mixed
-  precision): JAX-AMG reached only ‖b − Kx‖/‖b‖ = 6.9e-3 (depth 7) and 5.2e-3 (depth 8) after
-  1000 iterations against its 1e-6 tolerance, and raised at Newton iteration 0.
-  `scale_system_to_unit_diagonal` made it worse (3.9e-2: why it is last), a β cap of 500 much worse (2.0).
+- **Evidence** (a06a628ccc5c, members 1.5–2 leaves at depth 7, about 3 at depth 8, mixed
+  precision, JAX-AMG; GMG, untried here, solved other such members): ‖b − Kx‖/‖b‖ only 6.9e-3
+  (depth 7) and 5.2e-3 (depth 8) after 1000 iterations (tolerance 1e-6), raising at Newton
+  iteration 0; unit-diagonal scaling 3.9e-2 (why it is last), a β cap of 500 2.0.
   `solve-backend` at depth 8: `pyamgx` 2 Newton iterations, `native` 6, both rel 8.8e-3,
   agreeing to 0.1 % in p99 surface stress and 4 % in peak displacement. Members 6 leaves thick
-  solve in one Newton step on the default backend.
+  solved in one Newton step.
 - **Recognise it:** ‖b − Kx‖/‖b‖ stays around 1e-2 to 1e-3 whatever the settings, on members
   under about 3 leaves.
 - **Workaround:** question the resolution first (depth 8 if VRAM allows, or report the member
@@ -26,6 +26,11 @@ that touched the run.
 - **Workaround:** the calibration of solver_settings.md §4, then adjust on the first 10–20
   iterations. Verified on two blanks (formula 0.68 and 0.79; the volume then fell 2–3 % of V₀
   per iteration).
+
+**10. GMG falls back to AMGX on nearly singular tangents** (weak supports): a float32 tangent
+GMG finds indefinite goes to JAX-AMG, which may fail; the runner's pyamgx then converges in some
+runs and not others. A float64 tangent (`tangent_f64`, no workflow setting) can make it converge
+on GMG. A tangent still indefinite in float64 converges via AMGX.
 
 ## LLM stages
 

@@ -1,0 +1,1653 @@
+"""Geometric multigrid (GMG) preconditioner for octree hex meshes (stage C5a).
+
+The hierarchy is built from an :class:`~.octree_cut.OctreeCut` and the
+condensed, Dirichlet-projected system matrix ``K`` that MechFoundry solves
+(``K = Cᵀ K C`` with identity rows on Dirichlet components and on hanging
+slaves, one 3×3 block row per mesh node, in the cut's node order).
+
+Levels (methodology section 8)
+------------------------------
+* Level 0 is the cut itself.  Each coarser candidate comes from the
+  previous one by a family-merge step (default): every family of sibling
+  leaves that has no finer vertex neighbour merges into its parent, which
+  keeps vertex balance.  With ``coarsening="clamp"`` a candidate is instead
+  the clamp of the previous one one level up (``clamp_cut``); on uniform
+  cuts both rules give the same levels, and below the coarsest leaf level
+  both yield uniform grids.  Either way every level has only edge and face
+  hanging nodes and no master is a slave.  The hierarchy stops at the first
+  candidate with at most ``coarse_max_dofs`` free unknowns.
+* Optionally, weak levels are skipped: a candidate whose free unknowns
+  exceed ``skip_weak_ratio`` times those of the last kept level is not kept,
+  and the prolongations across it are composed (fix 1 of the methodology).
+  Off by default: on edge-graded boxes it lets iterations grow with depth.
+
+Prolongation (lattice parity, no point location)
+------------------------------------------------
+For a clamp step, let ``u`` be a fine node's lattice index at the fine level
+``l + 1``.  If all
+components are even the node is a coarse node (weight 1).  Otherwise, with
+``k`` odd components, it takes the ``2^k`` coarse nodes obtained by rounding
+each odd component down or up, with weight ``2^-k``.  Coarse slaves are
+expanded into their masters (one pass suffices because masters are never
+slaves).  A family step uses the same rule at the level of the merged parent
+cell that contains the node.  Blocks are ``w · diag(free_f ⊙ free_c)``: fine slave and Dirichlet
+rows and coarse slave and Dirichlet columns are zero.  A coarse component is
+Dirichlet when its coincident fine node is; a coarse component whose column is
+empty is treated as fixed.
+
+Coarse operators
+----------------
+``A_c = R A P`` with ``R = Pᵀ`` stored explicitly.  The two Warp ``bsr_mm``
+products are run once in ``"compact"`` mode to find the patterns (the symbolic
+phase); every later :meth:`GMGHierarchy.update_values` reruns them in
+``"masked"`` mode on the stored patterns, which is a pure gather with no sort
+and no atomics.  Identity is then added on fixed coarse components and the
+coarse matrix is symmetrised blockwise (exactly symmetric in both precisions).
+
+Smoother, coarse solve, cycle
+-----------------------------
+Chebyshev of degree ``cheb_degree`` on 3×3 block Jacobi over
+``[cheb_lo_ratio·λ, cheb_hi_factor·λ]``, ``λ`` from ``lanczos_steps`` steps of
+CG-Lanczos on ``D⁻¹A``.  The coarsest level is inverted densely (float64
+Cholesky in torch, solved with the factor on Warp's stream).  The V-cycle uses
+the same smoother before and after the coarse correction, so it is a
+symmetric positive definite preconditioner for CG (up to rounding).  In
+single precision the fine matrix itself is only symmetric to rounding, so
+flexible CG (``krylov="fcg"``) is available as a safeguard.
+
+Stage C5b wires it into MechFoundry as ``cg_backend_assembled="gmg"``
+(``utils.solve_linear_system`` and ``gmg_backend.py``); since stage C5c it is
+the default backend, with AMGX where no octree cut exists and as fallback.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import time
+from dataclasses import asdict, dataclass
+from typing import Optional
+
+import numpy as np
+import torch
+import warp as wp
+from warp._src.types import Any
+from warp.sparse import (
+    BsrMatrix,
+    bsr_assign,
+    bsr_copy,
+    bsr_get_diag,
+    bsr_mm,
+    bsr_mv,
+    bsr_set_from_triplets,
+    bsr_transposed,
+    bsr_zeros,
+)
+
+from .octree_cut import OctreeCut, clamp_cut, leaves_to_mesh
+from .octree_keys import SortedKeySet, morton_decode, morton_encode, node_key
+
+__all__ = [
+    "GMGOptions",
+    "GMGHierarchy",
+    "solve_gmg",
+    "parity_prolongation_triplets",
+    "slave_expansion",
+    "coarse_pattern",
+    "coarsen_families",
+    "family_prolongation_triplets",
+    "bsr_to_torch",
+    "bsr_from_torch",
+]
+
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GMGOptions:
+    """Options of the GMG preconditioner (plan C5a "New API").
+
+    ``coarsening="family"`` (default) merges, per step, every family of
+    sibling leaves whose merge keeps vertex balance (fix 2 of the methodology
+    for graded cuts; it falls back to a clamp step when no family can merge).
+    ``"clamp"`` makes level ``l`` the clamp of the cut at ``l``.  On uniform
+    cuts both give the same levels.  On graded cuts clamping coarsens weakly
+    (free-unknown ratios above 0.9 per level near a refined edge), and the
+    C5a box benchmark found family merges flat at 8 PCG iterations from depth
+    5 to 8 with operator complexity 1.15-1.33, where clamping needs complexity
+    up to 3.8 and clamping with ``skip_weak_ratio=0.6`` (fix 1, the plan's
+    default) grows from 9 to 23 iterations.  So fix 1 is off by default.
+
+    ``precision=None`` follows the scalar type of ``K``.  ``"f32"`` with an
+    f64 ``K`` builds a single-precision hierarchy under a double-precision
+    outer Krylov solve (vectors are cast at the preconditioner boundary).
+
+    ``lanczos_warm_steps`` (C5b): after the first :meth:`GMGHierarchy.update_values`
+    on a topology, each level's λmax estimate is warm-started from the previous
+    top Ritz vector and runs this many Lanczos steps instead of
+    ``lanczos_steps`` (Newton tangents change little between iterations).
+    ``0`` restarts from a random vector with ``lanczos_steps`` every time.
+
+    ``jacobi_shift`` (C5b): relative shift of each 3×3 diagonal block before
+    its (float64) inversion; ``None`` = 1e-6 in a float32 hierarchy, 1e-12 in
+    float64.  Needed for barely cut coarse nodes on Nitsche systems.
+    """
+
+    smoother: str = "chebyshev"
+    cheb_degree: int = 3
+    cheb_lo_ratio: float = 1.0 / 20.0
+    cheb_hi_factor: float = 1.15
+    lanczos_steps: int = 10
+    lanczos_warm_steps: int = 4
+    jacobi_shift: Optional[float] = None
+    cuda_graph: bool = True
+    coarse_max_dofs: int = 1000
+    coarse_solver: str = "dense"
+    skip_weak_ratio: Optional[float] = None
+    coarsening: str = "family"
+    precision: Optional[str] = None
+    krylov: str = "cg"
+    tol: float = 1e-8
+    maxiter: int = 200
+    seed: int = 1234
+
+    def __post_init__(self):
+        if self.smoother != "chebyshev":
+            raise ValueError(f"unsupported smoother {self.smoother!r} (only 'chebyshev')")
+        if self.coarse_solver != "dense":
+            raise ValueError(
+                f"unsupported coarse_solver {self.coarse_solver!r} "
+                "(C5a implements 'dense'; 'jaxamg' is deferred)"
+            )
+        if self.coarsening not in ("clamp", "family"):
+            raise ValueError(f"coarsening must be 'clamp' or 'family', got {self.coarsening!r}")
+        if self.precision not in (None, "f32", "f64"):
+            raise ValueError(f"precision must be None, 'f32' or 'f64', got {self.precision!r}")
+        if self.krylov not in ("cg", "fcg"):
+            raise ValueError(f"krylov must be 'cg' or 'fcg', got {self.krylov!r}")
+        if self.cheb_degree < 1:
+            raise ValueError("cheb_degree must be >= 1")
+        if self.lanczos_warm_steps < 0:
+            raise ValueError("lanczos_warm_steps must be >= 0")
+
+
+# ---------------------------------------------------------------------------
+# Warp kernels (generic over float32 / float64)
+# ---------------------------------------------------------------------------
+
+
+@wp.kernel(enable_backward=False)
+def _k_cheb_first(
+    r: wp.array(dtype=Any),
+    dinv: wp.array(dtype=Any),
+    x: wp.array(dtype=Any),
+    d: wp.array(dtype=Any),
+    c: Any,
+    accumulate: int,
+):
+    i = wp.tid()
+    di = c * (dinv[i] * r[i])
+    d[i] = di
+    if accumulate != 0:
+        x[i] = x[i] + di
+    else:
+        x[i] = di
+
+
+@wp.kernel(enable_backward=False)
+def _k_cheb_step(
+    r: wp.array(dtype=Any),
+    dinv: wp.array(dtype=Any),
+    x: wp.array(dtype=Any),
+    d: wp.array(dtype=Any),
+    c1: Any,
+    c2: Any,
+):
+    i = wp.tid()
+    di = c1 * d[i] + c2 * (dinv[i] * r[i])
+    d[i] = di
+    x[i] = x[i] + di
+
+
+@wp.kernel(enable_backward=False)
+def _k_add_inplace(x: wp.array(dtype=Any), y: wp.array(dtype=Any)):
+    i = wp.tid()
+    x[i] = x[i] + y[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_mask(x: wp.array(dtype=Any), m: wp.array(dtype=Any)):
+    i = wp.tid()
+    x[i] = wp.cw_mul(x[i], m[i])
+
+
+@wp.kernel(enable_backward=False)
+def _k_fixed_out(
+    x: wp.array(dtype=Any), r: wp.array(dtype=Any), dinv: wp.array(dtype=Any),
+    free: wp.array(dtype=Any), fixed: wp.array(dtype=Any),
+):
+    # free components keep the cycle's result; fixed components (identity or
+    # decoupled rows of K: Dirichlet components, hanging slaves) get the exact
+    # block-Jacobi value, so the preconditioner stays nonsingular there
+    i = wp.tid()
+    x[i] = wp.cw_mul(x[i], free[i]) + wp.cw_mul(dinv[i] * r[i], fixed[i])
+
+
+@wp.kernel(enable_backward=False)
+def _k_blockmv(out: wp.array(dtype=Any), diag: wp.array(dtype=Any), y: wp.array(dtype=Any)):
+    i = wp.tid()
+    out[i] = diag[i] * y[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_lincomb(z: wp.array(dtype=Any), t: wp.array(dtype=Any), y: wp.array(dtype=Any), alpha: Any, beta: Any):
+    # z = alpha * t + beta * y   (z may alias y)
+    i = wp.tid()
+    z[i] = alpha * t[i] + beta * y[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_scale(z: wp.array(dtype=Any), t: wp.array(dtype=Any), alpha: Any):
+    i = wp.tid()
+    z[i] = alpha * t[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_add_diag(values: wp.array(dtype=Any), diag_idx: wp.array(dtype=wp.int32), fixed: wp.array(dtype=Any)):
+    i = wp.tid()
+    k = diag_idx[i]
+    values[k] = values[k] + wp.diag(fixed[i])
+
+
+@wp.kernel(enable_backward=False)
+def _k_symmetrize(values: wp.array(dtype=Any), tpos: wp.array(dtype=wp.int32), half: Any):
+    k = wp.tid()
+    t = tpos[k]
+    if k < t:
+        s = (values[k] + wp.transpose(values[t])) * half
+        values[k] = s
+        values[t] = wp.transpose(s)
+    elif k == t:
+        a = values[k]
+        values[k] = (a + wp.transpose(a)) * half
+
+
+@wp.kernel(enable_backward=False)
+def _k_pcg_update(
+    x: wp.array(dtype=Any), r: wp.array(dtype=Any), p: wp.array(dtype=Any), q: wp.array(dtype=Any), alpha: Any
+):
+    i = wp.tid()
+    x[i] = x[i] + alpha * p[i]
+    r[i] = r[i] - alpha * q[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_pcg_dir(p: wp.array(dtype=Any), z: wp.array(dtype=Any), beta: Any):
+    i = wp.tid()
+    p[i] = z[i] + beta * p[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_pcg_dir_dev(p: wp.array(dtype=Any), z: wp.array(dtype=Any), rz: wp.array(dtype=Any), rz_old: wp.array(dtype=Any)):
+    # p = z + (rz / rz_old) p, with the scalars on the device
+    i = wp.tid()
+    p[i] = z[i] + (rz[0] / rz_old[0]) * p[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_pcg_update_dev(
+    x: wp.array(dtype=Any), r: wp.array(dtype=Any), p: wp.array(dtype=Any), q: wp.array(dtype=Any),
+    rz: wp.array(dtype=Any), pq: wp.array(dtype=Any),
+):
+    i = wp.tid()
+    alpha = rz[0] / pq[0]
+    x[i] = x[i] + alpha * p[i]
+    r[i] = r[i] - alpha * q[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_gather3(a: wp.array(dtype=Any), b: wp.array(dtype=Any), c: wp.array(dtype=Any), out: wp.array(dtype=wp.float64)):
+    out[0] = wp.float64(a[0])
+    out[1] = wp.float64(b[0])
+    out[2] = wp.float64(c[0])
+
+
+@wp.kernel(enable_backward=False)
+def _k_axpy(y: wp.array(dtype=Any), x: wp.array(dtype=Any), alpha: Any):
+    i = wp.tid()
+    y[i] = y[i] + alpha * x[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_sub(out: wp.array(dtype=Any), a: wp.array(dtype=Any), b: wp.array(dtype=Any)):
+    i = wp.tid()
+    out[i] = a[i] - b[i]
+
+
+@wp.func
+def _part1by2_w(x: wp.int64):
+    # octree_keys._part1by2: bit b of the low 21 bits moves to bit 3b
+    x = x & wp.int64(0x1FFFFF)
+    x = (x | (x << wp.int64(32))) & wp.int64(0x1F00000000FFFF)
+    x = (x | (x << wp.int64(16))) & wp.int64(0x1F0000FF0000FF)
+    x = (x | (x << wp.int64(8))) & wp.int64(0x100F00F00F00F00F)
+    x = (x | (x << wp.int64(4))) & wp.int64(0x10C30C30C30C30C3)
+    x = (x | (x << wp.int64(2))) & wp.int64(0x1249249249249249)
+    return x
+
+
+@wp.func
+def _probe_coord(a: wp.int64, s: wp.int64, d: int):
+    if d < 0:
+        return a - wp.int64(1)
+    if d > 0:
+        return a + s
+    return a
+
+
+@wp.kernel(enable_backward=False)
+def _k_neighbor_finer(
+    anchor: wp.array2d(dtype=wp.int64),
+    level: wp.array(dtype=wp.int32),
+    zs_sorted: wp.array(dtype=wp.int64),
+    order: wp.array(dtype=wp.int64),
+    depth: int,
+    bad: wp.array(dtype=wp.uint8),
+):
+    # One thread per leaf: probe the 26 lattice points just outside it, find
+    # the leaf containing each (last zstart <= its Morton code) and flag a
+    # neighbour finer than the leaf.
+    e = wp.tid()
+    m = zs_sorted.shape[0]
+    n = wp.int64(1) << wp.int64(depth)
+    lv = level[e]
+    s = wp.int64(1) << wp.int64(depth - lv)
+    out = wp.uint8(0)
+    for k in range(27):
+        dx = k // 9 - 1
+        dy = (k // 3) % 3 - 1
+        dz = k % 3 - 1
+        px = _probe_coord(anchor[e, 0], s, dx)
+        py = _probe_coord(anchor[e, 1], s, dy)
+        pz = _probe_coord(anchor[e, 2], s, dz)
+        inside = px >= wp.int64(0) and py >= wp.int64(0) and pz >= wp.int64(0)
+        inside = inside and px < n and py < n and pz < n
+        if k != 13 and inside:
+            q = (_part1by2_w(px) << wp.int64(2)) | (_part1by2_w(py) << wp.int64(1)) | _part1by2_w(pz)
+            lo = int(0)
+            hi = m
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if zs_sorted[mid] <= q:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo > 0:
+                nb = int(order[lo - 1])
+                lnb = level[nb]
+                if lnb > lv and q < zs_sorted[lo - 1] + (wp.int64(1) << wp.int64(3 * (depth - lnb))):
+                    out = wp.uint8(1)
+    bad[e] = out
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _types(precision: str):
+    if precision == "f64":
+        return wp.float64, wp.vec3d, wp.mat33d, torch.float64
+    return wp.float32, wp.vec3f, wp.mat33f, torch.float32
+
+
+def _scalar_of(dtype):
+    return getattr(dtype, "_wp_scalar_type_", dtype)
+
+
+def _sync(device):
+    wp.synchronize_device(device)
+
+
+def _flat_view(a: wp.array, scalar):
+    """Scalar view of a vec3 array (no copy)."""
+    return wp.array(ptr=a.ptr, dtype=scalar, shape=(a.shape[0] * 3,), device=a.device, copy=False)
+
+
+def bsr_to_torch(A: BsrMatrix):
+    """``(rows, cols, values[nnz, br, bc])`` torch views/copies of a compact BSR matrix."""
+    nnz = A.nnz_sync()
+    off = wp.to_torch(A.offsets)[: A.nrow + 1].long()
+    if A.row_counts is not None:
+        rc = wp.to_torch(A.row_counts)[: A.nrow].long()
+        if not bool((rc == off[1:] - off[:-1]).all()):
+            raise ValueError("bsr_to_torch needs a compact BSR matrix")
+    rows = torch.repeat_interleave(torch.arange(A.nrow, device=off.device), off[1:] - off[:-1])
+    cols = wp.to_torch(A.columns)[:nnz].long()
+    vals = wp.to_torch(A.values)[:nnz]
+    return rows, cols, vals
+
+
+def bsr_from_torch(nrow, ncol, rows, cols, vals, block_type, device) -> BsrMatrix:
+    """BSR matrix from torch triplets (duplicates summed, zeros kept)."""
+    A = bsr_zeros(nrow, ncol, block_type, device=device)
+    if rows.numel() == 0:
+        return A
+    r = wp.from_torch(rows.to(torch.int32).contiguous(), dtype=wp.int32)
+    c = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32)
+    v = None if vals is None else wp.from_torch(vals.contiguous(), dtype=block_type)
+    bsr_set_from_triplets(A, r, c, v, prune_numerical_zeros=False)
+    return A
+
+
+def _bsr_dense(A: BsrMatrix) -> torch.Tensor:
+    """Dense float64 torch matrix of a block BSR matrix (small sizes only)."""
+    rows, cols, vals = bsr_to_torch(A)
+    n, m = A.nrow, A.ncol
+    br, bc = A.block_shape
+    D = torch.zeros(n, m, br, bc, dtype=torch.float64, device=vals.device)
+    D.index_put_((rows, cols), vals.to(torch.float64).reshape(-1, br, bc), accumulate=True)
+    return D.permute(0, 2, 1, 3).reshape(n * br, m * bc)
+
+
+def _as_free_mask(free_mask, n, device) -> torch.Tensor:
+    if isinstance(free_mask, wp.array):
+        t = wp.to_torch(free_mask)
+    else:
+        t = torch.as_tensor(free_mask)
+    t = t.to(device)
+    if t.dim() == 1 and t.numel() == 3 * n:
+        t = t.reshape(n, 3)
+    if t.shape != (n, 3):
+        raise ValueError(f"free_mask must have shape [{n}, 3], got {tuple(t.shape)}")
+    if t.dtype != torch.bool:
+        t = t > 0.5
+    return t
+
+
+def _slaves_from_groups(constraint_groups, n, device) -> Optional[torch.Tensor]:
+    """Slave node set of MechFoundry constraint groups (dicts with ``"slave"``
+    Warp arrays, or ``(slaves, masters, weight)`` tuples)."""
+    if constraint_groups is None:
+        return None
+    is_slave = torch.zeros(n, dtype=torch.bool, device=device)
+    for g in constraint_groups:
+        if isinstance(g, dict):
+            s = wp.to_torch(g["slave"]).long().to(device)
+        else:
+            s = torch.as_tensor(g[0]).long().to(device)
+        is_slave[s] = True
+    return is_slave
+
+
+def slave_expansion(cut: OctreeCut):
+    """The constraint matrix ``C`` of a cut as scalar triplets, plus the slave mask.
+
+    Non-slaves map to themselves (weight 1); an edge slave to its two masters
+    (½ each); a face slave to its four masters (¼ each).
+    Returns ``(is_slave[V], rows, cols, weights)``.
+    """
+    n = cut.n_nodes
+    dev = cut.device
+    eh, fh = cut.edge_hanging.long(), cut.face_hanging.long()
+    is_slave = torch.zeros(n, dtype=torch.bool, device=dev)
+    is_slave[eh[:, 0]] = True
+    is_slave[fh[:, 0]] = True
+    if int(is_slave.sum()) != eh.shape[0] + fh.shape[0]:
+        raise ValueError("a node appears in more than one hanging row")
+    keep = torch.nonzero(~is_slave).squeeze(1)
+    rows = torch.cat([keep, eh[:, 0].repeat_interleave(2), fh[:, 0].repeat_interleave(4)])
+    cols = torch.cat([keep, eh[:, 1:].reshape(-1), fh[:, 1:].reshape(-1)])
+    w = torch.cat(
+        [
+            torch.ones(keep.numel(), dtype=torch.float64, device=dev),
+            torch.full((2 * eh.shape[0],), 0.5, dtype=torch.float64, device=dev),
+            torch.full((4 * fh.shape[0],), 0.25, dtype=torch.float64, device=dev),
+        ]
+    )
+    if bool(is_slave[cols].any()):
+        raise ValueError("a hanging master is itself a slave (cut is not vertex balanced)")
+    return is_slave, rows, cols, w
+
+
+def _compose_with(rows, cols, w, e_rows, e_cols, e_w, n_mid):
+    """Scalar triplets of ``T @ E`` (T = (rows, cols, w), E given by triplets)."""
+    order = torch.argsort(e_rows, stable=True)
+    er, ec, ew = e_rows[order], e_cols[order], e_w[order]
+    cnt = torch.bincount(er, minlength=n_mid)
+    off = torch.cumsum(cnt, 0) - cnt
+    rep = cnt[cols]
+    tot = int(rep.sum())
+    r2 = rows.repeat_interleave(rep)
+    w2 = w.repeat_interleave(rep)
+    start = (torch.cumsum(rep, 0) - rep).repeat_interleave(rep)
+    j = torch.arange(tot, device=rows.device) - start
+    idx = off[cols].repeat_interleave(rep) + j
+    return r2, ec[idx], w2 * ew[idx]
+
+
+def _coalesce(rows, cols, w, ncol):
+    key = rows * ncol + cols
+    uk, inv = torch.unique(key, return_inverse=True)
+    ws = torch.zeros(uk.numel(), dtype=w.dtype, device=w.device).index_add_(0, inv, w)
+    return uk // ncol, uk % ncol, ws
+
+
+def _corner_offsets(device) -> torch.Tensor:
+    """``[8, 3]`` int64 corner offsets, corner ``b`` = bits ``(b>>2, b>>1, b) & 1``.
+
+    Built on the device (no host-to-device copy), like :func:`_probe_dirs`."""
+    b = torch.arange(8, device=device)
+    return torch.stack([(b >> 2) & 1, (b >> 1) & 1, b & 1], dim=1)
+
+
+def _probe_dirs(device) -> torch.Tensor:
+    """``[26, 3]`` int64 vertex-neighbour directions in ``(dx, dy, dz)``
+    lexicographic order (the order of the nested loops they replace)."""
+    r = torch.arange(27, device=device)
+    d = torch.stack([r // 9 - 1, (r // 3) % 3 - 1, r % 3 - 1], dim=1)
+    return torch.cat([d[:13], d[14:]])  # drop (0, 0, 0) without a sync
+
+
+# Probes per batched step of ``_parents_touching_finer`` (about 100 bytes of
+# temporaries each).  Its probing leaves are only those at least two levels
+# finer than a partial family's parent, usually a small part of the cut, so
+# one step almost always covers them.
+_PROBE_BATCH = 1 << 23
+
+
+def _probe_points(a: torch.Tensor, s: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
+    """``[26, M, 3]`` lattice points just outside each leaf (anchor ``a``,
+    size ``s [M, 1]``), one per direction: ``a - 1``, ``a`` or ``a + s`` per axis."""
+    d = dirs.unsqueeze(1)
+    return torch.where(d < 0, a - 1, torch.where(d > 0, a + s, a))
+
+
+def parity_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, fine_level: int):
+    """Scalar interpolation ``coarse -> fine`` by lattice parity, slaves expanded.
+
+    ``fine`` must have no leaf finer than ``fine_level`` and ``coarse`` must be
+    its clamp at ``fine_level - 1``.  Returns coalesced ``(rows, cols, w)``:
+    rows index fine nodes (all of them, slaves included), cols index coarse
+    non-slave nodes.  Masking by free masks is left to the caller.
+    """
+    D = fine.depth
+    s = D - int(fine_level)
+    if s < 0:
+        raise ValueError("fine_level deeper than the cut")
+    ijk = fine.node_ijk
+    if s > 0 and bool((ijk & ((1 << s) - 1)).any()):
+        raise ValueError(f"fine cut has nodes off the level-{fine_level} lattice")
+    u = ijk >> s
+    odd = u & 1
+    lo = u >> 1
+    k = odd.sum(1)
+    w = torch.pow(0.5, k.to(torch.float64))
+    # all 8 corners at once: entry (b, i) when corner offset b rounds only
+    # the odd components of fine node i up (corner-major, as the loop over
+    # corners it replaces ordered them)
+    offs = _corner_offsets(ijk.device)
+    valid = (offs.unsqueeze(1) <= odd.unsqueeze(0)).all(dim=2)  # [8, V]
+    b, fi = torch.nonzero(valid, as_tuple=True)
+    v = lo[fi] + offs[b]
+    cols = coarse.node_keyset.find(node_key(v << (s + 1), D))
+    if bool((cols < 0).any()):
+        raise ValueError(
+            "a parity corner is not a coarse node; the coarse cut must be the clamp "
+            "of the fine cut one level up"
+        )
+    rows, ws = fi, w[fi]
+    _, er, ec, ew = slave_expansion(coarse)
+    rows, cols, ws = _compose_with(rows, cols, ws, er, ec, ew, coarse.n_nodes)
+    return _coalesce(rows, cols, ws, coarse.n_nodes)
+
+
+def coarse_pattern(cut: OctreeCut):
+    """Block pattern ``(rows, cols)`` of the condensed stiffness on ``cut``.
+
+    Node pairs that share an element, with slaves replaced by their masters
+    on both sides, plus the diagonal; sorted and unique.
+    """
+    n = cut.n_nodes
+    el = cut.elements.long()
+    a = el.unsqueeze(2).expand(-1, 8, 8).reshape(-1)
+    b = el.unsqueeze(1).expand(-1, 8, 8).reshape(-1)
+    key = torch.unique(a * n + b)
+    a, b = key // n, key % n
+    _, er, ec, ew = slave_expansion(cut)
+    one = torch.ones(a.numel(), dtype=torch.float64, device=a.device)
+    # right side: b -> masters(b); left side: a -> masters(a) (compose the transpose)
+    a, b, w = _compose_with(a, b, one, er, ec, ew, n)
+    b, a, w = _compose_with(b, a, w, er, ec, ew, n)
+    ar = torch.arange(n, device=a.device)
+    key = torch.unique(torch.cat([a * n + b, ar * n + ar]))
+    return key // n, key % n
+
+
+def _neighbor_finer(cut: OctreeCut) -> torch.Tensor:
+    """Per leaf: does a vertex neighbour finer than the leaf exist?
+
+    One probe per direction suffices: in a balanced cut the leaf-sized cube
+    next to a leaf is either inside one leaf of level <= the leaf's, or split
+    into leaves one level finer, one of which touches the probe cell.
+
+    One Warp thread per leaf runs the 26 probes with a binary search over the
+    sorted zstarts (stage gmgsetup).  The torch loop over directions it
+    replaces cost about 22 ms per level at any mesh size (launch and
+    host-to-device overhead); a batched torch probe still took 20 ms on the
+    finest level at depth 8 (26 x 284 k probes of temporaries), the kernel
+    well under one.
+    """
+    dev = cut.device
+    M = cut.n_elems
+    bad = torch.zeros(M, dtype=torch.uint8, device=dev)
+    if M == 0:
+        return bad.bool()
+    wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+    order = cut.zorder.contiguous()
+    wp.launch(
+        _k_neighbor_finer,
+        dim=M,
+        inputs=[
+            wp.from_torch(cut.elem_anchor.contiguous(), dtype=wp.int64),
+            wp.from_torch(cut.elem_level.to(torch.int32).contiguous(), dtype=wp.int32),
+            wp.from_torch(cut.elem_zstart[order].contiguous(), dtype=wp.int64),
+            wp.from_torch(order, dtype=wp.int64),
+            int(cut.depth),
+            wp.from_torch(bad, dtype=wp.uint8),
+        ],
+        device=wdev,
+        stream=stream,
+    )
+    return bad.bool()
+
+
+def _parents_touching_finer(cut: OctreeCut, plev: torch.Tensor, pcode: torch.Tensor) -> torch.Tensor:
+    """For candidate parent cells ``(plev, pcode)``: does a leaf of level
+    ``>= plev + 2`` touch the cell (share at least a vertex)?
+
+    Every leaf probes the 26 lattice points just outside itself; the level-k
+    cell containing such a probe touches the leaf.  Exact for any leaf set.
+    All candidate levels and directions are probed in one batched lookup.
+    """
+    D = cut.depth
+    dev = plev.device
+    N = 1 << D
+    key_c = (plev.long() << (3 * D + 2)) | pcode.long()
+    key_sorted, perm = torch.sort(key_c)
+    ks = torch.unique(plev.long())  # candidate levels [K]
+    # only leaves at least two levels finer than the coarsest candidate can block
+    lv_all = cut.elem_level.long()
+    src = torch.nonzero(lv_all >= ks[0] + 2).squeeze(1)
+    hits = torch.zeros(plev.numel(), dtype=torch.int32, device=dev)
+    if src.numel() == 0:
+        return hits > 0
+    lv = lv_all[src]
+    a = cut.elem_anchor[src]
+    s = cut.elem_scale[src].unsqueeze(1)
+    dirs = _probe_dirs(dev)
+    kk = ks.view(-1, 1, 1)
+    step = max(1, _PROBE_BATCH // (26 * ks.numel()))
+    for i0 in range(0, src.numel(), step):
+        sl = slice(i0, min(i0 + step, src.numel()))
+        p = _probe_points(a[sl], s[sl], dirs)  # [26, m, 3]
+        ok = ((p >= 0) & (p < N)).all(dim=2)
+        q = morton_encode(p.clamp(0, N - 1), D)
+        # [K, 26, m]: a level-k probe counts for leaves of level >= k + 2
+        use = ok.unsqueeze(0) & (lv[sl].view(1, 1, -1) >= kk + 2)
+        keys = (kk << (3 * D + 2)) | (q.unsqueeze(0) >> (3 * (D - kk)))
+        pos = torch.searchsorted(key_sorted, keys).clamp(max=key_sorted.numel() - 1)
+        hit = use & (key_sorted[pos] == keys)
+        hits.index_add_(0, perm[pos].reshape(-1), hit.reshape(-1).to(torch.int32))
+    return hits > 0
+
+
+def coarsen_families(cut: OctreeCut):
+    """One family-merge step (fix 2 for weakly coarsening graded cuts).
+
+    A family is the set of leaves of a cut that share a parent cell and are
+    its only descendants in the cut (children outside a compacted cut may be
+    missing).  It merges when none of its leaves has a vertex neighbour finer
+    than itself, which keeps the cut vertex balanced.  All such families
+    merge at once.  On a cut with holes, vertex balance does not keep masters
+    off slaves; merges that would make a master a slave are undone
+    (:func:`_parents_in_chains`).  Returns ``(coarse_cut, parents)`` with
+    ``parents`` the ``(code, level)`` of the merged cells, or ``(None, None)``.
+    """
+    D = cut.depth
+    lv = cut.elem_level.long()
+    code = cut.elem_code
+    has_parent = lv >= 1
+    plev = lv - 1
+    pcode = code >> 3
+    # families keyed by (level, code) packed into one int64: the same sorted
+    # order as a row-wise unique of the pairs, without its slower dim=0 path
+    sh = 3 * D + 2
+    pkey = ((plev << sh) | pcode)[has_parent]
+    ukey, inv, counts = torch.unique(pkey, return_inverse=True, return_counts=True)
+    ul, uc = ukey >> sh, ukey & ((1 << sh) - 1)
+    zs_sorted = cut.elem_zstart[cut.zorder]
+    pz = uc << (3 * (D - ul))
+    span = torch.ones_like(pz) << (3 * (D - ul))
+    lo = torch.searchsorted(zs_sorted, pz)
+    hi = torch.searchsorted(zs_sorted, pz + span)
+    complete = (hi - lo) == counts
+    bad = _neighbor_finer(cut)[has_parent].to(torch.int64)
+    fam_bad = torch.zeros(ukey.numel(), dtype=torch.int64, device=code.device).index_add_(0, inv, bad)
+    merge = complete & (fam_bad == 0)
+    # Families with missing children (trimmed or compacted cuts): the parent
+    # also covers the missing children's cells, whose neighbours the per-leaf
+    # probe above never sees.  Block a parent of level k that touches any leaf
+    # of level >= k + 2.
+    partial = merge & (counts < 8)
+    if bool(partial.any()):
+        blocked = _parents_touching_finer(cut, ul[partial], uc[partial])
+        idx = torch.nonzero(partial).squeeze(1)
+        merge[idx[blocked]] = False
+    # Undo the merges that would make a hanging master a slave, until none
+    # does (usually no round: the check is one gather on the new cut).
+    while True:
+        if not bool(merge.any()):
+            return None, None
+        new = _merge_families(cut, merge, inv, uc, ul)
+        undo = _parents_in_chains(new, uc[merge], ul[merge])
+        if undo is None:
+            return new, (uc[merge], ul[merge])
+        merge[torch.nonzero(merge).squeeze(1)[undo]] = False
+
+
+def _merge_families(cut: OctreeCut, merge, inv, uc, ul) -> OctreeCut:
+    """The cut with the families ``merge`` (indexing the unique parents
+    ``(uc, ul)``; ``inv`` maps leaves with a parent to them) merged."""
+    D = cut.depth
+    lv = cut.elem_level.long()
+    code = cut.elem_code
+    has_parent = lv >= 1
+    leaf_idx = torch.nonzero(has_parent).squeeze(1)
+    merged_leaf = torch.zeros(cut.n_elems, dtype=torch.bool, device=code.device)
+    merged_leaf[leaf_idx[merge[inv]]] = True
+    codes = torch.cat([code[~merged_leaf], uc[merge]])
+    levels = torch.cat([lv[~merged_leaf], ul[merge]])
+    new = leaves_to_mesh(codes, levels, D, cut.frame)
+    if cut.keep_elem is not None:
+        ka = torch.zeros(uc.numel(), dtype=torch.int8, device=code.device)
+        ka.scatter_reduce_(0, inv, cut.keep_elem[has_parent].to(torch.int8), reduce="amax")
+        keep_all = torch.cat([cut.keep_elem[~merged_leaf], ka[merge].bool()])
+        src_key = node_key(morton_decode(codes) * (torch.ones_like(levels) << (D - levels)).unsqueeze(1), D)
+        new_key = node_key(new.elem_anchor, D)
+        new.keep_elem = keep_all[SortedKeySet(src_key).find(new_key)]
+        new = _compact_active(new)
+    new.frame_source = cut.frame_source
+    return new
+
+
+def _leaves_at_nodes(cut: OctreeCut, nodes: torch.Tensor):
+    """``(leaf, entry)``: the leaves whose closure holds each node (the
+    leaves holding the 8 finest cells around it), with ``entry`` indexing
+    ``nodes``."""
+    D = cut.depth
+    N = 1 << D
+    ijk = cut.node_ijk[nodes]
+    cells = (ijk.unsqueeze(0) - 1 + _corner_offsets(nodes.device).unsqueeze(1)).reshape(-1, 3)
+    entry = torch.arange(nodes.numel(), device=nodes.device).repeat(8)
+    ok = ((cells >= 0) & (cells < N)).all(dim=1)
+    q = morton_encode(cells.clamp(0, N - 1), D)
+    zs = cut.elem_zstart
+    pos = torch.searchsorted(zs[cut.zorder], q, right=True) - 1
+    leaf = cut.zorder[pos.clamp(min=0)]
+    lv = cut.elem_level.long()[leaf]
+    ok &= (pos >= 0) & (q < zs[leaf] + (torch.ones_like(q) << (3 * (D - lv))))
+    return leaf[ok], entry[ok]
+
+
+def _parents_in_chains(new: OctreeCut, pcode: torch.Tensor, plev: torch.Tensor) -> Optional[torch.Tensor]:
+    """The family merges to undo so that no hanging master of ``new`` is a
+    slave: a bool mask over its merged parents ``(pcode, plev)``, or
+    ``None`` when no master is a slave.
+
+    ``condense_bsr_inplace`` and :func:`slave_expansion` need no master to
+    be a slave.  On a cut that covers its domain, 26-neighbour 2:1 balance
+    rules that out; on a cut with holes (trimmed) it does not.  The chain is
+    three leaves A, B, C of levels k, k+1, k+2 with one-level contacts only:
+    a corner p of B is an edge midpoint or face centre of A (p is a slave),
+    and C hangs on an edge or face of B through p (p is its master).  On a
+    covering cut, C's parent, which contains that edge or face, is split
+    next to p and a leaf of level k+2 there touches A; in a hole it is
+    missing.  A family merge makes a chain when one of A, B, C is a merged
+    parent whose children did not reach p (or C's hanging node).
+
+    The coarse end is undone: the merged parents on which a slave master
+    hangs (A).  If no A was merged, every merged parent touching a node of
+    such a row is undone.  ``None`` also when no merged parent is involved
+    (the input cut itself has the chain; :func:`slave_expansion` reports it).
+    """
+    eh, fh = new.edge_hanging.long(), new.face_hanging.long()
+    is_slave = torch.zeros(new.n_nodes, dtype=torch.bool, device=eh.device)
+    is_slave[eh[:, 0]] = True
+    is_slave[fh[:, 0]] = True
+    bad_e = is_slave[eh[:, 1:]].any(dim=1)
+    bad_f = is_slave[fh[:, 1:]].any(dim=1)
+    if not bool(bad_e.any() | bad_f.any()):
+        return None
+    sh = 3 * new.depth + 2
+    pkey = (plev.long() << sh) | pcode.long()
+    lkey = (new.elem_level.long() << sh) | new.elem_code
+    # A: leaves on which a slave master hangs (the master is not a corner)
+    masters = torch.cat([eh[:, 1:].reshape(-1), fh[:, 1:].reshape(-1)])
+    p = torch.unique(masters[is_slave[masters]])
+    leaf, entry = _leaves_at_nodes(new, p)
+    hang = ((new.node_ijk[p[entry]] - new.elem_anchor[leaf]) % new.elem_scale[leaf].unsqueeze(1) != 0).any(dim=1)
+    undo = torch.isin(pkey, lkey[leaf[hang]])
+    if bool(undo.any()):
+        return undo
+    nodes = torch.unique(torch.cat([eh[bad_e].reshape(-1), fh[bad_f].reshape(-1)]))
+    leaf, _ = _leaves_at_nodes(new, nodes)
+    undo = torch.isin(pkey, lkey[leaf])
+    return undo if bool(undo.any()) else None
+
+
+def family_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, parents):
+    """Scalar interpolation ``coarse -> fine`` after a family-merge step.
+
+    A fine node that is a coarse node takes weight 1; any other fine node
+    lies in a merged parent cell and takes the trilinear weights of that
+    cell's corners (½ per odd coordinate, as in the parity rule at the
+    parent's level).  Coarse slaves are expanded into their masters.
+    """
+    D = fine.depth
+    pcode, plev = parents
+    ijk = fine.node_ijk
+    cidx = coarse.node_keyset.find(fine.node_keys)
+    r0 = torch.nonzero(cidx >= 0).squeeze(1)
+    c0 = cidx[r0]
+    # fine nodes inside merged parents: one parent per node (any is consistent)
+    pscale = torch.ones_like(plev) << (D - plev)
+    panchor = morton_decode(pcode) * pscale.unsqueeze(1)
+    lvl = fine.elem_level.long()
+    # merged parents keyed by the zstart of their first finest descendant
+    # (unique: two merged parents are never nested)
+    parent_set = SortedKeySet(pcode << (3 * (D - plev)))
+    pos = parent_set.find((fine.elem_code >> 3) << (3 * (D - lvl + 1)))
+    # disambiguate by level: a match must also have plev == lvl - 1
+    in_merged = pos >= 0
+    in_merged &= torch.where(in_merged, plev[pos.clamp(min=0)] == lvl - 1, in_merged)
+    e = torch.nonzero(in_merged).squeeze(1)
+    node = fine.elements[e].reshape(-1)
+    par = pos[e].repeat_interleave(8)
+    need = cidx[node] < 0
+    node, par = node[need], par[need]
+    node_u, first = _first_occurrence(node)
+    par = par[first]
+    A = panchor[par]
+    S = pscale[par].unsqueeze(1)
+    t2 = (ijk[node_u] - A) * 2 // S  # 0, 1 or 2 (half-steps)
+    if bool(((ijk[node_u] - A) * 2 % S).any()):
+        raise ValueError("fine node is not on the half lattice of its merged parent")
+    # all 8 corners at once, corner-major (the order of the loop it replaces);
+    # weight per axis: corner 0 -> (2 - t2)/2, corner 1 -> t2/2
+    offs = _corner_offsets(ijk.device).unsqueeze(1)  # [8, 1, 3]
+    wax = torch.where(offs == 1, t2.unsqueeze(0), 2 - t2.unsqueeze(0)).to(torch.float64) / 2.0
+    w = wax.prod(dim=2)  # [8, n]
+    b, i = torch.nonzero(w > 0, as_tuple=True)
+    idx = coarse.node_keyset.find(node_key(A[i] + offs[b, 0] * S[i], D))
+    if bool((idx < 0).any()):
+        raise ValueError("a merged parent corner is not a coarse node")
+    rows = torch.cat([r0, node_u[i]])
+    cols = torch.cat([c0, idx])
+    ws = torch.cat([torch.ones(r0.numel(), dtype=torch.float64, device=ijk.device), w[b, i]])
+    _, er, ec, ew = slave_expansion(coarse)
+    rows, cols, ws = _compose_with(rows, cols, ws, er, ec, ew, coarse.n_nodes)
+    return _coalesce(rows, cols, ws, coarse.n_nodes)
+
+
+def _first_occurrence(x: torch.Tensor):
+    """Unique values of ``x`` and the index of their first occurrence."""
+    u, inv = torch.unique(x, return_inverse=True)
+    idx = torch.arange(x.numel(), device=x.device)
+    first = torch.full((u.numel(),), x.numel(), dtype=torch.long, device=x.device)
+    first.scatter_reduce_(0, inv, idx, reduce="amin")
+    return u, first
+
+
+def _compact_active(c: OctreeCut) -> OctreeCut:
+    """Re-mesh a clamped cut on its active leaves only (``keep_elem``)."""
+    if c.keep_elem is None or bool(c.keep_elem.all()):
+        return c
+    keep = c.keep_elem
+    new = leaves_to_mesh(c.elem_code[keep], c.elem_level[keep].long(), c.depth, c.frame)
+    new.frame_source = c.frame_source
+    return new
+
+
+# ---------------------------------------------------------------------------
+# Level storage
+# ---------------------------------------------------------------------------
+
+
+class _Level:
+    def __init__(self, level: int, cut: OctreeCut, free: torch.Tensor):
+        self.level = int(level)  # octree clamp level
+        self.cut = cut
+        self.n = cut.n_nodes
+        self.free = free  # torch bool [n, 3]
+        self.n_free = int(free.sum())
+        self.skipped = []  # candidate levels merged into the transfer to this level
+        self.coarsened_by = None
+        # transfer to the next coarser level (None on the coarsest)
+        self.P = None
+        self.R = None
+        # operator data
+        self.A = None
+        self.AP = None
+        self.diag_idx = None
+        self.tpos = None
+        self.fixed_vec = None
+        self.free_vec = None
+        self.dinv = None
+        self.lam = None
+        self.cheb = None
+        self.minv = None
+        self.ritz = None  # top Ritz vector of D⁻¹A (Lanczos warm start)
+        # work vectors
+        self.b = self.x = self.r = self.d = None
+
+
+# ---------------------------------------------------------------------------
+# Hierarchy
+# ---------------------------------------------------------------------------
+
+
+class GMGHierarchy:
+    """Geometric multigrid hierarchy on an octree cut.
+
+    Typical use::
+
+        h = GMGHierarchy(GMGOptions(), device="cuda:0")
+        h.setup_topology(cut, free_mask)          # once per mesh
+        h.update_values(K)                        # every new tangent
+        x, its, res = solve_gmg(K, b, h)
+
+    ``free_mask`` is ``[V, 3]`` (bool, or float with 1 = free) or MechFoundry's
+    ``free_mask_wp``; fixed components are Dirichlet components and hanging
+    slaves.  ``constraint_groups`` (MechFoundry's ``_constraint_groups`` or
+    ``(slaves, masters, weight)`` tuples) is optional and only checked
+    against the cut's own hanging rows.
+    """
+
+    def __init__(self, options: Optional[GMGOptions] = None, device=None):
+        self.opts = options if options is not None else GMGOptions()
+        self.device = wp.get_device(device)
+        self.torch_device = torch.device(wp.device_to_torch(self.device))
+        self.levels: list = []
+        self._topology_ready = False
+        self._symbolic_key = None
+        self._precision = None
+        self._timings = {}
+        self._values_ready = False
+        self._ext_stream = None
+        self._graph = None  # captured V-cycle (None: capture on next use; False: off)
+
+    # -- topology -----------------------------------------------------------
+    def setup_topology(self, cut: OctreeCut, free_mask, constraint_groups=None):
+        """Build levels, masks and prolongations (no matrix values needed)."""
+        t0 = time.perf_counter()
+        tdev = self.torch_device
+        if cut.device != tdev:
+            raise ValueError(f"cut is on {cut.device}, hierarchy on {tdev}")
+        n0 = cut.n_nodes
+        free0 = _as_free_mask(free_mask, n0, tdev)
+        is_slave0, _, _, _ = slave_expansion(cut)
+        gs = _slaves_from_groups(constraint_groups, n0, tdev)
+        if gs is not None and not bool((gs == is_slave0).all()):
+            raise ValueError("constraint_groups slaves differ from the cut's hanging rows")
+        free0 = free0 & ~is_slave0.unsqueeze(1)
+        dir0 = ~free0 & ~is_slave0.unsqueeze(1)
+
+        opts = self.opts
+        lv_max = int(cut.elem_level.max())
+        levels = [_Level(lv_max, cut, free0)]
+        cur_cut, cur_free, cur_dir = cut, free0, dir0
+        kept = levels[0]
+        chain = []  # list of scalar-masked P steps (torch triplets) since the kept level
+        pending_skipped = []
+        while kept.n_free > opts.coarse_max_dofs and int(cur_cut.elem_level.max()) > 0:
+            G, fr, fc, fw, how = self._coarsen(cur_cut)
+            L = int(G.elem_level.max())
+            is_slave_g, _, _, _ = slave_expansion(G)
+            # Dirichlet components of G: those of the coincident fine node
+            fidx = cur_cut.node_keyset.find(G.node_keys)
+            dir_g = torch.zeros(G.n_nodes, 3, dtype=torch.bool, device=tdev)
+            hit = fidx >= 0
+            dir_g[hit] = cur_dir[fidx[hit]]
+            dir_g &= ~is_slave_g.unsqueeze(1)
+            free_g = ~dir_g & ~is_slave_g.unsqueeze(1)
+            wv = fw.unsqueeze(1) * cur_free[fr].to(torch.float64)
+            colw = torch.zeros(G.n_nodes, 3, dtype=torch.float64, device=tdev).index_add_(0, fc, wv)
+            free_g &= colw > 0
+            wv = wv * free_g[fc].to(torch.float64)
+            keep = (wv > 0).any(dim=1)
+            chain.append((fr[keep], fc[keep], wv[keep], cur_cut.n_nodes, G.n_nodes))
+            n_free_g = int(free_g.sum())
+            last = n_free_g <= opts.coarse_max_dofs or L == 0
+            ratio = n_free_g / max(kept.n_free, 1)
+            cur_cut, cur_free, cur_dir = G, free_g, dir_g
+            if (not last) and opts.skip_weak_ratio is not None and ratio > opts.skip_weak_ratio:
+                pending_skipped.append(L)
+                continue
+            lev = _Level(L, G, free_g)
+            lev.coarsened_by = how
+            lev.skipped = pending_skipped
+            pending_skipped = []
+            kept._chain = chain
+            chain = []
+            levels.append(lev)
+            kept = lev
+        self.levels = levels
+        self._topology_ready = True
+        self._values_ready = False
+        self._symbolic_key = None
+        self._precision = None
+        _sync(self.device)
+        self._timings["topology_torch_s"] = time.perf_counter() - t0
+        return self
+
+    def _coarsen(self, F: OctreeCut):
+        """Next coarser candidate of ``F`` and the scalar interpolation onto it."""
+        lmax = int(F.elem_level.max())
+        if self.opts.coarsening == "family":
+            G, parents = coarsen_families(F)
+            if G is not None:
+                r, c, w = family_prolongation_triplets(F, G, parents)
+                return G, r, c, w, "family"
+        G = _compact_active(clamp_cut(F, lmax - 1))
+        r, c, w = parity_prolongation_triplets(F, G, lmax)
+        return G, r, c, w, "clamp"
+
+    def _build_transfers(self):
+        """Prolongation and restriction BSR matrices in the hierarchy precision."""
+        scalar, vec, mat, tdt = _types(self._precision)
+        dev = self.device
+        for i in range(len(self.levels) - 1):
+            lev = self.levels[i]
+            P = None
+            for fr, fc, wv, nf, nc in lev._chain:
+                vals = torch.diag_embed(wv.to(tdt))
+                step = bsr_from_torch(nf, nc, fr, fc, vals, mat, dev)
+                P = step if P is None else bsr_mm(P, step)
+            # columns emptied by the composition become fixed coarse components
+            coarse = self.levels[i + 1]
+            if len(lev._chain) > 1:
+                rows, cols, vals = bsr_to_torch(P)
+                d = torch.diagonal(vals.to(torch.float64), dim1=1, dim2=2)
+                colw = torch.zeros(coarse.n, 3, dtype=torch.float64, device=d.device).index_add_(0, cols, d.abs())
+                coarse.free = coarse.free & (colw > 0)
+                coarse.n_free = int(coarse.free.sum())
+            lev.P = P
+            lev.R = bsr_transposed(P)
+        for lev in self.levels:
+            fv = lev.free.to(tdt)
+            lev.free_vec = wp.from_torch(fv.contiguous(), dtype=vec)
+            lev.fixed_vec = wp.from_torch((1.0 - fv).contiguous(), dtype=vec)
+            lev.b = wp.zeros(lev.n, dtype=vec, device=dev)
+            lev.x = wp.zeros(lev.n, dtype=vec, device=dev)
+            lev.r = wp.zeros(lev.n, dtype=vec, device=dev)
+            lev.d = wp.zeros(lev.n, dtype=vec, device=dev)
+
+    def build_transfers(self, precision: str = "f64"):
+        """Build ``P`` and ``R`` without matrix values (tests, inspection)."""
+        if not self._topology_ready:
+            raise RuntimeError("call setup_topology first")
+        if self._precision != precision:
+            self._precision = precision
+            self._build_transfers()
+            self._symbolic_key = None
+        return self
+
+    # -- values -------------------------------------------------------------
+    def update_values(self, K: BsrMatrix, extra=(), light: bool = False):
+        """Recompute coarse operators, smoother data and the coarse inverse.
+
+        ``K`` is the condensed, projected fine matrix.  The symbolic phase
+        (patterns of ``A P`` and ``R A P``) runs on the first call and again
+        only if ``K``'s pattern changes.  ``extra`` is reserved for additive
+        fine-level terms (stage I5) and must be empty in C5a.
+
+        ``light=True`` (C5c, for a K close to the previous one: later Newton
+        iterations, time steps) recomputes the Galerkin operators and the
+        block-Jacobi inverses but keeps the Chebyshev intervals (λmax) and the
+        coarse Cholesky factor of the last full update.  The V-cycle stays a
+        fixed symmetric preconditioner, slightly less exact; the captured
+        CUDA graph stays valid.  Ignored when there is no full update to reuse.
+        """
+        if not self._topology_ready:
+            raise RuntimeError("call setup_topology first")
+        if extra:
+            raise NotImplementedError("extra fine-level terms are reserved for stage I5")
+        if K.block_shape != (3, 3):
+            raise ValueError("GMG needs 3x3 blocks")
+        if K.nrow != self.levels[0].n:
+            raise ValueError(f"K has {K.nrow} block rows, the cut {self.levels[0].n} nodes")
+        k_scalar = K.scalar_type
+        prec = self.opts.precision or ("f64" if k_scalar == wp.float64 else "f32")
+        scalar, vec, mat, tdt = _types(prec)
+        dev = self.device
+        t0 = time.perf_counter()
+        if self._precision != prec:
+            self._precision = prec
+            self._build_transfers()
+            self._symbolic_key = None
+        if k_scalar != scalar:
+            # cast copy of K, reused in place (the captured V-cycle and the
+            # symbolic products refer to it)
+            A0 = self.levels[0].A
+            if (A0 is None or A0 is K or A0.scalar_type != scalar or A0.nrow != K.nrow
+                    or A0.nnz != K.nnz_sync()):
+                A0 = bsr_copy(K, scalar_type=scalar)
+            else:
+                bsr_assign(dest=A0, src=K)
+        else:
+            A0 = K
+        self.levels[0].A = A0
+        key = (id(K), K.nnz_sync(), K.columns.ptr, K.offsets.ptr)
+        symbolic = self._symbolic_key != key
+        if symbolic:
+            ts = time.perf_counter()
+            self._build_symbolic()
+            _sync(dev)
+            self._timings["symbolic_s"] = time.perf_counter() - ts
+            self._symbolic_key = key
+        tn = time.perf_counter()
+        half = scalar(0.5)
+        for i in range(len(self.levels) - 1):
+            f, c = self.levels[i], self.levels[i + 1]
+            bsr_mm(f.A, f.P, f.AP, topology="masked")
+            bsr_mm(f.R, f.AP, c.A, topology="masked")
+            wp.launch(_k_add_diag, dim=c.n, inputs=[c.A.values, c.diag_idx, c.fixed_vec], device=dev)
+            wp.launch(_k_symmetrize, dim=c.A.nnz, inputs=[c.A.values, c.tpos, half], device=dev)
+        _sync(dev)
+        self._timings["rap_s"] = time.perf_counter() - tn
+        light = bool(light) and self._values_ready and not symbolic and all(
+            lev.cheb is not None and lev.dinv is not None for lev in self.levels[:-1]
+        ) and getattr(self.levels[-1], "minv", None) is not None
+        ts = time.perf_counter()
+        if light:
+            for lev in self.levels[:-1]:
+                self._invert_blocks(bsr_get_diag(lev.A), lev.dinv)
+        else:
+            for lev in self.levels[:-1]:
+                self._setup_smoother(lev)
+        _sync(dev)
+        self._timings["smoother_s"] = time.perf_counter() - ts
+        tc = time.perf_counter()
+        if not light:
+            self._setup_coarse(self.levels[-1])
+        _sync(dev)
+        self._timings["coarse_s"] = time.perf_counter() - tc
+        self._timings["update_values_s"] = time.perf_counter() - t0
+        self._timings["light"] = light
+        self._values_ready = True
+        if not light and self._graph is not False:
+            self._graph = None  # recapture with the new coefficients
+        return self
+
+    def _build_symbolic(self):
+        """Patterns of ``A P`` (Warp compact product) and of the coarse matrix.
+
+        The structural pattern of ``R (A P)`` is about five times larger than
+        its numerical one: entries between coarse nodes two cells apart are
+        sums that cancel exactly (the coarse supports meet on a plane only).
+        So the coarse pattern is predicted from the coarse cut instead: the
+        node pairs of each coarse element, expanded through the coarse
+        hanging constraints, plus the diagonal.  This is exact for any
+        element-local bilinear form (elasticity, Nitsche terms).
+        """
+        scalar, vec, mat, tdt = _types(self._precision)
+        dev = self.device
+        for i in range(len(self.levels) - 1):
+            f, c = self.levels[i], self.levels[i + 1]
+            f.AP = bsr_mm(f.A, f.P)
+            rows, cols = coarse_pattern(c.cut)
+            c.A = bsr_from_torch(c.n, c.n, rows, cols, None, mat, dev)
+            rows, cols, _ = bsr_to_torch(c.A)
+            key = rows * c.n + cols
+            diag = torch.nonzero(rows == cols).squeeze(1)
+            if diag.numel() != c.n:
+                raise RuntimeError("coarse pattern lost diagonal blocks")
+            tpos = torch.searchsorted(key, cols * c.n + rows)
+            if not bool((key[tpos] == cols * c.n + rows).all()):
+                raise RuntimeError("coarse pattern is not structurally symmetric")
+            c.diag_idx = wp.from_torch(diag.to(torch.int32).contiguous(), dtype=wp.int32)
+            c.tpos = wp.from_torch(tpos.to(torch.int32).contiguous(), dtype=wp.int32)
+
+    def _setup_smoother(self, lev: _Level):
+        scalar, vec, mat, tdt = _types(self._precision)
+        dev = self.device
+        diag = bsr_get_diag(lev.A)
+        if lev.dinv is None or lev.dinv.shape[0] != lev.n or lev.dinv.dtype != mat:
+            lev.dinv = wp.empty(lev.n, dtype=mat, device=dev)
+            lev.ritz = None
+        self._invert_blocks(diag, lev.dinv)
+        lam = self._lanczos_lambda_max(lev, diag)
+        o = self.opts
+        hi = o.cheb_hi_factor * lam
+        lo = o.cheb_lo_ratio * lam
+        lev.lam = lam
+        theta = 0.5 * (hi + lo)
+        delta = 0.5 * (hi - lo)
+        sigma = theta / delta
+        rho = 1.0 / sigma
+        coeffs = []
+        for _ in range(o.cheb_degree - 1):
+            rho_n = 1.0 / (2.0 * sigma - rho)
+            coeffs.append((scalar(rho_n * rho), scalar(2.0 * rho_n / delta)))
+            rho = rho_n
+        lev.cheb = (scalar(1.0 / theta), coeffs)
+
+    def _invert_blocks(self, diag: wp.array, out: wp.array):
+        """Inverse 3×3 diagonal blocks for block Jacobi, computed in float64.
+
+        Coarse nodes whose supports barely reach the fine mesh (cut cells
+        with the 10⁻⁴ material floor) give diagonal blocks with condition
+        numbers up to 10¹⁵ on Nitsche systems (bunny at depth 8), whose
+        float32 inverse is not even positive definite.  Each block is
+        therefore shifted by ``jacobi_shift`` times its mean eigenvalue
+        (default 10⁻⁶ in a float32 hierarchy, 10⁻¹² in float64) and inverted
+        in float64.  A zero block (structurally empty row) gets a zero inverse.
+        """
+        shift = self.opts.jacobi_shift
+        if shift is None:
+            shift = 1e-6 if self._precision == "f32" else 1e-12
+        d = wp.to_torch(diag).to(torch.float64)
+        tr = torch.diagonal(d, dim1=1, dim2=2).sum(dim=1) / 3.0
+        zero = tr == 0
+        eye = torch.eye(3, dtype=torch.float64, device=d.device)
+        d = d + (shift * tr + zero.to(torch.float64)).view(-1, 1, 1) * eye
+        inv = torch.linalg.inv(d)
+        inv[zero] = 0.0
+        wp.to_torch(out).copy_(inv.to(wp.to_torch(out).dtype))
+
+    def _lanczos_lambda_max(self, lev: _Level, diag=None) -> float:
+        """Largest eigenvalue of D⁻¹A by CG-Lanczos.
+
+        The first call on a level starts from a random vector and runs
+        ``lanczos_steps`` steps.  Later calls (new values, same topology)
+        start from the previous top Ritz vector ``y`` (``r₀ = D y``, so the
+        first Lanczos vector is ``y``) and run ``lanczos_warm_steps`` steps.
+        """
+        dev = self.device
+        scalar, vec, mat, tdt = _types(self._precision)
+        o = self.opts
+        warm = o.lanczos_warm_steps > 0 and getattr(lev, "ritz", None) is not None and diag is not None
+        steps = o.lanczos_warm_steps if warm else o.lanczos_steps
+        steps = max(1, min(steps, 3 * lev.n))
+        keep = o.lanczos_warm_steps > 0 and diag is not None
+        if warm:
+            y = wp.from_torch(lev.ritz.to(tdt).contiguous(), dtype=vec)
+            r = wp.empty_like(y)
+            wp.launch(_k_blockmv, dim=lev.n, inputs=[r, diag, y], device=dev)
+        else:
+            g = torch.Generator(device="cpu").manual_seed(o.seed + lev.level)
+            r0 = torch.randn(lev.n, 3, generator=g, dtype=torch.float64).to(self.torch_device)
+            r = wp.from_torch(r0.to(tdt).contiguous(), dtype=vec)
+        z = wp.zeros_like(r)
+        p = wp.zeros_like(r)
+        q = wp.zeros_like(r)
+        one = scalar(1.0)
+        wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev)
+        wp.copy(p, z)
+        rz = float(wp.utils.array_inner(r, z))
+        alphas, betas = [], []
+        zs, rzs = [], []
+        for k in range(steps):
+            if keep:
+                zs.append(wp.to_torch(z).clone())
+                rzs.append(rz)
+            bsr_mv(lev.A, p, q, alpha=1.0, beta=0.0)
+            pq = float(wp.utils.array_inner(p, q))
+            if not (pq > 0.0) or not (rz > 0.0):
+                if pq <= 0.0 and rz > 0.0:
+                    raise RuntimeError(
+                        f"GMG level {lev.level}: non-positive curvature in Lanczos (matrix not SPD)"
+                    )
+                if keep:
+                    zs.pop()
+                    rzs.pop()
+                break
+            a = rz / pq
+            alphas.append(a)
+            wp.launch(_k_axpy, dim=lev.n, inputs=[r, q, scalar(-a)], device=dev)
+            wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev)
+            rz_n = float(wp.utils.array_inner(r, z))
+            bta = rz_n / rz
+            betas.append(bta)
+            rz = rz_n
+            if rz <= 0.0:
+                break
+            wp.launch(_k_pcg_dir, dim=lev.n, inputs=[p, z, scalar(bta)], device=dev)
+        m = len(alphas)
+        if m == 0:
+            raise RuntimeError(f"GMG level {lev.level}: Lanczos broke down at its first step "
+                               f"(r·D⁻¹r = {rz:.3e}); block Jacobi is not positive definite")
+        T = np.zeros((m, m))
+        for k in range(m):
+            T[k, k] = 1.0 / alphas[k] + (betas[k - 1] / alphas[k - 1] if k > 0 else 0.0)
+            if k + 1 < m:
+                T[k, k + 1] = T[k + 1, k] = math.sqrt(max(betas[k], 0.0)) / alphas[k]
+        ev, evec = np.linalg.eigh(T)
+        if keep and m > 0:
+            # Lanczos vectors of D⁻¹A: v_k = (-1)^k z_k / sqrt(r_k·z_k)
+            s_top = evec[:, -1]
+            yt = torch.zeros(lev.n, 3, dtype=torch.float32, device=self.torch_device)
+            for k in range(min(m, len(zs))):
+                c = ((-1.0) ** k) * s_top[k] / math.sqrt(rzs[k])
+                yt.add_(zs[k].reshape(lev.n, 3).to(torch.float32), alpha=float(c))
+            nrm = float(yt.norm())
+            lev.ritz = yt / nrm if nrm > 0 and math.isfinite(nrm) else None
+        return float(ev.max())
+
+    def _setup_coarse(self, lev: _Level):
+        scalar, vec, mat, tdt = _types(self._precision)
+        Ad = _bsr_dense(lev.A)
+        Ad = 0.5 * (Ad + Ad.T)
+        # On trimmed cuts the coarse matrix can be singular (positive
+        # semi-definite): coarse nodes outside the fine mesh whose basis
+        # functions reach the fine mesh only through the same few fine nodes
+        # give linearly dependent columns of P.  The coarse system R r is then
+        # still consistent and P kills the null space, so a tiny relative
+        # diagonal shift is harmless.  A negative eigenvalue still fails.
+        L, info = torch.linalg.cholesky_ex(Ad)
+        lev.coarse_shift = 0.0
+        if int(info) != 0:
+            dg = torch.diagonal(Ad).clone()
+            if bool((dg <= 0).any()):
+                raise RuntimeError(f"GMG coarse matrix (level {lev.level}) has a non-positive diagonal")
+            # Up to 1e-8 covers rounding; larger shifts (a float32 K of a weakly
+            # supported part can be indefinite at the 1e-7 level) give an
+            # approximate coarse correction, still SPD.
+            for shift in (1e-12, 1e-10, 1e-8, 1e-6, 1e-5, 1e-4):
+                L, info = torch.linalg.cholesky_ex(Ad + torch.diag(shift * dg))
+                if int(info) == 0:
+                    lev.coarse_shift = shift
+                    break
+            else:
+                raise RuntimeError(f"GMG coarse matrix (level {lev.level}) is not positive semi-definite")
+        # Keep the factor and solve with it in every cycle.  An explicit
+        # inverse costs about 6x the factorization on the A6000 (float64:
+        # 62 ms against 11 ms at 2187 unknowns), while a solve with the factor
+        # costs well under a millisecond.
+        lev.minv = L
+        lev.b_flat = wp.to_torch(_flat_view(lev.b, scalar))
+        lev.x_flat = wp.to_torch(_flat_view(lev.x, scalar))
+        # float64 work vectors, so the coarse solve allocates nothing (it is
+        # captured into the V-cycle's CUDA graph)
+        lev.b64 = torch.zeros(lev.b_flat.numel(), 1, dtype=torch.float64, device=L.device)
+        lev.y64 = torch.zeros_like(lev.b64)
+
+    def _torch_stream(self):
+        """Run torch work on Warp's current stream (ordering without syncs)."""
+        if not self.device.is_cuda:
+            return contextlib.nullcontext()
+        ws = wp.get_stream(self.device)
+        if self._ext_stream is None or self._ext_stream[0] != ws.cuda_stream:
+            ext = torch.cuda.ExternalStream(ws.cuda_stream, device=self.torch_device)
+            self._ext_stream = (ws.cuda_stream, ext)
+        return torch.cuda.stream(self._ext_stream[1])
+
+    def _coarse_solve(self, lev: _Level):
+        with self._torch_stream():
+            lev.b64.copy_(lev.b_flat.unsqueeze(1))
+            # cholesky_solve: 1.7 ms at 4000 unknowns on the A6000, against
+            # 16 ms for two solve_triangular calls (cuBLAS trsm, one column)
+            torch.cholesky_solve(lev.b64, lev.minv, out=lev.y64)
+            lev.x_flat.copy_(lev.y64.squeeze(1))
+
+    # -- cycle --------------------------------------------------------------
+    def _smooth(self, lev: _Level, x, r, zero_init: bool, final_residual: bool):
+        dev = self.device
+        c0, coeffs = lev.cheb
+        d = lev.d
+        wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, x, d, c0, 0 if zero_init else 1], device=dev)
+        for c1, c2 in coeffs:
+            bsr_mv(lev.A, d, r, alpha=-1.0, beta=1.0)
+            wp.launch(_k_cheb_step, dim=lev.n, inputs=[r, lev.dinv, x, d, c1, c2], device=dev)
+        if final_residual:
+            bsr_mv(lev.A, d, r, alpha=-1.0, beta=1.0)
+
+    def _cycle(self, i: int):
+        """V-cycle on level ``i``: reads ``levels[i].b``, writes ``levels[i].x``."""
+        lev = self.levels[i]
+        dev = self.device
+        if i == len(self.levels) - 1:
+            self._coarse_solve(lev)
+            return
+        c = self.levels[i + 1]
+        wp.copy(lev.r, lev.b)
+        self._smooth(lev, lev.x, lev.r, zero_init=True, final_residual=True)
+        bsr_mv(lev.R, lev.r, c.b, alpha=1.0, beta=0.0)
+        self._cycle(i + 1)
+        bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
+        wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
+        bsr_mv(lev.A, lev.d, lev.r, alpha=-1.0, beta=1.0)
+        self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
+
+    def _vcycle_body(self):
+        """``levels[0].x = M⁻¹ levels[0].b`` (fixed rows: block Jacobi)."""
+        lev0 = self.levels[0]
+        self._cycle(0)
+        if lev0.dinv is not None:
+            wp.launch(
+                _k_fixed_out, dim=lev0.n,
+                inputs=[lev0.x, lev0.b, lev0.dinv, lev0.free_vec, lev0.fixed_vec], device=self.device,
+            )
+        # a single-level hierarchy is a direct solve of K, fixed rows included
+
+    def vcycle(self, r: wp.array, z: wp.array):
+        """``z = M⁻¹ r`` with one V-cycle (``z`` and ``r`` may be f32 or f64)."""
+        lev0 = self.levels[0]
+        if not self._values_ready:
+            raise RuntimeError("call update_values first")
+        dev = self.device
+        if r.dtype == lev0.b.dtype:
+            wp.copy(lev0.b, r)
+        else:
+            wp.utils.array_cast(in_array=r, out_array=lev0.b)
+        if self.opts.cuda_graph and dev.is_cuda and self._graph is not False:
+            if self._graph is None:
+                # The V-cycle is some 15 small launches per level; on small
+                # meshes their launch cost dominates, so it is captured once
+                # per update_values (the Chebyshev coefficients are baked in)
+                # and replayed.  Any capture failure falls back to launching.
+                try:
+                    with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
+                        self._vcycle_body()
+                    self._graph = cap.graph
+                except Exception:  # noqa: BLE001
+                    self._graph = False
+            if self._graph is not False:
+                wp.capture_launch(self._graph)
+            else:
+                self._vcycle_body()
+        else:
+            self._vcycle_body()
+        if z.dtype == lev0.x.dtype:
+            wp.copy(z, lev0.x)
+        else:
+            wp.utils.array_cast(in_array=lev0.x, out_array=z)
+
+    def as_preconditioner(self, dtype=None):
+        """The V-cycle as a ``warp.optim.linear.LinearOperator`` (``use_cuda_graph=False``)."""
+        from warp.optim.linear import LinearOperator
+
+        lev0 = self.levels[0]
+        dtype = dtype or lev0.b.dtype
+        tmp = wp.zeros(lev0.n, dtype=dtype, device=self.device)
+        sc = _scalar_of(dtype)
+
+        def matvec(x, y, z, alpha, beta):
+            self.vcycle(x, tmp)
+            if float(beta) == 0.0:
+                wp.launch(_k_scale, dim=lev0.n, inputs=[z, tmp, sc(alpha)], device=self.device)
+            else:
+                wp.launch(_k_lincomb, dim=lev0.n, inputs=[z, tmp, y, sc(alpha), sc(beta)], device=self.device)
+
+        return LinearOperator(shape=(3 * lev0.n, 3 * lev0.n), dtype=dtype, device=self.device, matvec=matvec)
+
+    # -- reporting ----------------------------------------------------------
+    def stats(self) -> dict:
+        """Level sizes, operator complexity, cycle cost and λmax per level."""
+        out = {"levels": [], "options": asdict(self.opts), "timings": dict(self._timings)}
+        nnz0 = None
+        oc = 0.0
+        wu = 0.0
+        deg = self.opts.cheb_degree
+        for i, lev in enumerate(self.levels):
+            nnz = int(lev.A.nnz) if lev.A is not None else None
+            if nnz0 is None:
+                nnz0 = nnz
+            d = {
+                "clamp_level": lev.level,
+                "nodes": lev.n,
+                "free_dofs": lev.n_free,
+                "nnz_blocks": nnz,
+                "lambda_max": lev.lam,
+                "skipped_levels": list(lev.skipped),
+                "coarsened_by": lev.coarsened_by,
+                "coarse_shift": getattr(lev, "coarse_shift", None),
+            }
+            if lev.P is not None:
+                d["P_nnz_blocks"] = int(lev.P.nnz)
+            out["levels"].append(d)
+            if nnz is not None and nnz0:
+                oc += nnz / nnz0
+                if i < len(self.levels) - 1:
+                    # 2*deg matvecs with A_l per V-cycle (+ R and P, not counted)
+                    wu += (2 * deg) * nnz / nnz0
+        out["operator_complexity"] = oc
+        out["vcycle_fine_matvecs"] = wu
+        free = [lv.n_free for lv in self.levels]
+        out["free_ratios"] = [free[i + 1] / free[i] for i in range(len(free) - 1)]
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Krylov driver
+# ---------------------------------------------------------------------------
+
+
+def solve_gmg(
+    K: BsrMatrix,
+    b: wp.array,
+    hierarchy: GMGHierarchy,
+    tol: Optional[float] = None,
+    maxiter: Optional[int] = None,
+    x0: Optional[wp.array] = None,
+    krylov: Optional[str] = None,
+    history: Optional[list] = None,
+    relative_to_initial: bool = False,
+    info: Optional[dict] = None,
+):
+    """PCG (or flexible CG) on ``K x = b`` preconditioned by one V-cycle.
+
+    The hierarchy must already hold ``K``'s values (``update_values``).
+    Iterates in ``K``'s precision.  Stops when ``‖r‖ ≤ tol ‖b‖`` (recursive
+    residual), or ``‖r‖ ≤ tol ‖b − K x₀‖`` with ``relative_to_initial`` (AMGX's
+    ``RELATIVE_INI``).  Returns ``(x, iterations, true_relative_residual)``,
+    the last relative to ``‖b‖``.  ``info`` (a dict) receives ``converged``,
+    ``recursive_rel`` and ``target_rel``.
+    """
+    opts = hierarchy.opts
+    tol = opts.tol if tol is None else tol
+    maxiter = opts.maxiter if maxiter is None else maxiter
+    krylov = krylov or opts.krylov
+    dev = hierarchy.device
+    n = K.nrow
+    vec = b.dtype
+    sc = _scalar_of(vec)
+    x = wp.zeros(n, dtype=vec, device=dev) if x0 is None else wp.clone(x0)
+    r = wp.clone(b)
+    if x0 is not None:
+        bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
+    z = wp.zeros_like(r)
+    p = wp.zeros_like(r)
+    q = wp.zeros_like(r)
+    r_old = wp.zeros_like(r) if krylov == "fcg" else None
+    bnorm = math.sqrt(float(wp.utils.array_inner(b, b)))
+    if bnorm == 0.0:
+        if info is not None:
+            info.update(converged=True, recursive_rel=0.0, target_rel=tol)
+        return x, 0, 0.0
+    rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
+    if history is not None:
+        history.append(rnorm / bnorm)
+    target = tol * (rnorm if (relative_to_initial and x0 is not None) else bnorm)
+    it = 0
+    rz = None
+    if krylov == "cg":
+        # Scalars stay on the device; one host read per iteration (r·z, p·Kp
+        # and r·r together) instead of three, which dominates on small meshes.
+        sdt = sc
+        rz_d = wp.zeros(1, dtype=sdt, device=dev)
+        rz_old = wp.zeros(1, dtype=sdt, device=dev)
+        pq_d = wp.zeros(1, dtype=sdt, device=dev)
+        rr_d = wp.zeros(1, dtype=sdt, device=dev)
+        st = wp.zeros(3, dtype=wp.float64, device=dev)
+        while rnorm > target and it < maxiter:
+            hierarchy.vcycle(r, z)
+            wp.utils.array_inner(r, z, out=rz_d)
+            if it == 0:
+                wp.copy(p, z)
+            else:
+                wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
+            bsr_mv(K, p, q, alpha=1.0, beta=0.0)
+            wp.utils.array_inner(p, q, out=pq_d)
+            wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
+            wp.utils.array_inner(r, r, out=rr_d)
+            wp.copy(rz_old, rz_d)
+            wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
+            rz_v, pq_v, rr_v = (float(v) for v in st.numpy())
+            if not rz_v > 0.0:
+                raise RuntimeError(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
+            if not pq_v > 0.0:
+                raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq_v:.3e})")
+            rnorm = math.sqrt(max(rr_v, 0.0))
+            it += 1
+            if history is not None:
+                history.append(rnorm / bnorm)
+    while krylov != "cg" and rnorm > target and it < maxiter:
+        hierarchy.vcycle(r, z)
+        if krylov == "fcg" and rz is not None:
+            wp.launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
+            rz_new = float(wp.utils.array_inner(r, z))
+            beta = float(wp.utils.array_inner(z, q)) / rz
+        else:
+            rz_new = float(wp.utils.array_inner(r, z))
+            beta = 0.0 if rz is None else rz_new / rz
+        if rz_new <= 0.0:
+            raise RuntimeError(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
+        if rz is None:
+            wp.copy(p, z)
+        else:
+            wp.launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
+        rz = rz_new
+        bsr_mv(K, p, q, alpha=1.0, beta=0.0)
+        pq = float(wp.utils.array_inner(p, q))
+        if pq <= 0.0:
+            raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq:.3e})")
+        alpha = (float(wp.utils.array_inner(p, r)) if krylov == "fcg" else rz) / pq
+        if r_old is not None:
+            wp.copy(r_old, r)
+        wp.launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
+        rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
+        it += 1
+        if history is not None:
+            history.append(rnorm / bnorm)
+    rt = wp.clone(b)
+    bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
+    true_res = math.sqrt(float(wp.utils.array_inner(rt, rt))) / bnorm
+    if info is not None:
+        info.update(converged=bool(rnorm <= target), recursive_rel=rnorm / bnorm, target_rel=target / bnorm)
+    return x, it, true_res

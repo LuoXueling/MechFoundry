@@ -1,0 +1,1589 @@
+"""Octree cuts: keyed leaf meshes, the legacy adapter, clamp and locate (stage C1a).
+
+An ``OctreeCut`` is a hex mesh whose elements are octree leaves, stored with
+integer identities: sorted node keys, per-element level and Morton code.  It
+is built either from a set of leaves (``leaves_to_mesh``, no dense lookup
+table) or from today's mesh dictionary (``OctreeCut.from_octree_dict``), and
+it converts back to that dictionary (``to_octree_dict``).
+
+``leaves_to_mesh`` reproduces ``sdf2octree`` bit for bit: node order, element
+order (VTK corners), edge and face hanging rows, SDF values and dtypes.  Both
+use ``triposg_wrapper/octree_mesher.py``.
+
+Coarse levels for multigrid come from ``clamp_cut``; point location from
+``locate`` (one Morton ``searchsorted``).  ``check_cut_invariants`` verifies
+vertex balance, cube coverage, and that no master node is a slave.
+
+Stage C1c adds the cut builder (second part of this file): region requests
+(``LevelRequest`` with a ``Box``, ``Sphere``, ``CellMask``, ``PointSet`` or
+``SurfacePatch`` region), ``CutSpec``, ``build_cut`` (a cut of a
+``HierarchicalOctree``: top-down split flags, one bottom-up 26-neighbour
+balance pass, the C1a leaf mesher), key-level deltas between two cuts
+(``cut_delta``, ``update_cut``, ``CutDelta``) and compaction (``trim_cut``,
+``clip_cut``, and ``compact_keyed_entries`` for mesh dictionaries that carry
+keyed arrays).  With no request (``CutSpec.legacy()``) the cut is today's
+mesh bit for bit.
+
+Nothing here runs by default; producers call it when they get an
+``octree_cut_request``.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Union
+
+import torch
+
+from .octree_keys import (
+    InvariantReport,
+    LatticeFrame,
+    SortedKeySet,
+    check_hanging_invariants,
+    key_to_ijk,
+    morton_decode,
+    morton_encode,
+    node_key,
+)
+from src.triposg_wrapper.octree_mesher import hanging_rows, mesh_leaves  # noqa: E402  (octree_keys set sys.path)
+
+__all__ = [
+    "exact_node_positions",
+    "OctreeCut",
+    "CutRef",
+    "leaves_to_mesh",
+    "leaves_from_dense",
+    "clamp_cut",
+    "locate",
+    "check_cut_invariants",
+    # C1c
+    "Box",
+    "Sphere",
+    "CellMask",
+    "PointSet",
+    "SurfacePatch",
+    "LevelRequest",
+    "TrimSpec",
+    "CutSpec",
+    "CutDelta",
+    "build_cut",
+    "update_cut",
+    "cut_delta",
+    "trim_cut",
+    "clip_cut",
+    "compact_keyed_entries",
+    "trimmed_hanging_rows",
+    "KEYED_ENTRIES",
+]
+
+
+class CutRef:
+    """A reference to an ``OctreeCut`` stored inside a mesh dictionary.
+
+    ``copy.deepcopy`` returns the reference itself, because
+    ``ShapeOptTrimmed.step`` deep-copies dictionary values and the cut is
+    immutable by convention.
+    """
+
+    __slots__ = ("cut",)
+
+    def __init__(self, cut: "OctreeCut"):
+        self.cut = cut
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __copy__(self):
+        return self
+
+    def __repr__(self):
+        return f"CutRef(V={self.cut.n_nodes}, M={self.cut.n_elems})"
+
+
+@dataclass
+class OctreeCut:
+    """A keyed octree leaf mesh.
+
+    Attributes:
+        depth: finest level ``D`` of the lattice.
+        frame: ``LatticeFrame`` of the global cube.
+        node_keys: int64 ``[V]``, strictly increasing (legacy node order).
+        elements: int64 ``[M, 8]``, VTK corner order, indices into nodes.
+        elem_level: int8 ``[M]``.
+        elem_code: int64 ``[M]``, Morton code at the element's own level.
+        zorder: int64 ``[M]``, the permutation that sorts ``elem_zstart``.
+        edge_hanging: int64 ``[He, 3]``  ``[slave, m1, m2]`` (masters sorted).
+        face_hanging: int64 ``[Hf, 5]``  ``[slave, m1..m4]`` (masters sorted).
+        node_sdf: ``[V]`` SDF values in their source dtype, or ``None``.
+        keep_elem: bool ``[M]`` mask of active elements, or ``None`` (all).
+        frame_source: where the frame came from: ``"given"``, ``"dict"``,
+            ``"producer"`` (``octree_depth``/``domain_length`` entries) or
+            ``"inferred"``.  An inferred frame of a clipped mesh is unique
+            only up to a shift by a multiple of the coarsest leaf size.
+    """
+
+    depth: int
+    frame: Optional[LatticeFrame]
+    node_keys: torch.Tensor
+    elements: torch.Tensor
+    elem_level: torch.Tensor
+    elem_code: torch.Tensor
+    zorder: torch.Tensor
+    edge_hanging: torch.Tensor
+    face_hanging: torch.Tensor
+    node_sdf: Optional[torch.Tensor] = None
+    keep_elem: Optional[torch.Tensor] = None
+    frame_source: str = "given"
+    _keyset: Optional[SortedKeySet] = field(default=None, repr=False, compare=False)
+
+    # -- sizes and derived arrays -------------------------------------------
+    @property
+    def n_nodes(self) -> int:
+        return int(self.node_keys.numel())
+
+    @property
+    def n_elems(self) -> int:
+        return int(self.elements.shape[0])
+
+    @property
+    def device(self):
+        return self.node_keys.device
+
+    @property
+    def node_ijk(self) -> torch.Tensor:
+        """``[V, 3]`` finest-lattice coordinates of the nodes."""
+        return key_to_ijk(self.node_keys, self.depth)
+
+    @property
+    def node_keyset(self) -> SortedKeySet:
+        if self._keyset is None:
+            self._keyset = SortedKeySet(self.node_keys, assume_sorted=True)
+        return self._keyset
+
+    @property
+    def elem_scale(self) -> torch.Tensor:
+        """``[M]`` element size in finest cells."""
+        return torch.ones_like(self.elem_code) << (self.depth - self.elem_level.long())
+
+    @property
+    def elem_anchor(self) -> torch.Tensor:
+        """``[M, 3]`` finest-lattice coordinates of each element's corner 0."""
+        return morton_decode(self.elem_code) * self.elem_scale.unsqueeze(1)
+
+    @property
+    def leaf_keys(self) -> torch.Tensor:
+        """``[M]`` int64 location codes ``(1 << 3*level) | code``: one integer
+        per leaf that is unique across levels (the sentinel bit marks the
+        level).  Two cuts of the same lattice share a leaf iff they share its
+        location code; ``cut_delta`` diffs cuts with it."""
+        return (torch.ones_like(self.elem_code) << (3 * self.elem_level.long())) | self.elem_code
+
+    @property
+    def elem_zstart(self) -> torch.Tensor:
+        """``[M]`` Morton code (level D) of each element's first finest cell."""
+        return self.elem_code << (3 * (self.depth - self.elem_level.long()))
+
+    def positions(self, mode: str = "f32") -> torch.Tensor:
+        """Node positions from the keys: ``"f64"`` exact (any frame) or
+        ``"f32"`` the float64 values rounded once (what ``sdf2octree``
+        stores)."""
+        if self.frame is None:
+            raise ValueError("cut has no frame")
+        if mode == "f64":
+            return self.frame.positions(self.node_ijk)
+        if mode == "f32":
+            return self.frame.positions(self.node_ijk).float()
+        raise ValueError(f"unknown position mode {mode!r}")
+
+    # -- conversion to and from today's dictionary ---------------------------
+    def to_octree_dict(
+        self,
+        position_mode: str = "f32",
+        sdf_key: str = "sdf",
+        include_keys: bool = False,
+        keep_empty_hanging: bool = False,
+    ) -> dict:
+        """Today's mesh dictionary (``nodes``, ``elements``, SDF entry, and
+        ``edge_hanging`` / ``face_hanging`` when non-empty, as the producers
+        write them).  With ``include_keys`` it also carries ``node_keys``,
+        ``elem_level``, ``elem_code``, ``frame`` and ``octree_cut`` (a
+        ``CutRef``)."""
+        d = {"nodes": self.positions(position_mode), "elements": self.elements}
+        if self.node_sdf is not None:
+            d[sdf_key] = self.node_sdf
+        if keep_empty_hanging or self.edge_hanging.shape[0] > 0:
+            d["edge_hanging"] = self.edge_hanging
+        if keep_empty_hanging or self.face_hanging.shape[0] > 0:
+            d["face_hanging"] = self.face_hanging
+        if include_keys:
+            d["node_keys"] = self.node_keys
+            d["elem_level"] = self.elem_level
+            d["elem_code"] = self.elem_code
+            d["frame"] = self.frame
+            d["octree_cut"] = CutRef(self)
+        return d
+
+    @classmethod
+    def from_octree_dict(
+        cls,
+        d: dict,
+        frame: Optional[LatticeFrame] = None,
+        depth: Optional[int] = None,
+        tol: float = 1e-3,
+    ) -> "OctreeCut":
+        """Legacy adapter: recover keys, levels and the frame from a mesh dict.
+
+        The frame is taken, in this order, from the ``frame`` argument, the
+        dictionary's ``frame`` entry, or the producer's ``octree_depth`` and
+        ``domain_length`` entries (``trimesh_to_octree``).  A frame from the
+        dictionary that does not fit the node positions (for example after
+        the nodes were scaled to physical space) is ignored.  Otherwise the
+        frame is inferred: the spacing from the smallest node spacing per axis
+        and the origin from the leaf anchors, which in the true frame are
+        multiples of their own cell size.  ``ValueError`` if no origin passes.
+
+        Inference assumes the mesh has at least one finest-level leaf; pass
+        ``frame`` (or ``depth``) otherwise.  Element order, node order,
+        hanging rows and SDF values are kept as they are.
+        """
+        nodes = torch.as_tensor(d["nodes"])
+        elements = torch.as_tensor(d["elements"]).long().to(nodes.device)
+        sdf = d.get("sdf", d.get("node_sdf"))
+
+        candidates = []
+        if frame is not None:
+            candidates.append((LatticeFrame.from_dict(frame), "given", True))
+        if d.get("frame") is not None:
+            candidates.append((LatticeFrame.from_dict(d["frame"]), "dict", False))
+        if d.get("octree_depth") is not None and d.get("domain_length") is not None:
+            candidates.append(
+                (LatticeFrame.centered_cube(float(d["domain_length"]), int(d["octree_depth"])),
+                 "producer", False)
+            )
+        chosen = None
+        for fr, src, strict in candidates:
+            try:
+                ijk, _ = fr.ijk_from_positions(nodes, tol)
+                levels = _levels_from_corners(ijk, elements, fr.depth)
+                chosen = (fr, src, ijk, levels)
+                break
+            except ValueError:
+                if strict:
+                    raise
+        if chosen is None:
+            fr = _infer_frame(nodes, elements, depth, tol)
+            ijk, _ = fr.ijk_from_positions(nodes, tol)
+            levels = _levels_from_corners(ijk, elements, fr.depth)
+            chosen = (fr, "inferred", ijk, levels)
+        fr, src, ijk, levels = chosen
+
+        keys = node_key(ijk, fr.depth)
+        if keys.numel() > 1 and not bool((keys[1:] > keys[:-1]).all()):
+            raise ValueError(
+                "mesh nodes are not in strictly ascending key order "
+                "(duplicate nodes or a non-legacy node order)"
+            )
+        anchors = ijk[elements[:, 0]]
+        scale = torch.ones_like(levels) << (fr.depth - levels)
+        code = morton_encode(anchors // scale.unsqueeze(1), levels)
+
+        dev = nodes.device
+        eh = d.get("edge_hanging")
+        fh = d.get("face_hanging")
+        eh = torch.empty((0, 3), dtype=torch.long, device=dev) if eh is None else torch.as_tensor(eh).long()
+        fh = torch.empty((0, 5), dtype=torch.long, device=dev) if fh is None else torch.as_tensor(fh).long()
+        zs = code << (3 * (fr.depth - levels))
+        return cls(
+            depth=fr.depth,
+            frame=fr,
+            node_keys=keys,
+            elements=elements,
+            elem_level=levels.to(torch.int8),
+            elem_code=code,
+            zorder=torch.argsort(zs),
+            edge_hanging=eh,
+            face_hanging=fh,
+            node_sdf=sdf,
+            keep_elem=None,
+            frame_source=src,
+        )
+
+
+def exact_node_positions(d: dict, tol: float = 1e-3) -> Optional[torch.Tensor]:
+    """Exact float64 node positions of a mesh dictionary, from its frame.
+
+    The frame is the dictionary's ``frame`` entry, or the centred cube of its
+    ``domain_length`` entry at the depth that the smallest node spacing gives.
+    It is used only if every node lies within ``tol`` finest cells of a
+    lattice point of the frame's cube, and the positions are then computed
+    from the lattice coordinates (``LatticeFrame.positions``).  Returns
+    ``None`` when the dictionary has no fitting frame (the caller keeps the
+    stored positions).
+    """
+    nodes = d.get("nodes")
+    if nodes is None:
+        return None
+    nodes = torch.as_tensor(nodes)
+    if nodes.ndim != 2 or nodes.shape[1] != 3 or nodes.shape[0] == 0:
+        return None
+    candidates = []
+    if d.get("frame") is not None:
+        try:
+            candidates.append(LatticeFrame.from_dict(d["frame"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    if not candidates and d.get("domain_length") is not None:
+        L = float(d["domain_length"])
+        x = nodes[:, 0].to(torch.float64)
+        ux = torch.unique(x)
+        if ux.numel() >= 2:
+            hmin = float((ux[1:] - ux[:-1]).min())
+            depth = int(round(math.log2(L / hmin))) if hmin > 0 else -1
+            if 0 <= depth <= 20:
+                candidates.append(LatticeFrame.centered_cube(L, depth))
+    for fr in candidates:
+        try:
+            ijk, _ = fr.ijk_from_positions(nodes, tol)
+        except ValueError:
+            continue
+        return fr.positions(ijk)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Leaf mesher
+# ---------------------------------------------------------------------------
+
+
+def leaves_from_dense(cell_tensor: torch.Tensor):
+    """Leaves of a dense level array (``existing_anchors``): ``(codes, levels)``,
+    in ``torch.nonzero`` order."""
+    depth = (int(cell_tensor.shape[0]) - 1).bit_length()
+    if cell_tensor.shape != (1 << depth,) * 3:
+        raise ValueError(f"cell_tensor must be (2^D)^3, got {tuple(cell_tensor.shape)}")
+    mask = cell_tensor > 0
+    anchors = torch.nonzero(mask)
+    levels = cell_tensor[mask].long()
+    scale = torch.ones_like(levels) << (depth - levels)
+    return morton_encode(anchors // scale.unsqueeze(1), levels), levels
+
+
+def _gather_dense(sdf_tensor, ijk):
+    return sdf_tensor[ijk[:, 0], ijk[:, 1], ijk[:, 2]]
+
+
+def leaves_to_mesh(
+    leaf_codes: torch.Tensor,
+    leaf_levels: torch.Tensor,
+    depth: int,
+    frame: Optional[LatticeFrame] = None,
+    sdf_lookup: Union[None, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]] = None,
+) -> OctreeCut:
+    """Mesh any 2:1-balanced set of leaves, with no dense lookup table.
+
+    Args:
+        leaf_codes: int64 ``[M]`` Morton codes of the leaves at their levels.
+        leaf_levels: integer ``[M]`` leaf levels.
+        depth: finest level ``D``.
+        frame: the cube frame (stored on the cut; needed for positions).
+        sdf_lookup: ``None``; a dense ``(2^D+1)^3`` SDF array (gathered at the
+            node coordinates exactly as ``sdf2octree`` does); or a callable
+            ``f(node_ijk [V, 3]) -> [V]``.
+
+    Elements come out in lexicographic anchor order, so for the leaves of a
+    dense level array the result equals ``sdf2octree`` bit for bit.
+    """
+    codes = leaf_codes.long()
+    levels = leaf_levels.long()
+    scale = torch.ones_like(levels) << (depth - levels)
+    anchors = morton_decode(codes) * scale.unsqueeze(1)
+    m = mesh_leaves(anchors, levels, depth)
+    order = m["order"]
+    if order is not None:
+        codes = codes[order]
+        levels = levels[order]
+    node_keys = m["node_keys"]
+    sdf = None
+    if sdf_lookup is not None:
+        ijk = key_to_ijk(node_keys, depth)
+        if isinstance(sdf_lookup, torch.Tensor):
+            sdf = _gather_dense(sdf_lookup, ijk)
+        else:
+            sdf = sdf_lookup(ijk)
+    zs = codes << (3 * (depth - levels))
+    return OctreeCut(
+        depth=int(depth),
+        frame=frame,
+        node_keys=node_keys,
+        elements=m["elements"],
+        elem_level=levels.to(torch.int8),
+        elem_code=codes,
+        zorder=torch.argsort(zs),
+        edge_hanging=m["edge_hanging"],
+        face_hanging=m["face_hanging"],
+        node_sdf=sdf,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Legacy adapter helpers
+# ---------------------------------------------------------------------------
+
+
+def _levels_from_corners(ijk, elements, depth):
+    """Element levels from the lattice extent between corners 0 and 6."""
+    if elements.shape[0] == 0:
+        return torch.empty(0, dtype=torch.long, device=ijk.device)
+    a = ijk[elements[:, 0]]
+    ext = ijk[elements[:, 6]] - a
+    s = ext[:, 0]
+    if not bool(((ext == s.unsqueeze(1)).all(dim=1) & (s > 0)).all()):
+        raise ValueError("elements are not lattice-aligned cubes in this frame")
+    if not bool(((s & (s - 1)) == 0).all()):
+        raise ValueError("element sizes are not powers of two in this frame")
+    if not bool((a % s.unsqueeze(1) == 0).all()):
+        raise ValueError("leaf anchors are not multiples of their size in this frame")
+    log2s = torch.round(torch.log2(s.double())).long()
+    levels = depth - log2s
+    if int(levels.min()) < 0:
+        raise ValueError("an element is larger than the frame's cube")
+    return levels
+
+
+def _infer_frame(nodes, elements, depth=None, tol=1e-3) -> LatticeFrame:
+    x = nodes.to(torch.float64)
+    lo = x.min(dim=0).values
+    hi = x.max(dim=0).values
+    h = torch.empty(3, dtype=torch.float64, device=x.device)
+    for ax in range(3):
+        ux = torch.unique(x[:, ax])
+        if ux.numel() < 2:
+            raise ValueError("cannot infer the lattice spacing from a flat mesh")
+        h[ax] = (ux[1:] - ux[:-1]).min()
+    # refine the spacing from the full span (reduces float32 rounding)
+    idx_max = torch.round((hi - lo) / h)
+    h = (hi - lo) / idx_max
+    u = (x - lo) / h
+    idx = torch.round(u)
+    resid = float((u - idx).abs().max())
+    if resid > tol:
+        raise ValueError(f"nodes do not lie on a lattice (residual {resid:.3g} cells)")
+    idx = idx.long()
+    a = idx[elements[:, 0]]
+    ext = idx[elements[:, 6]] - a
+    s = ext[:, 0]
+    if not bool(((ext == s.unsqueeze(1)).all(dim=1) & (s > 0)).all()):
+        raise ValueError("elements are not lattice-aligned cubes")
+    if not bool(((s & (s - 1)) == 0).all()):
+        raise ValueError("element sizes are not powers of two of the smallest spacing")
+    big = int(torch.argmax(s))
+    S = int(s[big])
+    t = (-a[big]) % S  # origin shift (in cells) per axis, unique modulo S
+    if not bool(((a + t) % s.unsqueeze(1) == 0).all()):
+        raise ValueError(
+            "no lattice origin makes every leaf anchor a multiple of its own size; "
+            "pass the frame explicitly"
+        )
+    need = int((idx.max(dim=0).values + t).max())
+    if depth is None:
+        depth = max(need, S, 1).bit_length() - 1
+        if (1 << depth) < max(need, S):
+            depth += 1
+    elif (1 << int(depth)) < need:
+        raise ValueError(f"mesh does not fit a depth-{depth} cube")
+    origin = lo - t.to(torch.float64) * h
+    return LatticeFrame(origin.tolist(), h.tolist(), int(depth))
+
+
+# ---------------------------------------------------------------------------
+# Clamp and locate
+# ---------------------------------------------------------------------------
+
+
+def clamp_cut(cut: OctreeCut, level: int) -> OctreeCut:
+    """Replace every leaf finer than ``level`` by its level-``level`` ancestor.
+
+    Clamping is 1-Lipschitz on leaf levels, so a vertex-balanced cut stays
+    vertex-balanced.  A clamped cell is active (``keep_elem``) if any of its
+    descendants is active.  Node SDF values are copied by key from ``cut``
+    (every clamped node is a node of a full cut); nodes that a compacted
+    (trimmed or clipped) cut lacks get NaN.
+    """
+    level = int(level)
+    lv = cut.elem_level.long()
+    if cut.n_elems == 0 or level >= int(lv.max()):
+        return cut  # nothing to coarsen: the cut itself
+    if level < 0:
+        raise ValueError("level must be >= 0")
+    D = cut.depth
+    fine = lv > level
+    code = cut.elem_code
+    anc = code[fine] >> (3 * (lv[fine] - level))
+    anc_u, inv = torch.unique(anc, return_inverse=True)
+    codes = torch.cat([code[~fine], anc_u])
+    levels = torch.cat([lv[~fine], torch.full_like(anc_u, level)])
+    if cut.keep_elem is not None:
+        kf = cut.keep_elem[fine].to(torch.int8)
+        ka = torch.zeros(anc_u.shape, dtype=torch.int8, device=code.device)
+        ka.scatter_reduce_(0, inv, kf, reduce="amax")
+        keep_all = torch.cat([cut.keep_elem[~fine], ka.bool()])
+    new = leaves_to_mesh(codes, levels, D, cut.frame)
+    # leaves_to_mesh sorts by anchor key; recover the permutation for keep_elem
+    if cut.keep_elem is not None:
+        src_key = node_key(morton_decode(codes) * (torch.ones_like(levels) << (D - levels)).unsqueeze(1), D)
+        new_key = node_key(new.elem_anchor, D)
+        new.keep_elem = keep_all[SortedKeySet(src_key).find(new_key)]
+    if cut.node_sdf is not None:
+        idx = cut.node_keyset.find(new.node_keys)
+        vals = cut.node_sdf[idx.clamp(min=0)]
+        if bool((idx < 0).any()):
+            vals = vals.clone()
+            vals[idx < 0] = float("nan")
+        new.node_sdf = vals
+    new.frame_source = cut.frame_source
+    return new
+
+
+def locate(cut: OctreeCut, points: torch.Tensor, coords: str = "frame"):
+    """Leaf containing each point, by one Morton ``searchsorted``.
+
+    Args:
+        points: ``[P, 3]`` positions in the cut's frame (``coords="frame"``)
+            or continuous finest-lattice coordinates (``coords="lattice"``).
+
+    Returns:
+        ``(elem_idx [P] int64, ref_coords [P, 3] float64)``.  ``elem_idx`` is
+        -1 for points outside the cube or in a hole of the cut.  ``ref_coords``
+        are the local coordinates in ``[0, 1]^3`` (VTK corner 0 at the origin).
+        Points on a shared face go to the cell on their upper side, except at
+        the cube's upper boundary.
+    """
+    if coords == "frame":
+        u = cut.frame.to_lattice(points)
+    elif coords == "lattice":
+        u = points.to(torch.float64)
+    else:
+        raise ValueError(f"unknown coords {coords!r}")
+    D = cut.depth
+    N = 1 << D
+    if cut.n_elems == 0:
+        return torch.full(u.shape[:1], -1, dtype=torch.long, device=u.device), torch.zeros_like(u)
+    inside = ((u >= 0) & (u <= N)).all(dim=1)
+    cell = torch.floor(u).clamp(0, N - 1).long()
+    q = morton_encode(cell, D)
+    zs = cut.elem_zstart
+    zs_sorted = zs[cut.zorder]
+    pos = torch.searchsorted(zs_sorted, q, right=True) - 1
+    cand = cut.zorder[pos.clamp(min=0)]
+    lv = cut.elem_level.long()[cand]
+    span = torch.ones_like(q) << (3 * (D - lv))
+    hit = inside & (pos >= 0) & (q < zs[cand] + span)
+    idx = torch.where(hit, cand, torch.full_like(cand, -1))
+    scale = (torch.ones_like(lv) << (D - lv)).to(torch.float64).unsqueeze(1)
+    anchor = (morton_decode(cut.elem_code[cand]) << (D - lv).unsqueeze(1)).to(torch.float64)
+    ref = (u - anchor) / scale
+    return idx, ref
+
+
+# ---------------------------------------------------------------------------
+# Invariants
+# ---------------------------------------------------------------------------
+
+
+def check_cut_invariants(cut: OctreeCut, require_coverage: bool = True) -> InvariantReport:
+    """Vertex balance, coverage of the cube, and no master is a slave.
+
+    Vertex balance: for every leaf and each of its 26 directions, the leaf
+    covering the adjacent finest cell (corner, edge or face neighbour) must be
+    at most one level coarser.  Probing only coarser neighbours is enough,
+    because a too-fine neighbour sees this leaf as too coarse.  Holes of a
+    compacted cut are skipped.  ``max_level_jump`` is the largest jump found
+    among the leaves that could violate (those two or more levels finer than
+    the coarsest leaf), 0 if there are none.  Coverage: the leaves' Morton ranges tile
+    ``[0, 8^D)`` without gaps or overlaps (set ``require_coverage=False`` for
+    trimmed or clipped cuts, where only overlap is checked).
+    """
+    rep = check_hanging_invariants(cut.edge_hanging, cut.face_hanging)
+    D = cut.depth
+    M = cut.n_elems
+    if M == 0:
+        rep.balance_violations, rep.max_level_jump, rep.coverage_ok = 0, 0, not require_coverage
+        return rep
+    lv = cut.elem_level.long()
+    zs = cut.elem_zstart[cut.zorder]
+    span = torch.ones_like(zs) << (3 * (D - lv[cut.zorder]))
+    ends = zs + span
+    overlap_free = bool((zs[1:] >= ends[:-1]).all()) if M > 1 else True
+    if require_coverage:
+        gapless = bool((zs[1:] == ends[:-1]).all()) if M > 1 else True
+        cover = overlap_free and gapless and int(zs[0]) == 0 and int(ends[-1]) == (1 << (3 * D))
+    else:
+        cover = overlap_free
+    rep.coverage_ok = cover
+
+    # vertex balance: only leaves at least 2 levels finer than the coarsest
+    # leaf can see a too-coarse neighbour
+    N = 1 << D
+    cand = torch.nonzero(lv >= int(lv.min()) + 2).squeeze(1)
+    viol = 0
+    worst = 0
+    if cand.numel():
+        a = cut.elem_anchor[cand]
+        s = cut.elem_scale[cand].unsqueeze(1)
+        lc = lv[cand]
+        zorder = cut.zorder
+        zs_all = cut.elem_zstart
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if dx == dy == dz == 0:
+                        continue
+                    d = torch.tensor([dx, dy, dz], device=a.device)
+                    p = torch.where(d < 0, a - 1, torch.where(d > 0, a + s, a))
+                    ok = ((p >= 0) & (p < N)).all(dim=1)
+                    if not bool(ok.any()):
+                        continue
+                    q = morton_encode(p[ok], D)
+                    pos = torch.searchsorted(zs, q, right=True) - 1
+                    nb = zorder[pos.clamp(min=0)]
+                    nl = lv[nb]
+                    found = (pos >= 0) & (q < zs_all[nb] + (torch.ones_like(q) << (3 * (D - nl))))
+                    jump = (lc[ok] - nl)[found]
+                    if jump.numel():
+                        viol += int((jump > 1).sum())
+                        worst = max(worst, int(jump.max()))
+    rep.balance_violations = viol
+    rep.max_level_jump = worst
+    return rep
+
+
+# ===========================================================================
+# Stage C1c: region requests, the cut builder, deltas and compaction
+# ===========================================================================
+#
+# A cut is described by its split sets: for every level l the sorted Morton
+# codes of the cells that are split.  The root is present; the children of a
+# split cell are present; a present cell that is not split is a leaf.
+# ``build_cut`` computes the split sets top-down from the request, makes them
+# 26-neighbour (vertex) 2:1 balanced in one bottom-up pass, grows the
+# hierarchy where the cut is finer than the extractor's envelope, and meshes
+# the leaves with ``leaves_to_mesh``.
+
+# hierarchy class bits (same values as octree_hierarchy; that module is
+# imported lazily by the functions that need a hierarchy)
+_IN, _OUT, _BAND, _CROSS, _SUBSIGN = 1, 2, 4, 8, 16
+
+_ON = ("any", "band", "cross", "inside", "outside")
+
+# mesh-dictionary entries that hold keyed arrays (``to_octree_dict(include_keys=True)``)
+KEYED_ENTRIES = ("node_keys", "elem_level", "elem_code", "octree_cut")
+
+
+# ---------------------------------------------------------------------------
+# Regions (positions in the cut's frame, the frame of the mesh nodes)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Box:
+    """Axis-aligned box ``[lo, hi]`` in frame coordinates (closed)."""
+
+    lo: Sequence[float]
+    hi: Sequence[float]
+
+
+@dataclass(frozen=True)
+class Sphere:
+    """Closed ball in frame coordinates."""
+
+    center: Sequence[float]
+    radius: float
+
+
+@dataclass(frozen=True, eq=False)
+class CellMask:
+    """Explicit cells: Morton ``codes`` at ``level``.  A cell meets the mask
+    if it overlaps one of the cells (shares volume)."""
+
+    codes: torch.Tensor
+    level: int
+
+
+@dataclass(frozen=True, eq=False)
+class PointSet:
+    """Points ``[P, 3]`` in frame coordinates; a cell meets the set if it
+    contains a point (closed cells, so a point on a face meets both sides),
+    or, with ``dilate``, if a point lies within ``dilate`` of it."""
+
+    points: torch.Tensor
+
+
+@dataclass(frozen=True, eq=False)
+class SurfacePatch:
+    """A piece of surface: ``vertices [P, 3]`` (frame coordinates) and
+    optional triangles ``faces [F, 3]``.  Triangles are sampled finer than
+    half the request's cell size, and the samples are dilated by the sample
+    spacing, so every cell a triangle crosses is met.  Resolve a selector on
+    the legacy cut first and pass its surface here (plan C1c, risks)."""
+
+    vertices: torch.Tensor
+    faces: Optional[torch.Tensor] = None
+
+
+@dataclass(frozen=True)
+class LevelRequest:
+    """Ask for a leaf level in a region.
+
+    ``mode="min"``: every leaf that meets the region (and passes ``on``) is
+    at level ``level`` or finer.  ``mode="max"``: every leaf that meets it is
+    at level ``level`` or coarser.  ``on`` restricts the request to cells of
+    one class (classes of ``build_cut``): ``"any"``, ``"band"`` (cells whose
+    legacy subtree holds a band or crossing leaf), ``"cross"`` (the surface
+    passes through the cell: CROSS or SUBSIGN), ``"inside"`` / ``"outside"``
+    (all corners inside / outside and not band).  ``dilate`` grows the region
+    by a distance in frame units (Euclidean).  When requests conflict, a
+    ``"min"`` wins over a ``"max"``.
+    """
+
+    region: object
+    level: int
+    mode: str = "min"
+    on: str = "any"
+    dilate: float = 0.0
+
+    def __post_init__(self):
+        if self.mode not in ("min", "max"):
+            raise ValueError(f"LevelRequest.mode must be 'min' or 'max', got {self.mode!r}")
+        if self.on not in _ON:
+            raise ValueError(f"LevelRequest.on must be one of {_ON}, got {self.on!r}")
+        if int(self.level) < 0:
+            raise ValueError("LevelRequest.level must be >= 0")
+        if self.mode == "min" and int(self.level) < 1:
+            raise ValueError("a 'min' request needs level >= 1")
+        if float(self.dilate) < 0:
+            raise ValueError("LevelRequest.dilate must be >= 0")
+        if not isinstance(self.region, (Box, Sphere, CellMask, PointSet, SurfacePatch)):
+            raise TypeError(f"unsupported region type {type(self.region).__name__}")
+        if isinstance(self.region, CellMask) and float(self.dilate) > 0:
+            raise ValueError("a CellMask region cannot be dilated")
+
+    @property
+    def test_level(self) -> int:
+        """The level at which the region is tested: ``level - 1`` for
+        ``"min"`` (those cells must split), ``level`` for ``"max"`` (those
+        cells must not split)."""
+        return int(self.level) - 1 if self.mode == "min" else int(self.level)
+
+
+@dataclass(frozen=True)
+class TrimSpec:
+    """Exterior trimming applied to the cut (``trim_cut``): an element is
+    kept if its largest corner phi ``= (1 - tanh(s / epsilon)) / 2`` is at
+    least ``phi_threshold`` (``nitsche_fixes.trim_keep_mask``, Gauss path)."""
+
+    epsilon: float
+    phi_threshold: float = 1e-3
+
+
+@dataclass
+class CutSpec:
+    """What ``build_cut`` builds.
+
+    Attributes:
+        requests: ``LevelRequest`` list.
+        default_inside, default_outside, default_band: target leaf level of
+            cells of that class (``build_cut``'s classes), or ``None`` to keep
+            the legacy (extractor) refinement for that class.  An integer
+            makes the class's cells split exactly while their level is below
+            it (coarser or finer than the legacy cut).
+        eta_tol: also split hierarchy cells whose detail indicator ``eta``
+            exceeds it (``None``: off).
+        keep_topology: always split cells flagged SUBSIGN (their corners
+            agree in sign but a descendant crosses), so thin walls and small
+            holes cannot vanish.
+        clip_bbox: optional ``(lo, hi)``; elements whose centroid lies
+            outside are dropped (``clip_cut``).
+        trim: optional ``TrimSpec`` applied last (``trim_cut``).
+        epsilon: phase-field width for the BAND class.  Needed when the spec
+            can coarsen (a ``"max"`` request, or ``default_inside`` /
+            ``default_outside`` set); otherwise the hierarchy's own
+            ``epsilon`` is used.
+
+    A spec that would make any band or crossing leaf coarser than in the
+    legacy cut is rejected with ``ValueError``.
+
+    ``CutSpec()`` and ``CutSpec.legacy()`` are the legacy request: the cut is
+    today's mesh, bit for bit.
+    """
+
+    requests: List[LevelRequest] = field(default_factory=list)
+    default_inside: Optional[int] = None
+    default_outside: Optional[int] = None
+    default_band: Optional[int] = None
+    eta_tol: Optional[float] = None
+    keep_topology: bool = True
+    clip_bbox: Optional[tuple] = None
+    trim: Optional[TrimSpec] = None
+    epsilon: Optional[float] = None
+
+    @classmethod
+    def legacy(cls) -> "CutSpec":
+        return cls()
+
+    def is_legacy_leaves(self) -> bool:
+        """True if the spec selects exactly the hierarchy's leaves."""
+        return (
+            not self.requests
+            and self.default_inside is None
+            and self.default_outside is None
+            and self.default_band is None
+            and self.eta_tol is None
+        )
+
+    def can_coarsen(self) -> bool:
+        return (
+            self.default_inside is not None
+            or self.default_outside is not None
+            or self.default_band is not None
+            or any(r.mode == "max" for r in self.requests)
+        )
+
+    def apply_to(
+        self,
+        octree: dict,
+        *,
+        base_level: Optional[int] = None,
+        position_mode: Optional[str] = None,
+        sdf_key: Optional[str] = None,
+        sdf_dtype: Optional[torch.dtype] = None,
+        frame=None,
+    ) -> dict:
+        """Mesh a producer's dictionary as a cut of its hierarchy.
+
+        ``octree`` must hold ``grid_sdf``, ``existing_anchors`` and ``frame``
+        (or pass ``frame``).  Builds ``HierarchicalOctree.from_legacy`` and
+        ``build_cut(hier, self)`` and returns the producer's dictionary with
+        the mesh entries replaced by the cut's (``to_octree_dict`` with keyed
+        arrays; node positions ``position_mode``, SDF under ``sdf_key`` cast
+        to ``sdf_dtype``, each defaulting to what ``octree`` holds).  The other entries (``grid_sdf``, ``existing_anchors``,
+        ``frame``, ...) are kept: shape optimization reads them.
+
+        Producers call it when they get an ``octree_cut_request``; it is a
+        method so that ``triposg_wrapper`` producers can call it without
+        importing ``warp_wrapper.core``.
+        """
+        from .octree_hierarchy import HierarchicalOctree
+
+        fr = frame if frame is not None else octree.get("frame")
+        if fr is None:
+            raise ValueError("apply_to needs the dictionary's lattice frame")
+        hier = HierarchicalOctree.from_legacy(
+            octree["grid_sdf"], octree["existing_anchors"], fr, base_level=base_level,
+            epsilon=self.epsilon,
+        )
+        cut = build_cut(hier, self)
+        if sdf_key is None:
+            sdf_key = "node_sdf" if ("node_sdf" in octree and "sdf" not in octree) else "sdf"
+        if position_mode is None:
+            nodes = octree.get("nodes")
+            position_mode = "f64" if (nodes is not None and nodes.dtype == torch.float64) else "f32"
+        out = {
+            k: v
+            for k, v in octree.items()
+            if k not in ("nodes", "elements", "sdf", "node_sdf", "edge_hanging", "face_hanging") + KEYED_ENTRIES
+        }
+        d = cut.to_octree_dict(position_mode=position_mode, sdf_key=sdf_key, include_keys=True)
+        if sdf_dtype is None and octree.get(sdf_key) is not None:
+            sdf_dtype = octree[sdf_key].dtype
+        if sdf_dtype is not None and d.get(sdf_key) is not None:
+            d[sdf_key] = d[sdf_key].to(sdf_dtype)
+        out.update(d)
+        out["frame"] = octree["frame"] if octree.get("frame") is not None else LatticeFrame.from_dict(fr).to_dict()
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Region tests
+# ---------------------------------------------------------------------------
+
+
+def _prefix_hit(sorted_codes: torch.Tensor, q: torch.Tensor, k: int) -> torch.Tensor:
+    """Whether some code in ``sorted_codes`` (level l+k) descends from ``q``
+    (level l)."""
+    n = sorted_codes.numel()
+    if n == 0:
+        return torch.zeros(q.shape, dtype=torch.bool, device=q.device)
+    pos = torch.searchsorted(sorted_codes, q << (3 * k)).clamp(max=n - 1)
+    return (sorted_codes[pos] >> (3 * k)) == q
+
+
+class _RegionTest:
+    """A request's region, prepared for one cut build: ``meets(codes, l)``
+    for cells at levels ``l <= test_level``."""
+
+    def __init__(self, req: LevelRequest, frame: LatticeFrame, depth: int, device):
+        self.req = req
+        self.frame = frame
+        self.depth = depth
+        self.level = req.test_level
+        self.device = device
+        self.sp = torch.tensor(frame.spacing, dtype=torch.float64, device=device)
+        self.dilate = float(req.dilate)
+        reg = req.region
+        self.kind = None
+        self.codes = None
+        if isinstance(reg, Box):
+            lo = frame.to_lattice(torch.as_tensor(reg.lo, dtype=torch.float64, device=device).reshape(1, 3))[0]
+            hi = frame.to_lattice(torch.as_tensor(reg.hi, dtype=torch.float64, device=device).reshape(1, 3))[0]
+            self.kind, self.lo, self.hi, self.radius = "box", torch.minimum(lo, hi), torch.maximum(lo, hi), 0.0
+        elif isinstance(reg, Sphere):
+            c = frame.to_lattice(torch.as_tensor(reg.center, dtype=torch.float64, device=device).reshape(1, 3))[0]
+            self.kind, self.lo, self.hi, self.radius = "box", c, c, float(reg.radius)
+        elif isinstance(reg, CellMask):
+            self.kind = "mask"
+            self.mask_level = int(reg.level)
+            self.codes = torch.unique(torch.as_tensor(reg.codes, device=device).long())
+        else:
+            pts, extra = self._points(reg)
+            self.kind = "set"
+            self.codes = self._point_cells(pts, self.dilate + extra)
+
+    def _points(self, reg):
+        if isinstance(reg, PointSet):
+            return torch.as_tensor(reg.points, dtype=torch.float64, device=self.device).reshape(-1, 3), 0.0
+        v = torch.as_tensor(reg.vertices, dtype=torch.float64, device=self.device).reshape(-1, 3)
+        if reg.faces is None or len(reg.faces) == 0:
+            return v, 0.0
+        f = torch.as_tensor(reg.faces, device=self.device).long().reshape(-1, 3)
+        tri = v[f]  # [F, 3, 3]
+        s_lat = float(1 << (self.depth - max(self.level, 0)))
+        e = torch.stack([tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 1], tri[:, 0] - tri[:, 2]], 1)
+        e_lat = (e / self.sp).norm(dim=-1).max()
+        n = int(min(max(math.ceil(float(e_lat) / (0.5 * s_lat)), 1), 64))
+        ab = [(a, b) for a in range(n + 1) for b in range(n + 1 - a)]
+        w = torch.tensor([(a / n, b / n, 1.0 - (a + b) / n) for a, b in ab], dtype=torch.float64, device=self.device)
+        pts = torch.einsum("wk,fkd->fwd", w, tri).reshape(-1, 3)
+        spacing = float((e.norm(dim=-1).max())) / n
+        return torch.cat([v, pts]), spacing
+
+    def _point_cells(self, pts, dilate):
+        """Sorted level-``self.level`` codes of cells within ``dilate`` of a point."""
+        L = max(self.level, 0)
+        s = float(1 << (self.depth - L))
+        n = 1 << L
+        if pts.numel() == 0:
+            return torch.empty(0, dtype=torch.long, device=self.device)
+        u = self.frame.to_lattice(pts)
+        r = dilate / self.sp
+        a = (torch.ceil((u - r) / s) - 1).clamp(0, n - 1).long()
+        b = torch.floor((u + r) / s).clamp(0, n - 1).long()
+        k = int((b - a + 1).max())
+        off = torch.stack(
+            torch.meshgrid(*(torch.arange(k, device=self.device),) * 3, indexing="ij"), -1
+        ).reshape(-1, 3)
+        out = []
+        chunk = max(1, (1 << 22) // off.shape[0])
+        for i in range(0, pts.shape[0], chunk):
+            c = a[i : i + chunk].unsqueeze(1) + off.unsqueeze(0)  # [p, k^3, 3]
+            ok = (c <= b[i : i + chunk].unsqueeze(1)).all(-1)
+            lo = c.to(torch.float64) * s
+            gap = torch.clamp(torch.maximum(lo - u[i : i + chunk].unsqueeze(1), u[i : i + chunk].unsqueeze(1) - (lo + s)), min=0)
+            ok &= (gap * self.sp).norm(dim=-1) <= dilate * (1 + 1e-12) + 1e-300
+            out.append(morton_encode(c[ok], L))
+        return torch.unique(torch.cat(out))
+
+    def meets(self, codes: torch.Tensor, l: int) -> torch.Tensor:
+        if self.kind == "box":
+            s = float(1 << (self.depth - l))
+            lo = morton_decode(codes).to(torch.float64) * s
+            gap = torch.clamp(torch.maximum(self.lo - (lo + s), lo - self.hi), min=0)
+            d = (gap * self.sp).norm(dim=-1)
+            return d <= (self.radius + self.dilate) * (1 + 1e-12)
+        if self.kind == "mask":
+            ml = self.mask_level
+            if l <= ml:
+                return _prefix_hit(self.codes, codes, ml - l)
+            anc = codes >> (3 * (l - ml))
+            return SortedKeySet(self.codes, assume_sorted=True).isin(anc)
+        return _prefix_hit(self.codes, codes, self.level - l)
+
+
+# ---------------------------------------------------------------------------
+# Hierarchy view used by the builder
+# ---------------------------------------------------------------------------
+
+
+def _protected(hier) -> Dict[int, torch.Tensor]:
+    """Per level, aligned with ``hier.level(l)``: the cell is BAND, CROSS or
+    SUBSIGN, or its hierarchy subtree holds a leaf that is.  Coarsening such
+    a cell would make a band leaf coarser than in the legacy cut."""
+    key = (id(hier.levels), hier.epsilon, tuple(int(lev.n) for lev in hier.levels.values()))
+    cached = getattr(hier, "_c1c_protected", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    D, B = hier.depth, hier.base_level
+    bits = _BAND | _CROSS | _SUBSIGN
+    prot: Dict[int, torch.Tensor] = {}
+    below = None
+    for l in range(D, -1, -1):
+        lev = hier.level(l)
+        p = (lev.cls & bits) > 0
+        if below is not None and below.numel():
+            split = lev.child0 >= 0
+            if l >= B:
+                p[split] |= below.view(-1, 8).any(dim=1)
+            else:
+                p |= below.view(-1, 8).any(dim=1)
+        prot[l] = p
+        below = p
+    hier._c1c_protected = (key, prot)
+    return prot
+
+
+def _cell_info(hier, prot, codes, l, inherited_cls):
+    """``(exists, hier_split, cls, protected, eta)`` of present cells."""
+    lev = hier.level(l) if l <= hier.base_level else hier.levels.get(l)
+    n = codes.numel()
+    dev = codes.device
+    if lev is None or lev.n == 0:
+        return (
+            torch.zeros(n, dtype=torch.bool, device=dev),
+            torch.zeros(n, dtype=torch.bool, device=dev),
+            inherited_cls,
+            torch.zeros(n, dtype=torch.bool, device=dev),
+            torch.full((n,), float("nan"), dtype=torch.float32, device=dev),
+        )
+    if l <= hier.base_level:
+        idx = codes
+        exists = torch.ones(n, dtype=torch.bool, device=dev)
+    else:
+        idx = hier.find_cells(codes, l)
+        exists = idx >= 0
+        idx = idx.clamp(min=0)
+    hsplit = (lev.child0[idx] >= 0) & exists
+    cls = torch.where(exists, lev.cls[idx], inherited_cls)
+    p = prot[l][idx] & exists
+    eta = torch.where(exists, lev.eta[idx], torch.full_like(lev.eta[idx], float("nan")))
+    return exists, hsplit, cls, p, eta
+
+
+def _children(codes: torch.Tensor) -> torch.Tensor:
+    return ((codes.unsqueeze(1) << 3) | torch.arange(8, device=codes.device).unsqueeze(0)).reshape(-1)
+
+
+def _on_mask(on, cls, prot):
+    if on == "any":
+        return torch.ones_like(prot)
+    if on == "band":
+        return prot
+    if on == "cross":
+        return (cls & (_CROSS | _SUBSIGN)) > 0
+    if on == "inside":
+        return ((cls & _IN) > 0) & ~prot
+    return ((cls & _OUT) > 0) & ~prot
+
+
+# ---------------------------------------------------------------------------
+# The builder
+# ---------------------------------------------------------------------------
+
+
+def _split_sets(hier, spec: CutSpec) -> Dict[int, torch.Tensor]:
+    """Top-down split sets of ``spec`` (before balancing)."""
+    D = hier.depth
+    dev = hier.device
+    for r in spec.requests:
+        if int(r.level) > D:
+            raise ValueError(f"request level {r.level} is finer than the depth {D}")
+    for name in ("default_inside", "default_outside", "default_band"):
+        v = getattr(spec, name)
+        if v is not None and not 0 <= int(v) <= D:
+            raise ValueError(f"{name}={v} outside [0, {D}]")
+    prot = _protected(hier)
+    tests = [_RegionTest(r, hier.frame, D, dev) for r in spec.requests]
+    mins = [(t, r) for t, r in zip(tests, spec.requests) if r.mode == "min"]
+    maxs = [(t, r) for t, r in zip(tests, spec.requests) if r.mode == "max"]
+    S: Dict[int, torch.Tensor] = {}
+    P = torch.zeros(1, dtype=torch.long, device=dev)
+    inh = torch.zeros(1, dtype=torch.uint8, device=dev)
+    coarsen = spec.can_coarsen()
+    bad = []  # per level, band cells the spec would leave unsplit (checked once)
+    for l in range(D):
+        if P.numel() == 0:
+            break
+        exists, legacy, cls, p, eta = _cell_info(hier, prot, P, l, inh)
+        want = legacy.clone()
+        band_c = p
+        in_c = ((cls & _IN) > 0) & ~p
+        out_c = ~band_c & ~in_c
+        for cmask, d in ((band_c, spec.default_band), (in_c, spec.default_inside), (out_c, spec.default_outside)):
+            if d is not None:
+                want = torch.where(cmask, torch.full_like(want, l < int(d)), want)
+        for t, r in maxs:
+            if int(r.level) == l:
+                want &= ~(t.meets(P, l) & _on_mask(r.on, cls, p))
+        force = torch.zeros_like(want)
+        for t, r in mins:
+            if int(r.level) > l:
+                force |= t.meets(P, l) & _on_mask(r.on, cls, p)
+        if spec.eta_tol is not None:
+            force |= exists & (eta > float(spec.eta_tol))
+        if spec.keep_topology:
+            force |= (cls & _SUBSIGN) > 0
+        want |= force
+        if coarsen:
+            bad.append((p & legacy & ~want).sum())
+        Sl = P[want]
+        S[l] = Sl
+        P = _children(Sl)
+        inh = (cls[want] & (_IN | _OUT)).repeat_interleave(8)
+    if bad:
+        nbad = torch.stack(bad).tolist()
+        if any(nbad):
+            lv = [l for l, n in enumerate(nbad) if n]
+            raise ValueError(
+                f"the cut request would coarsen {sum(nbad)} band or crossing cells (levels {lv}).  "
+                "Restrict coarsening requests with "
+                "on='inside' or on='outside', or keep default_band=None."
+            )
+    return S
+
+
+_MZ = 0x1249249249249249  # Morton bits of the z coordinate (bit 0 of each triple)
+
+
+def _balance(S: Dict[int, torch.Tensor], depth: int, device) -> Dict[int, torch.Tensor]:
+    """One bottom-up 26-neighbour 2:1 balance pass on split sets.
+
+    A cut is vertex-balanced iff, for every split cell, its 26 neighbours at
+    the same level are present, i.e. their parents are split.  Per axis the
+    neighbours ``c - 1, c, c + 1`` of a cell have only two distinct parents,
+    ``c >> 1`` and ``(c >> 1) + (1 if c is odd else -1)``, so each split cell
+    asks for at most 8 parents (one of them its own, which keeps the sets
+    closed).  Processing levels from fine to coarse adds them before their
+    own level is processed, so one pass suffices.  The parents are formed in
+    Morton space (dilated-integer increments), and only parents that are not
+    split yet are merged, so a balanced input costs one sorted search per
+    level.
+    """
+    out = dict(S)
+    for l in range(depth - 1, 0, -1):
+        Sl = out.get(l)
+        if Sl is None or Sl.numel() == 0:
+            continue
+        m = l - 1
+        full = (1 << (3 * m)) - 1
+        p = Sl >> 3
+        xs, ok = [], []
+        for shift in (2, 1, 0):  # x, y, z
+            M = (_MZ << shift) & full
+            unit = 1 << shift
+            pa = p & M
+            odd = (Sl & unit) != 0
+            inc = ((p | ~M) + unit) & M
+            dec = (pa - unit) & M
+            xs.append(torch.stack([pa, torch.where(odd, inc, dec)], 1))
+            ok.append(torch.where(odd, pa != M, pa != 0))
+        cand = xs[0][:, :, None, None] | xs[1][:, None, :, None] | xs[2][:, None, None, :]
+        t = torch.ones_like(ok[0])
+        valid = (
+            torch.stack([t, ok[0]], 1)[:, :, None, None]
+            & torch.stack([t, ok[1]], 1)[:, None, :, None]
+            & torch.stack([t, ok[2]], 1)[:, None, None, :]
+        )
+        q = cand[valid]
+        prev = out.get(m)
+        if prev is None or prev.numel() == 0:
+            out[m] = torch.unique(q)
+            continue
+        miss = q[~_isin_sorted(prev, q)]
+        if miss.numel():
+            out[m] = torch.unique(torch.cat([prev, miss]))
+    return out
+
+
+def _isin_sorted(sorted_keys: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    n = sorted_keys.numel()
+    if n == 0:
+        return torch.zeros(q.shape, dtype=torch.bool, device=q.device)
+    pos = torch.searchsorted(sorted_keys, q).clamp(max=n - 1)
+    return sorted_keys[pos] == q
+
+
+def _grow(hier, S, policy, epsilon):
+    """Split hierarchy cells that the cut splits but the extractor did not."""
+    from .octree_hierarchy import MissingCellsError
+
+    D, B = hier.depth, hier.base_level
+    grown = 0
+    for l in range(B, D):
+        Sl = S.get(l)
+        if Sl is None or Sl.numel() == 0:
+            continue
+        lev = hier.level(l) if l <= B else hier.levels.get(l)
+        if lev is None or lev.n == 0:
+            need = Sl
+        else:
+            idx = hier.find_cells(Sl, l)
+            ok = idx >= 0
+            ok[ok.clone()] = lev.child0[idx[ok]] >= 0
+            need = Sl[~ok]
+        if need.numel() == 0:
+            continue
+        if policy == "interp_far" and epsilon is None:
+            raise ValueError(
+                f"the cut splits {need.numel()} level-{l} cells beyond the extractor's envelope; "
+                "growing them needs the phase-field epsilon (CutSpec.epsilon)"
+            )
+        if policy == "forbid":
+            raise MissingCellsError(
+                f"the cut splits {need.numel()} level-{l} cells beyond the extractor's envelope "
+                "(grow='forbid')"
+            )
+        hier._split(need, l, policy, epsilon, None, None)
+        grown += 8 * int(need.numel())
+    return grown
+
+
+def _leaves(S, depth, device):
+    codes, levels = [], []
+    P = torch.zeros(1, dtype=torch.long, device=device)
+    for l in range(depth + 1):
+        if P.numel() == 0:
+            break
+        Sl = S.get(l)
+        if l == depth or Sl is None or Sl.numel() == 0:
+            leaf = P
+            P = torch.empty(0, dtype=torch.long, device=device)
+        else:
+            leaf = P[~_isin_sorted(Sl, P)]
+            P = _children(Sl)
+        codes.append(leaf)
+        levels.append(torch.full_like(leaf, l))
+    return torch.cat(codes), torch.cat(levels)
+
+
+def build_cut(hier, spec: Optional[CutSpec] = None, *, grow: str = "interp_far") -> OctreeCut:
+    """Build a cut of a ``HierarchicalOctree`` (stage C1c).
+
+    Steps:
+      1. Split sets from the top down.  A present cell is split if its class
+         default asks for a finer level (``None``: if the extractor split
+         it), unless a ``"max"`` request caps it; it is split anyway if a
+         ``"min"`` request asks for a finer level, if ``eta > eta_tol``, or
+         (``keep_topology``) if it is SUBSIGN.  Classes: *band* (the cell is
+         BAND, CROSS or SUBSIGN, or its hierarchy subtree holds a leaf that
+         is), *inside* (all corners inside, not band), *outside* (the rest).
+         Cells below the extractor's envelope inherit their parent's IN/OUT
+         class.
+      2. Raise ``ValueError`` if a band
+         cell that the extractor split would stay unsplit.
+      3. One bottom-up 26-neighbour 2:1 balance pass, so no master node is a
+         slave (``_balance``).
+      4. Grow the hierarchy where the cut is finer than the envelope:
+         ``grow="interp_far"`` (default; interior cells far from the band,
+         ``ensure_level``'s policy, raises ``MissingCellsError`` elsewhere)
+         or ``"forbid"``.  This mutates ``hier``.
+      5. Mesh the leaves with ``leaves_to_mesh`` (SDF by key from the
+         hierarchy, in its storage dtype), then ``clip_bbox`` and ``trim``.
+
+    With the legacy spec the leaves are the hierarchy's leaves, and the cut
+    equals ``sdf2octree`` on the extractor's arrays bit for bit.  A
+    ``spec.epsilon`` that differs from ``hier.epsilon`` reclassifies the
+    hierarchy in place.
+    """
+    spec = CutSpec.legacy() if spec is None else spec
+    if grow not in ("interp_far", "forbid"):
+        raise ValueError(f"grow must be 'interp_far' or 'forbid', got {grow!r}")
+    D = hier.depth
+    dev = hier.device
+    eps = spec.epsilon if spec.epsilon is not None else hier.epsilon
+    if spec.epsilon is not None and spec.epsilon != hier.epsilon:
+        hier.classify(spec.epsilon)
+    if spec.is_legacy_leaves():
+        codes, levels = hier.leaves()
+    else:
+        if spec.can_coarsen() and eps is None:
+            raise ValueError(
+                "a cut request that can coarsen needs the phase-field epsilon (CutSpec.epsilon "
+                "or the hierarchy's) to protect the band"
+            )
+        S = _balance(_split_sets(hier, spec), D, dev)
+        _grow(hier, S, grow, eps)
+        codes, levels = _leaves(S, D, dev)
+
+    def sdf_lookup(ijk):
+        return hier.sdf_at_keys(node_key(ijk, D))
+
+    cut = leaves_to_mesh(codes, levels, D, hier.frame, sdf_lookup)
+    if cut.node_sdf is not None and cut.node_sdf.is_floating_point() and bool(torch.isnan(cut.node_sdf).any()):
+        raise RuntimeError("a cut node has no SDF value in the hierarchy")
+    if spec.clip_bbox is not None:
+        cut = clip_cut(cut, spec.clip_bbox[0], spec.clip_bbox[1])
+    if spec.trim is not None:
+        cut = trim_cut(cut, _trim_mask(cut, spec.trim))
+    return cut
+
+
+def _trim_mask(cut: OctreeCut, t: TrimSpec) -> torch.Tensor:
+    from .nitsche_fixes import trim_keep_mask
+
+    sdf = cut.node_sdf.to(torch.float32)
+    phi = (0.5 * (1.0 - torch.tanh(sdf / float(t.epsilon)))).clamp(0.0, 1.0)
+    return trim_keep_mask(phi[cut.elements], sdf[cut.elements], float(t.phi_threshold))
+
+
+# ---------------------------------------------------------------------------
+# Deltas between cuts (for C6c)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CutDelta:
+    """Key-level difference between an old and a new cut of the same lattice.
+
+    Attributes:
+        added: int64 indices (new cut) of leaves not in the old cut.
+        removed: int64 indices (old cut) of leaves not in the new cut.
+        elem_old2new, elem_new2old: leaf index maps (-1 where absent).
+        node_old2new, node_new2old: node index maps (-1 where absent).
+        dirty_leaves: new-cut indices of the added leaves and of every leaf
+            that shares a node with one.  In a 2:1 balanced cut two leaves
+            touch iff they share a node, so these are the added leaves and
+            their 26 neighbours.
+        dirty_nodes: new-cut indices of the nodes of the dirty leaves.
+    """
+
+    added: torch.Tensor
+    removed: torch.Tensor
+    elem_old2new: torch.Tensor
+    elem_new2old: torch.Tensor
+    node_old2new: torch.Tensor
+    node_new2old: torch.Tensor
+    dirty_leaves: torch.Tensor
+    dirty_nodes: torch.Tensor
+
+    @property
+    def unchanged(self) -> bool:
+        return self.added.numel() == 0 and self.removed.numel() == 0
+
+    def churn(self) -> float:
+        """Fraction of new leaves not in the old cut."""
+        return float(self.added.numel()) / max(int(self.elem_new2old.numel()), 1)
+
+
+def cut_delta(old: OctreeCut, new: OctreeCut) -> CutDelta:
+    """``CutDelta`` from the leaf location codes and node keys (sorted
+    searches only; no mesh is rebuilt)."""
+    if old.depth != new.depth:
+        raise ValueError("cuts of different depths")
+    ko, kn = SortedKeySet(old.leaf_keys), SortedKeySet(new.leaf_keys)
+    e_o2n = kn.find(old.leaf_keys)
+    e_n2o = ko.find(new.leaf_keys)
+    no, nn = old.node_keyset, new.node_keyset
+    n_o2n = nn.find(old.node_keys)
+    n_n2o = no.find(new.node_keys)
+    added = torch.nonzero(e_n2o < 0).squeeze(1)
+    removed = torch.nonzero(e_o2n < 0).squeeze(1)
+    mark = torch.zeros(new.n_nodes, dtype=torch.bool, device=new.device)
+    if added.numel():
+        mark[new.elements[added].reshape(-1)] = True
+    dirty = torch.nonzero(mark[new.elements].any(dim=1)).squeeze(1)
+    dmark = torch.zeros_like(mark)
+    if dirty.numel():
+        dmark[new.elements[dirty].reshape(-1)] = True
+    return CutDelta(
+        added=added,
+        removed=removed,
+        elem_old2new=e_o2n,
+        elem_new2old=e_n2o,
+        node_old2new=n_o2n,
+        node_new2old=n_n2o,
+        dirty_leaves=dirty,
+        dirty_nodes=torch.nonzero(dmark).squeeze(1),
+    )
+
+
+def update_cut(cut: OctreeCut, hier, spec: Optional[CutSpec] = None, **kw):
+    """``(new_cut, delta)``: the cut of ``hier`` for ``spec`` and its key-level
+    delta to ``cut``.  The new cut is built from scratch (``build_cut``), so it
+    equals a fresh build by construction; making the build itself incremental
+    is stage C6c's work."""
+    new = build_cut(hier, spec, **kw)
+    return new, cut_delta(cut, new)
+
+
+# ---------------------------------------------------------------------------
+# Compaction: trim and clip
+# ---------------------------------------------------------------------------
+
+
+def _compact(cut: OctreeCut, keep_elem: torch.Tensor):
+    """Keep the elements ``keep_elem`` and the nodes they use.  The hanging
+    rows are those of the compacted mesh, from the C1a lookup.  Returns
+    ``(cut, node_new2old)``.
+    """
+    keep_elem = torch.as_tensor(keep_elem, device=cut.device).bool()
+    kept = cut.elements[keep_elem]
+    active = torch.zeros(cut.n_nodes, dtype=torch.bool, device=cut.device)
+    active[kept.reshape(-1)] = True
+    new2old = torch.nonzero(active).squeeze(1)
+    new_id = torch.full((cut.n_nodes,), -1, dtype=torch.long, device=cut.device)
+    new_id[new2old] = torch.arange(new2old.numel(), device=cut.device)
+    elements = new_id[kept]
+    node_keys = cut.node_keys[new2old]
+    level = cut.elem_level[keep_elem]
+    code = cut.elem_code[keep_elem]
+    scale = torch.ones_like(code) << (cut.depth - level.long())
+    eh, fh = hanging_rows(node_keys, elements, node_keys[elements[:, 0]], scale, cut.depth)
+    zs = code << (3 * (cut.depth - level.long()))
+    out = OctreeCut(
+        depth=cut.depth,
+        frame=cut.frame,
+        node_keys=node_keys,
+        elements=elements,
+        elem_level=level,
+        elem_code=code,
+        zorder=torch.argsort(zs),
+        edge_hanging=eh,
+        face_hanging=fh,
+        node_sdf=None if cut.node_sdf is None else cut.node_sdf[new2old],
+        keep_elem=None if cut.keep_elem is None else cut.keep_elem[keep_elem],
+        frame_source=cut.frame_source,
+    )
+    return out, new2old
+
+
+def trim_cut(cut: OctreeCut, keep_mask: torch.Tensor) -> OctreeCut:
+    """Keep the elements ``keep_mask`` and compact every node- and
+    element-indexed array (nodes stay in ascending key order).  The hanging
+    rows are those of the trimmed mesh, recomputed with the C1a lookup: a
+    node stays a slave only while a kept coarser element makes it hang."""
+    return _compact(cut, keep_mask)[0]
+
+
+def trimmed_hanging_rows(octree: dict, keep_elem: torch.Tensor, device=None) -> Optional[Dict[str, torch.Tensor]]:
+    """Hanging rows of a mesh dictionary after trimming, recomputed.
+
+    The rows describe the mesh of the elements ``keep_elem``: a node is a
+    slave iff it is an edge midpoint or face centre of a kept element (C1a
+    lookup on the kept elements and the nodes they use).  They are a subset
+    of the untrimmed rows; a row whose coarse element was trimmed disappears.
+    Rows are returned in the *untrimmed* node numbering as int32, for the
+    tables the dictionary holds non-empty.
+
+    Keys and element sizes come from the dictionary's ``octree_cut``
+    reference when it matches the mesh, else from its ``frame`` entry when
+    the nodes fit it, else from ``OctreeCut.from_octree_dict``.
+    Returns ``None`` when the dictionary has no hanging rows, or when it is
+    not a lattice octree mesh (the caller then keeps the rows whose nodes
+    survive).
+    """
+    tables = [k for k in ("edge_hanging", "face_hanging") if octree.get(k) is not None and len(octree[k]) > 0]
+    if not tables:
+        return None
+    nodes = torch.as_tensor(octree["nodes"])
+    device = nodes.device if device is None else torch.device(device)
+    elements = torch.as_tensor(octree["elements"]).to(device).long()
+    keys = scale_all = depth = None
+    ref = octree.get("octree_cut")
+    if isinstance(ref, CutRef) and ref.cut.n_nodes == nodes.shape[0] and ref.cut.n_elems == elements.shape[0]:
+        c = ref.cut
+        keys, depth = c.node_keys.to(device), c.depth
+        scale_all = torch.ones_like(c.elem_code).to(device) << (depth - c.elem_level.to(device).long())
+    elif octree.get("frame") is not None:
+        # the producer's frame: keys from positions, sizes from the corner extent
+        try:
+            fr = LatticeFrame.from_dict(octree["frame"])
+            ijk, _ = fr.ijk_from_positions(nodes.to(device))
+            depth = fr.depth
+            keys = node_key(ijk, depth)
+            scale_all = ijk[elements[:, 6], 0] - ijk[elements[:, 0], 0]
+            if keys.numel() > 1 and not bool((keys[1:] > keys[:-1]).all()):
+                keys = None
+        except (ValueError, KeyError, TypeError):
+            keys = None
+    if keys is None:
+        try:
+            c = OctreeCut.from_octree_dict(octree)
+        except ValueError:
+            return None
+        keys, depth = c.node_keys.to(device), c.depth
+        scale_all = torch.ones_like(c.elem_code).to(device) << (depth - c.elem_level.to(device).long())
+    keep_elem = torch.as_tensor(keep_elem, device=device).bool()
+    kept = elements[keep_elem]
+    active = torch.zeros(keys.numel(), dtype=torch.bool, device=device)
+    active[kept.reshape(-1)] = True
+    old = torch.nonzero(active).squeeze(1)
+    new_id = torch.full((keys.numel(),), -1, dtype=torch.long, device=device)
+    new_id[old] = torch.arange(old.numel(), device=device)
+    nk = keys[old]
+    el = new_id[kept]
+    eh, fh = hanging_rows(nk, el, nk[el[:, 0]], scale_all[keep_elem], depth)
+    rows = {"edge_hanging": old[eh].to(torch.int32), "face_hanging": old[fh].to(torch.int32)}
+    return {k: rows[k] for k in tables}
+
+
+def clip_cut(cut: OctreeCut, bbox_lo, bbox_hi, tol: float = 1e-6) -> OctreeCut:
+    """Drop elements whose centroid lies outside ``[bbox_lo, bbox_hi]``
+    (frame coordinates, slack ``tol``), as ``clip_octree_to_bbox`` does, and
+    compact.  The hanging rows are those of the clipped mesh, recomputed as
+    ``trim_cut`` does."""
+    x = cut.positions("f64")
+    c = x[cut.elements].mean(dim=1)
+    lo = torch.as_tensor(bbox_lo, device=x.device, dtype=x.dtype)
+    hi = torch.as_tensor(bbox_hi, device=x.device, dtype=x.dtype)
+    inside = ((c >= lo - tol) & (c <= hi + tol)).all(dim=-1)
+    if bool(inside.all()):
+        return cut
+    return _compact(cut, inside)[0]
+
+
+def compact_keyed_entries(out: dict, src: dict, keep_elem: torch.Tensor, node_new2old: torch.Tensor) -> dict:
+    """Compact the keyed entries of a mesh dictionary after its elements
+    were filtered by ``keep_elem`` and its nodes by ``node_new2old``.
+
+    ``node_keys``, ``elem_level`` and ``elem_code`` are indexed; an
+    ``octree_cut`` reference is rebuilt from the compacted dictionary (its
+    elements and hanging rows), so it describes the same mesh.  Entries that
+    ``src`` lacks are left alone.  Returns ``out``.
+    """
+    keep_elem = torch.as_tensor(keep_elem)
+    node_new2old = torch.as_tensor(node_new2old).long()
+    for k, idx in (("node_keys", node_new2old), ("elem_level", keep_elem), ("elem_code", keep_elem)):
+        v = src.get(k)
+        if v is not None:
+            out[k] = v[idx.to(v.device)]
+    ref = src.get("octree_cut")
+    if isinstance(ref, CutRef):
+        c = ref.cut
+        dev = c.device
+        ke = keep_elem.to(dev)
+        n2o = node_new2old.to(dev)
+        lvl = c.elem_level[ke]
+        code = c.elem_code[ke]
+
+        def rows(key, w):
+            r = out.get(key)
+            if r is None or len(r) == 0:
+                return torch.empty((0, w), dtype=torch.long, device=dev)
+            return torch.as_tensor(r).to(dev).long()
+
+        out["octree_cut"] = CutRef(
+            OctreeCut(
+                depth=c.depth,
+                frame=c.frame,
+                node_keys=c.node_keys[n2o],
+                elements=torch.as_tensor(out["elements"]).to(dev).long(),
+                elem_level=lvl,
+                elem_code=code,
+                zorder=torch.argsort(code << (3 * (c.depth - lvl.long()))),
+                edge_hanging=rows("edge_hanging", 3),
+                face_hanging=rows("face_hanging", 5),
+                node_sdf=None if c.node_sdf is None else c.node_sdf[n2o],
+                keep_elem=None if c.keep_elem is None else c.keep_elem[ke],
+                frame_source=c.frame_source,
+            )
+        )
+    return out

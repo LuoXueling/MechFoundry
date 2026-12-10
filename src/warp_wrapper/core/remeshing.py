@@ -33,7 +33,7 @@ for _p in (_REPO_ROOT, _TRIPOSG_DEP):
 from src.triposg_wrapper.hierarchical_extraction import (
     hierarchical_extraction,
 )  # noqa: E402
-from src.triposg_wrapper.utils import sdf2octree  # noqa: E402
+from src.triposg_wrapper.utils import octree_frame_dict, sdf2octree  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -94,11 +94,11 @@ def make_trilinear_geo_func(grid_sdf, cube_lo=-1.0, cube_hi=1.0):
 
     The callable matches the signature consumed by
     ``hierarchical_extraction`` / ``nitsche_field._build_adaptive_quadrature``:
-    ``(1, M, 3) float16 → (1, M, 1) float32``.
+    ``(1, M, 3) float32 → (1, M, 1) float32``.
     """
 
     def geo_func(pts_norm):
-        # pts_norm: (1, M, 3) in normalized cube space (typically float16)
+        # pts_norm: (1, M, 3) float32 in normalized cube space
         pts = pts_norm.squeeze(0).float()
         sdf = _trilinear_sample(grid_sdf, pts, cube_lo, cube_hi)
         return sdf.unsqueeze(0).unsqueeze(-1)
@@ -199,12 +199,14 @@ def remesh_to_octree(
     device="cuda",
     must_query_positions=None,
     sdf_truncation=0.01,
+    octree_cut_request=None,
 ):
     """Run ``hierarchical_extraction`` + ``sdf2octree`` end to end.
 
     Returns a normalized-space octree mesh dict with keys
-    ``nodes, elements, sdf, grid_sdf, existing_anchors`` and optional
-    ``edge_hanging`` / ``face_hanging`` entries when present.
+    ``nodes, elements, sdf, grid_sdf, existing_anchors, frame`` (the lattice
+    frame of the nodes) and optional ``edge_hanging`` / ``face_hanging``
+    entries when present.
 
     Coordinate space: nodes are in the centered cube
     ``[-domain_length/2, domain_length/2]^3``. With ``domain_length=2.0``
@@ -213,6 +215,12 @@ def remesh_to_octree(
     ``must_query_positions``: optional ``(K, 3)`` float tensor in
     normalized cube coords.  Forwarded to ``hierarchical_extraction`` —
     see its docstring.
+
+    ``octree_cut_request``: optional ``octree_cut.CutSpec``.  With it, the
+    mesh is a cut of the extractor's hierarchy (``CutSpec.apply_to``), and
+    the dictionary also carries the keyed arrays (``node_keys``,
+    ``elem_level``, ``elem_code``, ``octree_cut``).  ``None`` meshes the
+    extractor's leaves, as always.
     """
     grid_sdf, anchors = hierarchical_extraction(
         geometric_func=geometric_func,
@@ -223,6 +231,17 @@ def remesh_to_octree(
         must_query_positions=must_query_positions,
         sdf_truncation=sdf_truncation,
     )
+    if octree_cut_request is not None:
+        return octree_cut_request.apply_to(
+            {
+                "grid_sdf": grid_sdf,
+                "existing_anchors": anchors,
+                "frame": octree_frame_dict(domain_length, octree_depth),
+            },
+            base_level=init_octree_depth,
+            position_mode="f32",
+            sdf_key="sdf",
+        )
     nodes, node_sdf, elements, edge_h, face_h = sdf2octree(
         cell_tensor=anchors,
         sdf_tensor=grid_sdf,
@@ -234,6 +253,7 @@ def remesh_to_octree(
         "sdf": node_sdf,
         "grid_sdf": grid_sdf,
         "existing_anchors": anchors,
+        "frame": octree_frame_dict(domain_length, octree_depth),
     }
     if edge_h is not None and len(edge_h) > 0:
         octree["edge_hanging"] = edge_h
@@ -259,13 +279,50 @@ def scale_octree_nodes_to_physical(octree_norm, axis_scale_t, geo_min_t):
     nodal SDF (sampled from that grid) is already physical.
 
     Hanging-node entries pass through unchanged (they store node indices,
-    not coordinates).
+    not coordinates).  A ``frame`` entry (the lattice frame of the nodes) is
+    mapped to the physical frame, and the physical nodes are then computed
+    from the lattice keys in that frame (exact float64), not by scaling the
+    stored normalized positions.
     """
     out = dict(octree_norm)
     nodes_norm = octree_norm["nodes"].to(torch.float64)
-    out["nodes"] = (nodes_norm - geo_min_t) * axis_scale_t
+    out["nodes"] = None
+    if octree_norm.get("frame") is not None:
+        out["frame"] = _scaled_frame_dict(octree_norm["frame"], axis_scale_t, geo_min_t)
+        try:
+            out["nodes"] = _frame_positions(octree_norm["frame"], out["frame"], nodes_norm)
+        except ValueError:  # the nodes do not fit the frame: drop the stale entry
+            out.pop("frame")
+    if out.get("frame") is not None and out.get("octree_cut") is not None:
+        # keys and levels do not depend on the frame; the cut's positions do
+        import dataclasses
+
+        from .octree_cut import CutRef
+        from .octree_keys import LatticeFrame
+
+        out["octree_cut"] = CutRef(
+            dataclasses.replace(out["octree_cut"].cut, frame=LatticeFrame.from_dict(out["frame"]))
+        )
+    if out["nodes"] is None:
+        out["nodes"] = (nodes_norm - geo_min_t) * axis_scale_t
     out["sdf"] = octree_norm["sdf"].float()
     return out
+
+
+def _scaled_frame_dict(frame, axis_scale, geo_min):
+    """Frame dict after ``physical = (normalized - geo_min) * axis_scale``."""
+    from .octree_keys import LatticeFrame
+
+    return LatticeFrame.from_dict(frame).scaled(axis_scale, geo_min).to_dict()
+
+
+def _frame_positions(frame_in, frame_out, nodes):
+    """float64 positions in ``frame_out`` of the lattice points that ``nodes``
+    occupy in ``frame_in``."""
+    from .octree_keys import LatticeFrame
+
+    ijk, _ = LatticeFrame.from_dict(frame_in).ijk_from_positions(nodes)
+    return LatticeFrame.from_dict(frame_out).positions(ijk)
 
 
 # ---------------------------------------------------------------------------
@@ -292,92 +349,33 @@ def cube_grid_points_normalized(n, device="cuda", dtype=torch.float64):
 def octree_hex_interpolate(nodes, elements, node_field, query_points):
     """Trilinear interpolation of a nodal field over an axis-aligned octree hex mesh.
 
-    For each query point, finds the containing hex element (axis-aligned
-    bbox check), computes local coordinates ``(ξ,η,ζ) ∈ [0,1]³``, and
-    evaluates the standard 8-node trilinear basis using the octree node
-    ordering (0:(0,0,0) 1:(1,0,0) 2:(1,1,0) 3:(0,1,0) 4:(0,0,1) 5:(1,0,1)
-    6:(1,1,1) 7:(0,1,1)).  Query points outside every element are snapped
-    to the nearest element center.
+    The mesh is read as an ``OctreeCut`` (legacy adapter; nodes in any order)
+    and each query point is located by one Morton ``searchsorted``
+    (``transfer.PointSampler``, stage C2), in the leaf whose closure contains
+    it.  A point on the rim of a trimmed region finds the leaf beside it.
+    Points outside every element are evaluated at the closest point of the
+    nearest element.  This replaced a chunked test of every point against
+    every element box, O(points x elements).
 
     Args:
-        nodes: ``(N, 3)`` tensor of node positions.
-        elements: ``(E, 8)`` tensor of element-to-node indices.
+        nodes: ``(N, 3)`` tensor of node positions (on an octree lattice).
+        elements: ``(E, 8)`` tensor of element-to-node indices (VTK order).
         node_field: ``(N,)`` or ``(N, C)`` tensor of nodal values.
         query_points: ``(M, 3)`` tensor of query positions.
 
     Returns:
         ``(M,)`` or ``(M, C)`` tensor of interpolated values, dtype
-        matching ``node_field``.
+        matching ``node_field``, on ``query_points``' device.
     """
+    from .transfer import PointSampler, cut_and_order
+
     device = query_points.device
-    nodes_d = nodes.to(dtype=torch.float64, device=device)
-    elements_l = elements.to(dtype=torch.long, device=device)
+    cut, perm = cut_and_order({"nodes": nodes.to(device), "elements": elements.to(device)})
     field_d = node_field.to(dtype=torch.float64, device=device)
-    query_d = query_points.to(dtype=torch.float64, device=device)
-
-    squeeze_out = False
-    if field_d.dim() == 1:
-        field_d = field_d.unsqueeze(-1)
-        squeeze_out = True
-
-    elem_nodes = nodes_d[elements_l]  # (E, 8, 3)
-    elem_lo = elem_nodes.amin(dim=1)  # (E, 3)
-    elem_hi = elem_nodes.amax(dim=1)  # (E, 3)
-
-    M = query_d.shape[0]
-    elem_extent = (elem_hi - elem_lo).clamp_min(1e-30)
-    elem_tol = elem_extent.amin(dim=1, keepdim=True) * 1e-6  # (E, 1)
-
-    elem_idx = torch.full((M,), -1, dtype=torch.long, device=device)
-    chunk = 512
-    for i in range(0, M, chunk):
-        q = query_d[i : i + chunk]  # (c, 3)
-        in_lo = (q.unsqueeze(1) >= (elem_lo.unsqueeze(0) - elem_tol.unsqueeze(0))).all(
-            dim=-1
-        )
-        in_hi = (q.unsqueeze(1) <= (elem_hi.unsqueeze(0) + elem_tol.unsqueeze(0))).all(
-            dim=-1
-        )
-        contained = in_lo & in_hi
-        any_hit = contained.any(dim=1)
-        first_hit = contained.int().argmax(dim=1)
-        first_hit[~any_hit] = -1
-        elem_idx[i : i + chunk] = first_hit
-
-    missing = elem_idx == -1
-    if bool(missing.any()):
-        centers = 0.5 * (elem_lo + elem_hi)  # (E, 3)
-        q_miss = query_d[missing]
-        d2 = ((q_miss.unsqueeze(1) - centers.unsqueeze(0)) ** 2).sum(-1)
-        elem_idx[missing] = d2.argmin(dim=1)
-
-    sel_lo = elem_lo[elem_idx]
-    sel_extent = elem_extent[elem_idx]
-    local = ((query_d - sel_lo) / sel_extent).clamp(0.0, 1.0)
-    xi, eta, zeta = local[:, 0], local[:, 1], local[:, 2]
-    one_xi, one_eta, one_zeta = 1.0 - xi, 1.0 - eta, 1.0 - zeta
-
-    N_basis = torch.stack(
-        [
-            one_xi * one_eta * one_zeta,
-            xi * one_eta * one_zeta,
-            xi * eta * one_zeta,
-            one_xi * eta * one_zeta,
-            one_xi * one_eta * zeta,
-            xi * one_eta * zeta,
-            xi * eta * zeta,
-            one_xi * eta * zeta,
-        ],
-        dim=-1,
-    )  # (M, 8)
-
-    sel_elem_nodes = elements_l[elem_idx]  # (M, 8)
-    sel_values = field_d[sel_elem_nodes]  # (M, 8, C)
-    result = (N_basis.unsqueeze(-1) * sel_values).sum(dim=1)  # (M, C)
-
-    if squeeze_out:
-        result = result.squeeze(-1)
-    return result.to(dtype=node_field.dtype)
+    if perm is not None:
+        field_d = field_d[perm]
+    sampler = PointSampler.build(cut, query_points.to(device))
+    return sampler.apply(field_d).to(dtype=node_field.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -575,8 +573,14 @@ def clip_octree_to_bbox(octree, bbox_lo, bbox_hi, tol=1e-6):
     (with a small ``tol`` slack so elements right at the face are kept).
 
     Nodes referenced only by dropped elements are deleted and the connectivity
-    is renumbered.  Hanging-node entries that reference a deleted node are
-    dropped; the rest are remapped.  ``grid_sdf`` / ``existing_anchors`` pass
+    is renumbered.  The hanging rows are those of the clipped mesh, recomputed
+    from the kept elements (``octree_cut.trimmed_hanging_rows``, as trimming
+    does): a node stays a slave only while a kept coarser element makes it
+    hang, so a row whose coarse element was clipped away disappears.  For a
+    mesh that is not a lattice octree, the rows whose nodes all survive are
+    kept instead.  Keyed entries of a cut dictionary
+    (``node_keys``, ``elem_level``, ``elem_code``, ``octree_cut``) are
+    compacted with them.  ``grid_sdf`` / ``existing_anchors`` pass
     through unchanged — those describe the full cube bg grid, not the octree
     mesh, and remain valid for the trilinear geometric_func.
 
@@ -627,7 +631,11 @@ def clip_octree_to_bbox(octree, bbox_lo, bbox_hi, tol=1e-6):
     out["elements"] = new_elements
     out["sdf"] = new_sdf
 
-    # Remap hanging-node entries; drop rows that reference a deleted node.
+    # Hanging rows of the clipped mesh (untrimmed numbering), then remapped.
+    # Without a lattice (new_rows None): drop rows that reference a deleted node.
+    from .octree_cut import trimmed_hanging_rows
+
+    new_rows = trimmed_hanging_rows(octree, inside, device)
     for key in ("edge_hanging", "face_hanging"):
         if key not in octree:
             continue
@@ -635,13 +643,18 @@ def clip_octree_to_bbox(octree, bbox_lo, bbox_hi, tol=1e-6):
         if raw.numel() == 0:
             out.pop(key, None)
             continue
-        remapped = old_to_new[raw.to(torch.long)]
+        src = raw if new_rows is None else new_rows[key]
+        remapped = old_to_new[src.to(device=device, dtype=torch.long)]
         keep_row = (remapped >= 0).all(dim=-1)
         if bool(keep_row.any().item()):
             out[key] = remapped[keep_row].to(raw.dtype)
         else:
             out.pop(key, None)
 
+    if any(k in octree for k in ("node_keys", "elem_level", "elem_code", "octree_cut")):
+        from .octree_cut import compact_keyed_entries
+
+        compact_keyed_entries(out, octree, inside, unique_old)
     return out
 
 
@@ -725,6 +738,7 @@ def build_initial_octree_from_trimesh(
     clip_bbox=None,
     build_octree=True,
     sdf_truncation=None,
+    octree_cut_request=None,
 ):
     """Build the FIRST outer octree for the remeshing path from a surface mesh.
 
@@ -774,6 +788,10 @@ def build_initial_octree_from_trimesh(
         sdf_truncation: physical SDF width passed to hierarchical extraction.
             Defaults to ``h_target``, so its 0.9 refinement band is 0.9 finest
             leaf widths. An explicit value is interpreted in physical units.
+        octree_cut_request: optional ``octree_cut.CutSpec`` with regions in
+            physical coordinates.  With it, the octree mesh is a cut of the
+            extractor's hierarchy (``CutSpec.apply_to``) and carries the
+            keyed arrays; ``None`` meshes the extractor's leaves.
 
     Returns:
         A dict with keys:
@@ -825,6 +843,20 @@ def build_initial_octree_from_trimesh(
         negate = float(probe_sdf[0]) > 0.0
         wp_mesh = mesh
         _keep_alive = None
+        # The bounding-box centroid is in a void for a torus, a mug or a frame;
+        # the surface's signed volume settles the orientation whenever it is
+        # closed (as in build_warp_mesh, which also rebuilds an inward-wound
+        # surface with its faces reversed).
+        from .analytical_sdf import _closed_surface_orientation
+
+        tri = wp.to_torch(mesh.indices).view(-1, 3)
+        orientation = _closed_surface_orientation(pts_t.to(torch.float32), tri)
+        if orientation is not None and orientation < 0.0:
+            wp_mesh, negate, _keep_alive = build_warp_mesh(
+                pts_t, tri, centroid_t[0], bbox_diag, device=device
+            )
+        elif orientation is not None:
+            negate = False
     else:
         # trimesh.Trimesh — build warp BVH via build_warp_mesh.
         mesh_lo = tuple(float(x) for x in mesh.bounds[0])
@@ -922,7 +954,7 @@ def build_initial_octree_from_trimesh(
     # Warp BVH geo_func: converts cube-space pts → physical → compute_nodal_sdf.
     # _keep_alive is captured in the closure to prevent garbage collection.
     def cube_geo_func(pts_cube):
-        # pts_cube: (1, M, 3) float16 cube-space points
+        # pts_cube: (1, M, 3) float32 cube-space points
         pts_phys = (
             (pts_cube.squeeze(0).to(dtype=torch.float64, device=device) - geo_min_t)
             * axis_scale_t
@@ -975,7 +1007,7 @@ def build_initial_octree_from_trimesh(
 
     result = {
         "bg_grid_sdf": bg_grid_phys,
-        "init_grid_h16": grid_sdf,   # float16 (bg_n,bg_n,bg_n) for sdf2octree reuse
+        "init_grid_h16": grid_sdf,   # extractor grid (float32; key name kept) for sdf2octree reuse
         "init_anchors": anchors,      # cell refinement levels for sdf2octree reuse
         "axis_scale": list(axis_scale),
         "geo_min": list(geo_min),
@@ -988,26 +1020,42 @@ def build_initial_octree_from_trimesh(
     if not build_octree:
         return result
 
-    nodes_cube, node_sdf, elements, edge_h, face_h = sdf2octree(
-        cell_tensor=anchors,
-        sdf_tensor=grid_sdf,
-        domain_length=2.0,
-    )
+    cube_frame = octree_frame_dict(2.0, octree_depth)
+    phys_frame = _scaled_frame_dict(cube_frame, axis_scale_t, geo_min_t)
+    if octree_cut_request is not None:
+        octree_mesh = octree_cut_request.apply_to(
+            {
+                "grid_sdf": grid_sdf,
+                "existing_anchors": anchors,
+                "frame": phys_frame,
+            },
+            base_level=init_octree_depth,
+            position_mode="f64",
+            sdf_key="sdf",
+            sdf_dtype=torch.float32,
+        )
+    else:
+        nodes_cube, node_sdf, elements, edge_h, face_h = sdf2octree(
+            cell_tensor=anchors,
+            sdf_tensor=grid_sdf,
+            domain_length=2.0,
+        )
 
-    # Scale octree nodes from cube to physical (anisotropic).
-    nodes_phys = (nodes_cube.to(torch.float64) - geo_min_t) * axis_scale_t
+        # Octree nodes in the physical frame, exact float64 from the lattice keys.
+        nodes_phys = _frame_positions(cube_frame, phys_frame, nodes_cube)
 
-    octree_mesh = {
-        "nodes": nodes_phys,
-        "elements": elements,
-        "sdf": node_sdf.float(),
-        "grid_sdf": grid_sdf,
-        "existing_anchors": anchors,
-    }
-    if edge_h is not None and len(edge_h) > 0:
-        octree_mesh["edge_hanging"] = edge_h
-    if face_h is not None and len(face_h) > 0:
-        octree_mesh["face_hanging"] = face_h
+        octree_mesh = {
+            "nodes": nodes_phys,
+            "elements": elements,
+            "sdf": node_sdf.float(),
+            "grid_sdf": grid_sdf,
+            "existing_anchors": anchors,
+            "frame": phys_frame,
+        }
+        if edge_h is not None and len(edge_h) > 0:
+            octree_mesh["edge_hanging"] = edge_h
+        if face_h is not None and len(face_h) > 0:
+            octree_mesh["face_hanging"] = face_h
 
     # Clip the outer octree to the caller-supplied physical bbox so the FEM
     # mesh only covers the region baseline covers.  The bg grid is left full-

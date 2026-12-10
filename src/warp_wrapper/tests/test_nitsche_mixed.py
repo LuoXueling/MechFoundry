@@ -331,6 +331,10 @@ class TestMixedPrecision:
 
         # SDF boundary path: the only recorded operation is body-load
         # assembly because u=0 makes the neo-Hookean internal residual zero.
+        # A plain NitscheNeoHookean keeps e = 1; the tape pass reads e as the
+        # SDF, so copy the SDF in first (as ShapeOpt holds it).
+        e = wp.to_torch(s.e.dof_values)
+        e.copy_(s._sdf_nodal.to(e.dtype).reshape(e.shape))
         s.e.dof_values.requires_grad = True
         tape_sdf = wp.Tape()
         s._current_preprocessed_e = s._preprocess_optimized(tape=tape_sdf)
@@ -404,8 +408,11 @@ class TestMixedPrecision:
         torch.testing.assert_close(
             wp.to_torch(residual_sdf_uncached), residual_sdf_t, rtol=1e-11, atol=1e-12
         )
+        # The SDF VJP sums float32 QP gradients with atomics, whose order
+        # varies on the GPU (bit-identical on the CPU): float32 tolerance.
         torch.testing.assert_close(
-            wp.to_torch(s.e.dof_values.grad), g_sdf, rtol=1e-10, atol=1e-12
+            wp.to_torch(s.e.dof_values.grad), g_sdf, rtol=1e-5,
+            atol=1e-6 * g_sdf.abs().max().item(),
         )
 
         # Hidden-phi interior path: use the same Nitsche instance with a unit

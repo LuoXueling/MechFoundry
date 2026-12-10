@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 """Re-run a session's case with another assembled linear-solver backend.
 
-The workflow runs ``cg_backend_assembled="amgx"`` by default (settings
-``linear_solver: "jaxamg"``), which uses JAX-AMG and raises when a linear solve
-ends above its tolerance; ``linear_solver: "pyamgx"`` runs pyamgx in the graph.  On a genuinely
+The workflow runs ``cg_backend_assembled="gmg"`` by default (settings
+``linear_solver: "gmg"``), which redoes a solve it cannot do with JAX-AMG; JAX-AMG
+raises when a linear solve ends above its tolerance; ``linear_solver: "pyamgx"`` runs
+pyamgx in the graph.  On a genuinely
 ill-conditioned system -- members only a few leaves thick -- AMG reaches only
 ||b - Kx||/||b|| of about 1e-2 to 1e-3 in its iterations, and the solve fails
 at Newton iteration 0.  pyamgx runs the same AMG but keeps its last iterate

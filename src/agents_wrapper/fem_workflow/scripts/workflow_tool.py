@@ -1323,9 +1323,10 @@ SCALED_NOTE = (
 def _singular_message(text: str, scaled: bool = False) -> str | None:
     """A linear-solver failure at ||b - Kx||/||b|| >= 1, reworded for what it is.
 
-    The solver's own message names scale_system_to_unit_diagonal and beta_max_over_e for
-    any stall.  Unscaled, a residual of 1 or more marks a singular or nearly singular
-    system, which neither changes: that advice is replaced by SINGULAR_NOTE.  Scaled, the
+    The solver's own message names scale_system_to_unit_diagonal for an unscaled stall
+    (and use_mixed_precision for a float32 one, left alone below).  Unscaled, a residual of
+    1 or more marks a singular or nearly singular system, which scaling does not change:
+    that advice is replaced by SINGULAR_NOTE.  Scaled, the
     residual is the scaled system's, which in logged sessions read 2 to 6e3 where the same
     case unscaled read 1e-4 to 5e-2: SCALED_NOTE says to remove the scaling.  The solver's
     "it stalled ..." clause is kept either way: the operator's runner takes a stall's
@@ -1352,8 +1353,9 @@ PYAMGX_NOTE = ('. Also worth a retry: the pyamgx linear solver (settings: linear
 
 
 def _pyamgx_advice(text: str, linear_solver: str) -> str | None:
-    """``text`` with PYAMGX_NOTE, for a JAX-AMG failure of a jaxamg solve; else None."""
-    if (linear_solver != "jaxamg" or "JAX-AMG solve failed" not in text
+    """``text`` with PYAMGX_NOTE, for a JAX-AMG failure of a jaxamg solve (or of
+    GMG's JAX-AMG fallback); else None."""
+    if (linear_solver not in ("jaxamg", "gmg") or "JAX-AMG solve failed" not in text
             or SINGULAR_NOTE in text or PYAMGX_NOTE in text):
         return None
     return text + PYAMGX_NOTE
@@ -1394,6 +1396,8 @@ def _solve_with_diagnosis(solve, scaled: bool = False, linear_solver: str = "jax
 def assembled_backend(linear_solver: str) -> str:
     """The solver's ``cg_backend_assembled`` for the settings card's choice.
 
+    "gmg" (the default) maps to the octree geometric multigrid, which falls
+    back to "amgx" on its own when a solve fails.
     "jaxamg" maps to "amgx", the backend this workflow always pinned: JAX-AMG,
     or pyamgx only when JAX-AMG cannot be imported at all (core's
     ``resolve_amgx_backend``; a JAX-AMG solve that fails is not retried with
@@ -1405,7 +1409,7 @@ def assembled_backend(linear_solver: str) -> str:
     serves exactly one solve and imports neither library while warming
     (tool_server.warm).  ``_require_fresh_amgx`` checks it rather than trusts it.
     """
-    return {"jaxamg": "amgx", "pyamgx": "pyamgx"}[linear_solver]
+    return {"gmg": "gmg", "jaxamg": "amgx", "pyamgx": "pyamgx"}[linear_solver]
 
 
 # The modules JAX-AMG's native AMGX extension loads as (``from jaxamg._ext
@@ -1561,7 +1565,7 @@ def run_forward(args) -> list[str]:
         } if material.mode in FIELD_MODES else {}),
         "dirichlet_bcs_dict": dirichlet, "neumann_bcs_dict": neumann,
         "phase_field_epsilon": phase_field_epsilon,
-        "update_beta_per_newton": False, "sharp_volumetric": False,
+        "sharp_volumetric": False,
         "tangent_f64": False,
         "use_mixed_precision": settings.use_mixed_precision,
         # Gradient descent is the only optimizer this workflow drives; the

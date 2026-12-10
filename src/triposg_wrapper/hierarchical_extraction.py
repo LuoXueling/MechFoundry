@@ -4,12 +4,34 @@ import numpy as np
 import torch
 
 
+def cast_query_points(x: torch.Tensor) -> torch.Tensor:
+    """Cast SDF query coordinates to the dtype every SDF source receives.
+
+    float32.  Lattice positions are computed in float64 and rounded once
+    here, so a query point is the correctly rounded lattice point (float16
+    moved points by up to 4.6% of a finest cell at depth 8 when the cube's
+    half-side is not a power of two; Probe A).  Every SDF query path
+    (``hierarchical_extraction``, the sub-cell quadrature, the
+    shape-optimization samplers) goes through this function.
+    """
+    return x.to(torch.float32)
+
+
+def lattice_query_points(idx: torch.Tensor, bbox_min, bbox_max, level: int) -> torch.Tensor:
+    """Query positions of level-``level`` lattice indices ``idx[..., 3]``:
+    ``bbox_min + idx * (bbox_max - bbox_min) / 2**level`` in float64, rounded
+    once to float32."""
+    lo = torch.as_tensor(bbox_min, dtype=torch.float64, device=idx.device)
+    hi = torch.as_tensor(bbox_max, dtype=torch.float64, device=idx.device)
+    return cast_query_points(lo + idx.to(torch.float64) * ((hi - lo) / (2**level)))
+
+
 # ----- Note ----- #
 # Copied from TripoSG inference_utils.py but modified
 # In TripoSG, the dimensions represent the number of cells. To make the output compatible
 # with finite element computations, the dimensions are now the number of nodes.
-# For precision of generated grid, I changed the precision from float16 to float32
-# The precision is returned to float16 when being passed to the decoder
+# Positions are computed from integer lattice indices in float64 and rounded
+# once to float32 (cast_query_points).
 def _generate_dense_grid_points_gpu(
     bbox_min: torch.Tensor,
     bbox_max: torch.Tensor,
@@ -20,19 +42,10 @@ def _generate_dense_grid_points_gpu(
     num_cells = 2**octree_depth + 1
     device = bbox_min.device
 
-    x = torch.linspace(
-        bbox_min[0], bbox_max[0], int(num_cells), dtype=torch.float32, device=device
-    )
-    y = torch.linspace(
-        bbox_min[1], bbox_max[1], int(num_cells), dtype=torch.float32, device=device
-    )
-    z = torch.linspace(
-        bbox_min[2], bbox_max[2], int(num_cells), dtype=torch.float32, device=device
-    )
-
-    xs, ys, zs = torch.meshgrid(x, y, z, indexing=indexing)
-    xyz = torch.stack((xs, ys, zs), dim=-1)
-    xyz = xyz.view(-1, 3)
+    r = torch.arange(int(num_cells), device=device)
+    xs, ys, zs = torch.meshgrid(r, r, r, indexing=indexing)
+    idx = torch.stack((xs, ys, zs), dim=-1).view(-1, 3)
+    xyz = lattice_query_points(idx, bbox_min, bbox_max, octree_depth)
     grid_size = [int(num_cells), int(num_cells), int(num_cells)]
 
     return xyz, grid_size, length
@@ -360,6 +373,16 @@ def hierarchical_extraction(
     sdf_truncation: float = 0.01,
 ):
     """
+    Query the SDF ``geometric_func`` on an adaptive octree lattice.
+
+    ``geometric_func`` receives ``(1, K, 3)`` float32 query points (lattice
+    positions computed in float64 and rounded once, ``cast_query_points``)
+    and returns ``(1, K, 1)`` values, which are stored in float32.
+
+    Returns:
+        ``(grid_sdf, existing_anchors)``: the float32 ``(2^D+1)^3`` SDF and
+        the int8 ``(2^D)^3`` leaf-level array.
+
     Args:
         sdf_truncation: SDF clamp bound of the geometric_func's decoder
             (must match ``pipe.sdf_truncation_threshold``); sets the
@@ -389,8 +412,8 @@ def hierarchical_extraction(
     if isinstance(bounds, float):
         bounds = [-bounds, -bounds, -bounds, bounds, bounds, bounds]
 
-    bbox_min = torch.tensor(bounds[0:3]).to(device)
-    bbox_max = torch.tensor(bounds[3:6]).to(device)
+    bbox_min = torch.tensor(bounds[0:3], dtype=torch.float64).to(device)
+    bbox_max = torch.tensor(bounds[3:6], dtype=torch.float64).to(device)
 
     # It generates the initial grid of nodes
     # We have (2**octree_depth)^3 cells, and (2**octree_depth+1)^3 nodes in a grid at most
@@ -404,8 +427,8 @@ def hierarchical_extraction(
     if verbose:
         print(f"Depth {init_octree_depth} query num: {xyz_samples.shape[0]}")
     grid_sdf = (
-        geometric_func(xyz_samples.unsqueeze(0).to(torch.float16))
-        .to(torch.float16)
+        geometric_func(xyz_samples.unsqueeze(0))
+        .to(torch.float32)
         .view(grid_size[0], grid_size[1], grid_size[2])
     )
 
@@ -512,7 +535,6 @@ def hierarchical_extraction(
     for i in range(octree_depth - init_octree_depth):
         curr_octree_depth = init_octree_depth + i + 1
         grid_size = 2**curr_octree_depth + 1
-        normalize_offset = 2 ** (curr_octree_depth - 1)
 
         # The following line expands the previous grid to the current depth and does linear interpolation
         # to fill the new nodal sdf values.
@@ -543,17 +565,15 @@ def hierarchical_extraction(
         if verbose:
             print(f"Depth {curr_octree_depth} query num: {len(expanded_coords)}")
 
-        # Transform indices to coordinates
-        expanded_coords_norm = (expanded_coords - normalize_offset) * (
-            abs(bounds[0]) / normalize_offset
+        # Transform indices to coordinates (float64, rounded once to float32)
+        expanded_coords_norm = lattice_query_points(
+            expanded_coords, bbox_min, bbox_max, curr_octree_depth
         )
 
         # Inquire SDF values of new nodes.
         query_sdf = None
         # If computing gradients in the futher, make sure to chunk the coords so that gradients are not overwritten
-        query_sdf = geometric_func(
-            expanded_coords_norm.unsqueeze(0).to(torch.float16)
-        ).to(torch.float16)
+        query_sdf = geometric_func(expanded_coords_norm.unsqueeze(0)).to(torch.float32)
 
         expanded_coords = expanded_coords.int()
         high_res_occupancy[

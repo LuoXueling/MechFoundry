@@ -297,23 +297,22 @@ class TestBetaSanity:
             assert (beta[boundary] > 0.0).any()
 
     def test_beta_eigensolve_uses_float32(self, monkeypatch):
-        """The native-f32 path must not silently assemble beta matrices in f64."""
+        """The native-f32 path must not silently compute beta in f64."""
         from core.nitsche_field import NitscheNeoHookean
 
         dtypes = []
-        original = NitscheNeoHookean._eigenvalue_beta_batch
+        original = NitscheNeoHookean._eigenvalue_beta_kernel
 
-        def capture_dtype(self, *args, **kwargs):
-            # compute_dtype is the penultimate positional argument.
-            dtypes.append(args[-2])
-            return original(self, *args, **kwargs)
+        def capture_dtype(self, scalar, *args, **kwargs):
+            dtypes.append(scalar)
+            return original(self, scalar, *args, **kwargs)
 
         monkeypatch.setattr(
-            NitscheNeoHookean, "_eigenvalue_beta_batch", capture_dtype
+            NitscheNeoHookean, "_eigenvalue_beta_kernel", capture_dtype
         )
         self._make_solver()
         assert dtypes
-        assert set(dtypes) == {torch.float32}
+        assert set(dtypes) == {wp.float32}
 
 
 class TestBetaSanityTrimmed:

@@ -340,12 +340,43 @@ def filter_largest_interior_component(
     return result
 
 
+def _octree_mesher():
+    """Load ``octree_mesher.py`` (next to this file) once.
+
+    Loaded by path, not by a relative import: several callers ``exec`` this
+    file with every ``from .`` line removed (``trimesh_sdf._get_sdf2octree``
+    and the test helpers), and they all set ``__file__``.
+    """
+    import importlib.util
+
+    name = "_mechfoundry_octree_mesher"
+    mod = sys.modules.get(name)
+    if mod is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "octree_mesher.py")
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules[name] = mod
+    return mod
+
+
+def octree_frame_dict(domain_length, depth):
+    """Lattice frame of ``sdf2octree(..., domain_length)`` at ``depth`` (a plain
+    dict; see ``octree_mesher.centered_frame_dict``)."""
+    return _octree_mesher().centered_frame_dict(domain_length, depth)
+
+
 def sdf2octree(cell_tensor, sdf_tensor, domain_length=1.0):
     """
     Generates a Hex mesh directly from an explicit octree cell tracking tensor,
     including hanging node constraints for non-conforming interfaces.
 
     Assumes a 2:1 balanced octree.
+
+    Nodes are numbered by integer lattice keys and hanging nodes are found by
+    ``searchsorted`` over the sorted keys (``octree_mesher.mesh_leaves``), so
+    no dense ``(2**depth+1)**3`` lookup table is built.  The output is
+    bit-identical to the former dense-table implementation.
 
     Args:
         cell_tensor (Tensor): (2**depth, 2**depth, 2**depth) tensor where non-zero
@@ -354,9 +385,12 @@ def sdf2octree(cell_tensor, sdf_tensor, domain_length=1.0):
         domain_length (float): The physical size of the cubic domain.
 
     Returns:
-        nodes (Tensor): (V, 3) Unique vertices in physical space.
+        nodes (Tensor): (V, 3) float32 unique vertices in physical space, in
+            lexicographic (i, j, k) lattice order: the float64 lattice
+            positions rounded once (correctly rounded).
         node_sdf (Tensor): (V,) SDF values strictly for the active nodes.
-        elements (Tensor): (M, 8) Hex connectivity indices.
+        elements (Tensor): (M, 8) Hex connectivity indices (VTK corner order),
+            in lexicographic anchor order.
         edge_hanging (Tensor): (H_e, 3) Edge hanging node constraints. Each row is
             [hanging_node_idx, neighbor1_idx, neighbor2_idx] where the hanging node
             sits at the midpoint of the parent edge. Neighbors are sorted.
@@ -364,58 +398,23 @@ def sdf2octree(cell_tensor, sdf_tensor, domain_length=1.0):
             [hanging_node_idx, n1, n2, n3, n4] where the hanging node sits at the
             center of the parent face. Neighbors are sorted.
     """
-    device = cell_tensor.device
+    mesher = _octree_mesher()
 
-    # 1. Extract valid elements
-    # Find all non-zero entries (the anchors) and their corresponding refinement levels
+    # 1. Leaves: anchors in lexicographic order and their levels
     active_mask = cell_tensor > 0
     anchors = torch.nonzero(active_mask)  # Shape: (N, 3) grid indices
     levels = cell_tensor[active_mask]  # Shape: (N,) refinement levels (m)
     depth = int(np.log2(cell_tensor.shape[0]))
 
-    # 2. Determine the physical footprint of each element in the grid
-    # An element at level m spans 2**(depth - m) units in the finest grid
-    scales = 2 ** (depth - levels)  # Shape: (N,)
+    # 2. Nodes, connectivity and hanging rows from sorted lattice keys
+    mesh = mesher.mesh_leaves(anchors, levels, depth)
+    unique_grid_coords = mesher.key_to_ijk(mesh["node_keys"], depth)
 
-    # 3. Generate the 8 corners for every element
-    # Standard VTK/ParaView Hex Node Ordering offsets
-    offsets = torch.tensor(
-        [
-            [0, 0, 0],
-            [1, 0, 0],
-            [1, 1, 0],
-            [0, 1, 0],
-            [0, 0, 1],
-            [1, 0, 1],
-            [1, 1, 1],
-            [0, 1, 1],
-        ],
-        device=device,
-        dtype=torch.long,
-    )
+    # 3. Physical coordinates (the grid ranges from 0 to 2**depth): exact
+    #    float64 positions from the lattice keys, rounded once to float32
+    nodes = mesher.centered_positions(unique_grid_coords, domain_length, depth).float()
 
-    # Scale the local [0,1] offsets by the cell's grid scale
-    # anchors: (N, 1, 3) | offsets: (1, 8, 3) | scales: (N, 1, 1)
-    scaled_offsets = offsets.unsqueeze(0) * scales.view(-1, 1, 1)
-    element_corners = anchors.unsqueeze(1) + scaled_offsets  # Shape: (N, 8, 3)
-
-    # 4. Extract unique nodes and build the connectivity array
-    # Flatten all generated corners into a single list
-    flat_corners = element_corners.reshape(-1, 3)
-
-    # return_inverse natively provides the element connectivity mapping
-    unique_grid_coords, inverse_indices = torch.unique(
-        flat_corners, dim=0, return_inverse=True
-    )
-    elements = inverse_indices.reshape(-1, 8)
-
-    # 5. Calculate physical coordinates for the nodes
-    # The grid ranges from 0 to 2**depth, so spacing is domain_length / 2**depth
-    spacing = domain_length / (2**depth)
-    nodes = unique_grid_coords.float() * spacing - domain_length / 2
-
-    # 6. Extract the exact SDF values for these active nodes
-    # Since sdf_tensor is (2**depth+1)^3, the grid coordinates map to it perfectly
+    # 4. Exact SDF values of the active nodes
     i, j, k = (
         unique_grid_coords[:, 0],
         unique_grid_coords[:, 1],
@@ -423,122 +422,7 @@ def sdf2octree(cell_tensor, sdf_tensor, domain_length=1.0):
     )
     node_sdf = sdf_tensor[i, j, k]
 
-    # 7. Detect hanging nodes at non-conforming octree interfaces
-    # Build a 3D lookup table: grid coordinate -> node index (-1 if absent)
-    grid_size = 2**depth + 1
-    node_lookup = torch.full(
-        (grid_size, grid_size, grid_size), -1, device=device, dtype=torch.long
-    )
-    node_lookup[i, j, k] = torch.arange(len(unique_grid_coords), device=device)
-
-    # --- 7a. Edge hanging nodes ---
-    # 12 edges of a hexahedron defined by pairs of local corner indices
-    hex_edges = torch.tensor(
-        [
-            [0, 1],
-            [1, 2],
-            [2, 3],
-            [3, 0],  # bottom face edges
-            [4, 5],
-            [5, 6],
-            [6, 7],
-            [7, 4],  # top face edges
-            [0, 4],
-            [1, 5],
-            [2, 6],
-            [3, 7],  # vertical edges
-        ],
-        device=device,
-        dtype=torch.long,
-    )
-
-    # Gather edge endpoint grid coordinates: (N, 12, 3)
-    ep1 = element_corners[:, hex_edges[:, 0], :]
-    ep2 = element_corners[:, hex_edges[:, 1], :]
-
-    # Midpoint = (ep1 + ep2) / 2; only valid when the sum is even (integer midpoint).
-    # Elements at the finest level (scale=1) produce odd sums -> filtered out.
-    mid_sum = ep1 + ep2  # (N, 12, 3)
-    is_even = (mid_sum % 2 == 0).all(dim=-1)  # (N, 12)
-    edge_mids = (mid_sum // 2).clamp(0, 2**depth)  # (N, 12, 3)
-
-    # Lookup midpoint node indices
-    flat_em = edge_mids.reshape(-1, 3)
-    mid_nidx = node_lookup[flat_em[:, 0], flat_em[:, 1], flat_em[:, 2]].reshape(-1, 12)
-
-    # Lookup endpoint node indices
-    flat_ep1 = ep1.reshape(-1, 3)
-    flat_ep2 = ep2.reshape(-1, 3)
-    ep1_nidx = node_lookup[flat_ep1[:, 0], flat_ep1[:, 1], flat_ep1[:, 2]].reshape(
-        -1, 12
-    )
-    ep2_nidx = node_lookup[flat_ep2[:, 0], flat_ep2[:, 1], flat_ep2[:, 2]].reshape(
-        -1, 12
-    )
-
-    # Hanging node exists where the midpoint is integer AND is a mesh node
-    edge_hang_mask = is_even & (mid_nidx >= 0)  # (N, 12)
-
-    if edge_hang_mask.any():
-        hang_idx = mid_nidx[edge_hang_mask]
-        nbr1 = ep1_nidx[edge_hang_mask]
-        nbr2 = ep2_nidx[edge_hang_mask]
-        # Sort the 2 neighbors for consistent deduplication
-        nbrs = torch.stack([nbr1, nbr2], dim=1)
-        nbrs, _ = nbrs.sort(dim=1)
-        edge_hang_raw = torch.cat([hang_idx.unsqueeze(1), nbrs], dim=1)  # (H, 3)
-        edge_hanging = torch.unique(edge_hang_raw, dim=0)
-    else:
-        edge_hanging = torch.empty((0, 3), device=device, dtype=torch.long)
-
-    # --- 7b. Face hanging nodes ---
-    # 6 faces of a hexahedron defined by 4 local corner indices each
-    hex_faces = torch.tensor(
-        [
-            [0, 1, 2, 3],  # bottom (z-)
-            [4, 5, 6, 7],  # top (z+)
-            [0, 1, 5, 4],  # front (y-)
-            [1, 2, 6, 5],  # right (x+)
-            [2, 3, 7, 6],  # back (y+)
-            [3, 0, 4, 7],  # left (x-)
-        ],
-        device=device,
-        dtype=torch.long,
-    )
-
-    # Gather face corner grid coordinates: (N, 6, 4, 3)
-    fc = element_corners[:, hex_faces.reshape(-1), :].reshape(-1, 6, 4, 3)
-
-    # Face center = sum of 4 corners / 4; only valid when divisible by 4.
-    # Elements at scale <= 2 with non-divisible sums are filtered out.
-    fc_sum = fc.sum(dim=2)  # (N, 6, 3)
-    is_div4 = (fc_sum % 4 == 0).all(dim=-1)  # (N, 6)
-    face_ctrs = (fc_sum // 4).clamp(0, 2**depth)  # (N, 6, 3)
-
-    # Lookup face center node indices
-    flat_fc = face_ctrs.reshape(-1, 3)
-    fc_nidx = node_lookup[flat_fc[:, 0], flat_fc[:, 1], flat_fc[:, 2]].reshape(-1, 6)
-
-    # Lookup face corner node indices: (N, 6, 4)
-    flat_fcc = fc.reshape(-1, 3)
-    fcc_nidx = node_lookup[flat_fcc[:, 0], flat_fcc[:, 1], flat_fcc[:, 2]].reshape(
-        -1, 6, 4
-    )
-
-    # Hanging node exists where the face center is integer AND is a mesh node
-    face_hang_mask = is_div4 & (fc_nidx >= 0)  # (N, 6)
-
-    if face_hang_mask.any():
-        fh_idx = fc_nidx[face_hang_mask]  # (H,)
-        fh_nbrs = fcc_nidx[face_hang_mask]  # (H, 4)
-        # Sort the 4 neighbors for consistent deduplication
-        fh_nbrs, _ = fh_nbrs.sort(dim=1)
-        face_hang_raw = torch.cat([fh_idx.unsqueeze(1), fh_nbrs], dim=1)  # (H, 5)
-        face_hanging = torch.unique(face_hang_raw, dim=0)
-    else:
-        face_hanging = torch.empty((0, 5), device=device, dtype=torch.long)
-
-    return nodes, node_sdf, elements, edge_hanging, face_hanging
+    return nodes, node_sdf, mesh["elements"], mesh["edge_hanging"], mesh["face_hanging"]
 
 
 def octree2vtu(nodes, node_sdf, elements, output_dir="octree_output"):

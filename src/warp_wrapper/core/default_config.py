@@ -40,8 +40,29 @@ params = dotdict(
     debug_line_search=False,  # Print line search details
     update_damping_limit=0.0,
     load_steps=1,
+    # Diagnostics (none of them changes a result).
+    # debug_dump_linear_system: write one .npz per Newton iteration with K (BSR,
+    # after condensation and Dirichlet projection), b, the free mask, node
+    # positions and element levels (core/debug_dump.py); debug_dump_iteration
+    # restricts it to that iteration of every load step.  debug_dump_dir: where
+    # to write them; omit for <output path>/linear_systems.
     debug_dump_linear_system=False,
     debug_dump_iteration=None,
+    # Phase timer (core/profiling.py): device-synchronised wall time per build
+    # and Newton phase, logged and saved as phase_timings.json by finalize().
+    # Synchronising serialises the GPU, so leave it off for production timings.
+    profile_phases=False,
+    # Hanging-node invariants checked on every octree mesh build
+    # (core/octree_invariants.py): no master is a slave, no slave has two rows,
+    # 2:1 balance at shared vertices.  "warn" logs violations, "raise" stops,
+    # "off" skips.  Cost: one sort-based pass over the constraint rows and one
+    # scatter over the elements, a few ms at depth 8 on the GPU.
+    check_octree_invariants="warn",
+    # linear_solver="matrix_free_cg" integrates only the bulk tangent and omits
+    # every _add_to_tangent term (the Nitsche boundary terms), so its Newton
+    # direction is not the true tangent's.  "warn" logs this once per class,
+    # "raise" refuses to run, "off" is silent.
+    nitsche_matrix_free_guard="warn",
     linear_solver="cg",  # "cg", "matrix_free_cg", or "autodiff_matrix_free_cg"
     # Eisenstat-Walker adaptive CG tolerance
     ew_enabled=True,
@@ -50,7 +71,11 @@ params = dotdict(
     ew_eta_max=0.9,
     # Assembled CG backend selection
     # (only affects linear_solver="cg"; matrix-free paths always use warp CG)
-    cg_backend_assembled="amgx",  # "amgx" prefers JAX-AMG then pyamgx; or force "jaxamg", "pyamgx", "native"
+    # "gmg": octree geometric multigrid (stage C5c default); AMGX is used
+    # automatically where no octree cut exists (grid meshes, 2-D) and as
+    # gmg_fallback.  "amgx" prefers JAX-AMG then pyamgx; or force "jaxamg",
+    # "pyamgx", "native".
+    cg_backend_assembled="gmg",
     amgx_rebuild_every_iter=False,  # Rebuild AMGX operator every Newton iteration
     # ========== Material Properties ==========
     E=10.0,  # Young's modulus
@@ -77,7 +102,6 @@ params = dotdict(
     # which Neumann SurfaceSelector regions are measured for the rescale (their MC-
     # surface patch can miss a face's rim).  ShapeOptTrimmed sets it from its
     # remeshing_trimesh mesh; omit to measure on the resolved patch.
-    update_beta_per_newton=False,  # Recompute beta stabilization each Newton iteration
     heuristic_beta=False,  # Use heuristic (element-wise) beta instead of eigenvalue-based
     # Safety factor multiplier for beta stabilization.  Beta also sets how hard the
     # penalty clamps u = u_bar across the diffuse Dirichlet band (which moves the
@@ -94,7 +118,6 @@ params = dotdict(
     scale_system_to_unit_diagonal=False,
     # jaxamg_max_iters: JAX-AMG Krylov iteration cap; omit for 1000.  Raise it when
     # a solve fails "still converging ... ran out of iterations".
-    skip_d2P=True,  # Skip second-order stress derivative in tangent (geometric stiffness)
     # ========== Adaptive Quadrature ==========
     # geometric_func: callable(x) -> SDF for refined quadrature; omit for no refinement
     # quad_refinement_depth: subdivision depth for boundary elements; omit for auto from epsilon/h
@@ -170,6 +193,7 @@ params = dotdict(
     remeshing_method="interpolate",  # Octree geo_func: "interpolate" (trilinear), "marchingcubes" (BVH), or "decoder_marchingcubes" (decoder grid re-query)
     remesh_octree_depth=7,  # Target adaptive octree depth; leaf size ≈ domain / 2^depth
     remesh_init_octree_depth=4,  # Initial coarse octree depth (set == remesh_octree_depth for uniform hex)
+    octree_cut_request=None,  # Optional octree_cut.CutSpec for the outer remesh octree (regions, epsilon in the [-1,1]^3 cube frame); None = extractor leaves
     sdf_bc_fix_method="mask",  # BC region preservation: "mask" (freeze), "graft" (snap to init surface), or "zip" (exact patch)
     # remesh_clip_bbox: ((xlo,ylo,zlo),(xhi,yhi,zhi)) — physical bbox to clip outer octree; omit for no clip
     # remeshing_trimesh: path-A geometry dict {mesh, mesh_center, h_target[, clip_bbox]}

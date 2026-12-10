@@ -178,7 +178,6 @@ def main():
         },
         # ---- Nitsche ----
         "phase_field_epsilon": 0.5 * h_target,
-        "update_beta_per_newton": False,
         "sharp_volumetric": False,
         # ---- precision ----
         "use_mixed_precision": True,

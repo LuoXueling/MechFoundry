@@ -337,7 +337,7 @@ class AMGXSolver:
             wp.synchronize()
             self._M.replace_coefficients(values_flat)
 
-    def solve(self, b_wp, x_wp):
+    def solve(self, b_wp, x_wp, initial_guess=False):
         """Run AMGX solver: x = solve(A, b).
 
         Runs AMGX's internal PCG to convergence (all iterations on GPU,
@@ -348,7 +348,8 @@ class AMGXSolver:
         b_wp : wp.array(dtype=vecNd)
             Right-hand side vector.
         x_wp : wp.array(dtype=vecNd)
-            Solution (modified in-place).
+            Solution (modified in-place).  With ``initial_guess`` its values
+            on entry are the starting iterate; otherwise it starts from zero.
 
         Returns
         -------
@@ -357,8 +358,9 @@ class AMGXSolver:
         """
         n = self._n
         bd = self._block_dim
-        # Start from x=0 for deterministic results.
-        x_wp.zero_()
+        # Start from x=0 for deterministic results, unless the caller gave one.
+        if not initial_guess:
+            x_wp.zero_()
         wp.synchronize()
         self._b.upload_raw(b_wp.ptr, n, block_dim=bd)
         self._x.upload_raw(x_wp.ptr, n, block_dim=bd)

@@ -17,6 +17,8 @@ import warp as wp
 from warp.sparse import BsrMatrix, bsr_zeros, bsr_set_from_triplets
 from warp._src.types import Any
 
+from .profiling import timed as _timed
+
 
 # ---------------------------------------------------------------------------
 # BSR binary search helper
@@ -255,6 +257,7 @@ def _condense_row_4m(
 # ---------------------------------------------------------------------------
 
 
+@_timed("condensation")
 def condense_bsr_inplace(K, constraint_groups, device):
     """Condense BSR matrix K in-place: K <- C^T K C.
 
@@ -584,6 +587,7 @@ def _build_scatter_mapping(K_std, K_ext):
     return mapping_wp, actual_nnz_std
 
 
+@_timed("extend_pattern")
 def extend_bsr_pattern(K, constraint_groups, block_type, device):
     """Extend BSR sparsity to include all entries needed for C^T*K*C.
 
@@ -634,7 +638,7 @@ def extend_bsr_pattern(K, constraint_groups, block_type, device):
     rows_wp = wp.from_torch(all_rows, dtype=wp.int32)
     cols_wp = wp.from_torch(all_cols, dtype=wp.int32)
     vals_wp = wp.zeros(total_nnz, dtype=block_type, device=device)
-    K_ext = bsr_zeros(n, K.ncol, block_type)
+    K_ext = bsr_zeros(n, K.ncol, block_type, device=device)
     bsr_set_from_triplets(K_ext, rows_wp, cols_wp, vals_wp, prune_numerical_zeros=False)
 
     # -- Build scatter mapping (K_std block i → K_ext block mapping[i]) --

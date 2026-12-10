@@ -227,12 +227,30 @@ def build_warp_mesh(
     wp_mesh : wp.Mesh
     negate : bool
         ``True`` if the probe returned positive — caller should flip the
-        sign of subsequent SDF queries to obtain "negative inside".
+        sign of subsequent SDF queries to obtain "negative inside".  Always
+        ``False`` for a closed surface: an inward-wound one is rebuilt with
+        its faces reversed instead, because the winding-number sign cannot
+        be fixed by negation (it classifies every point of an inverted
+        surface as outside).
     keep_alive : tuple
         References that must outlive ``wp_mesh`` to keep its arrays valid.
     """
     verts_c = verts.detach().to(device=device, dtype=torch.float32).contiguous()
     faces_c = faces.detach().to(device=device, dtype=torch.int32).contiguous().view(-1)
+
+    # The probe is only meaningful when it actually lands in material.  Callers
+    # derive it from the bounding-box centroid, which sits in a void for any
+    # hollow or thin-walled part -- a bracket, a frame, a shell, a torus -- and
+    # the test then inverts the whole field: the solver trims nothing as
+    # exterior and the reinitialised SDF annihilates the solid.  The mesh's own
+    # signed volume settles the orientation without assuming where the material
+    # is, so prefer it whenever the surface is closed enough for it to mean
+    # anything.  An inward-wound surface gets its faces reversed: the winding
+    # number of an inverted surface is -1 inside, which the sign query reads as
+    # outside, so negating its distances would make every point "inside".
+    orientation = _closed_surface_orientation(verts_c, faces_c)
+    if orientation is not None and orientation < 0.0:
+        faces_c = faces_c.view(-1, 3)[:, [0, 2, 1]].contiguous().view(-1)
 
     wp_points = wp.from_torch(verts_c, dtype=wp.vec3)
     wp_indices = wp.from_torch(faces_c, dtype=wp.int32)
@@ -260,18 +278,7 @@ def build_warp_mesh(
     )
     test_val = float(wp.to_torch(sdf_out)[0].item())
     # Standard convention: interior probe should be negative.
-    negate = test_val > 0.0
-
-    # The probe is only meaningful when it actually lands in material.  Callers
-    # derive it from the bounding-box centroid, which sits in a void for any
-    # hollow or thin-walled part -- a bracket, a frame, a shell -- and the test
-    # then inverts the whole field: the solver trims nothing as exterior and the
-    # reinitialised SDF annihilates the solid.  The mesh's own signed volume
-    # settles the orientation without assuming where the material is, so prefer
-    # it whenever the surface is closed enough for it to mean anything.
-    orientation = _closed_surface_orientation(verts_c, faces_c)
-    if orientation is not None:
-        negate = orientation < 0.0
+    negate = test_val > 0.0 if orientation is None else False
 
     keep_alive = (verts_c, faces_c, wp_points, wp_indices)
     return wp_mesh, negate, keep_alive

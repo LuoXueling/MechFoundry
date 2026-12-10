@@ -324,6 +324,76 @@ class TestSDFCorrectness:
         assert sdf_val < 0, f"Auto convention should give negative inside: {sdf_val}"
 
 
+class TestSignOnNonConvexShapes:
+    """The sign does not assume the centroid is inside (CPU device).
+
+    A torus's centroid is in its hole; the old rule (centroid probe) turned
+    the whole field inside out.  Volume of the interior against the exact
+    value 2 pi^2 R r^2."""
+
+    R, r = 0.5, 0.2
+
+    def _torus(self, flip=False):
+        m = trimesh.creation.torus(major_radius=self.R, minor_radius=self.r,
+                                   major_sections=96, minor_sections=48)
+        if flip:
+            m.invert()
+        return m
+
+    @pytest.mark.parametrize("flip", [False, True])
+    @pytest.mark.parametrize("use_warp", [True, False])
+    def test_torus_points(self, flip, use_warp):
+        if not use_warp:
+            pytest.importorskip("rtree")  # trimesh.proximity needs it
+        f = trimesh_sdf.make_trimesh_geometric_func(self._torus(flip), device="cpu",
+                                                    use_warp=use_warp)
+        pts = torch.tensor([[self.R, 0.0, 0.0],   # tube centre: inside
+                            [0.0, 0.0, 0.0],      # centroid, in the hole
+                            [0.9, 0.0, 0.0]])     # outside the ring
+        sdf = f(pts.unsqueeze(0)).flatten().numpy()
+        assert sdf[0] == pytest.approx(-self.r, abs=5e-3)
+        assert sdf[1] == pytest.approx(self.R - self.r, abs=5e-3)
+        assert sdf[2] == pytest.approx(0.9 - self.R - self.r, abs=5e-3)
+
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_torus_volume(self, flip):
+        d = 6
+        out = trimesh_sdf.trimesh_to_octree(
+            self._torus(flip), bounds=(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0),
+            init_octree_depth=d, octree_depth=d, domain_length=2.0,
+            device="cpu", sdf_truncation=0.1,
+        )
+        h = 2.0 / 2**d
+        g = out["grid_sdf"].double().reshape(-1)
+        # Smeared Heaviside over one cell: second-order accurate in h.
+        vol = float((0.5 - g / h).clamp(0.0, 1.0).sum()) * h**3
+        exact = 2.0 * np.pi**2 * self.R * self.r**2
+        assert vol == pytest.approx(exact, rel=0.02), (vol, exact)
+
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_torus_volume_remesh_warp_mesh(self, flip):
+        """build_initial_octree_from_trimesh given a ``wp.Mesh`` (its sign
+        probe was the bounding-box centre, in the hole)."""
+        import warp as wp
+        from core.remeshing import build_initial_octree_from_trimesh
+
+        m = self._torus(flip)
+        wm = wp.Mesh(
+            points=wp.array(np.asarray(m.vertices, np.float32), dtype=wp.vec3, device="cpu"),
+            indices=wp.array(np.asarray(m.faces, np.int32).ravel(), dtype=wp.int32, device="cpu"),
+        )
+        h = 1.0 / 32
+        out = build_initial_octree_from_trimesh(
+            wm, mesh_center=(0.0, 0.0, 0.0), h_target=h, octree_depth=6,
+            init_octree_depth=3, device="cpu", build_octree=False, sdf_truncation=0.1,
+        )
+        g = out["bg_grid_sdf"].double().reshape(-1)
+        hs = out["grid_spacing"]
+        vol = float((0.5 - g / hs[0]).clamp(0.0, 1.0).sum()) * hs[0] * hs[1] * hs[2]
+        exact = 2.0 * np.pi**2 * self.R * self.r**2
+        assert vol == pytest.approx(exact, rel=0.02), (vol, exact)
+
+
 # ===================================================================
 # Category B — Mesh generation
 # ===================================================================

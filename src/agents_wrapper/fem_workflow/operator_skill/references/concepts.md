@@ -99,7 +99,7 @@ The body is an SDF on a non-conforming octree, with φ = ½(1 − tanh(d/ε)) an
   judged by you (judging_results.md).
 - **Newton** stops when ‖R‖/‖R₀‖ < `relative_tol` or ‖R‖ < `absolute_tol`, from iteration 1 on.
   `load_steps`: solver_settings.md §1.
-- **Linear solver.** AMG-preconditioned CG (JAX-AMG / AMGX), float64 by default
+- **Linear solver.** GMG-preconditioned CG (JAX-AMG fallback), float64 by default
   (`use_mixed_precision: false` is float32). A linear solve that ends above
   its tolerance (checked as ‖b − Kx‖/‖b‖) raises, and the message reports how far off it was.
 - **Float32 strain floor.** A run needs strain ≥ 10·1.19e−7/`relative_tol` (1.2e−4 at the

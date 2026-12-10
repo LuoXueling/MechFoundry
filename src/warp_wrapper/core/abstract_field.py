@@ -5,6 +5,7 @@ This is a complete replacement of the FEniCS implementation with pure Warp code.
 All functionality is self-contained with inlined methods from Warp modules.
 """
 
+import dataclasses
 import warp as wp
 import warp.fem as fem
 import numpy as np
@@ -36,6 +37,7 @@ from .utils import (
     lump_boundary_tractions_3d,
     solve_linear_system,
     backtracking_line_search,
+    FieldLog,
     _prolongate_edge_hanging,
     _prolongate_face_hanging,
     _restrict_edge_hanging,
@@ -49,6 +51,7 @@ from .utils import (
     _axpy_f32,
 )
 from .default_config import params
+from . import profiling as _prof
 from .vtu_writer import (
     VTUWriter,
     extract_mesh_info_from_warp,
@@ -56,6 +59,57 @@ from .vtu_writer import (
     compute_strain_tensor,
     compute_stress_tensor,
 )
+
+
+# Options that no longer do anything.  Saved configs and workflows may still
+# set them: they are dropped from ``params`` with one log line per process.
+_RETIRED_PARAMS = {
+    "update_beta_per_newton": (
+        "beta does not depend on u, so recomputing it every Newton iteration "
+        "gave the same value"
+    ),
+}
+_retired_params_logged = set()
+
+
+def _drop_retired_params(params, log):
+    for key, why in _RETIRED_PARAMS.items():
+        if key not in params:
+            continue
+        params.pop(key)
+        if key not in _retired_params_logged:
+            _retired_params_logged.add(key)
+            log(f"Deprecated option '{key}' is ignored: {why}.")
+
+
+def _residual_precision_name(R):
+    """``"float32"`` or ``"float64"``: the scalar type of a residual array."""
+    sc = getattr(R.dtype, "_wp_scalar_type_", R.dtype)
+    return "float64" if sc == wp.float64 else "float32"
+
+
+@dataclasses.dataclass
+class NewtonLineSearch:
+    """What step() hands its ``_line_search`` hook for one Newton update.
+
+    ``apply(alpha)`` moves u by alpha*du and returns (residual norm, relative
+    residual); ``revert(alpha)`` undoes it; ``move(alpha)`` only moves;
+    ``evaluate()`` returns the residual norms at the current u.  ``R`` is the
+    condensed residual at the starting u (overwritten by the first
+    evaluation) and ``du`` the full update.
+    """
+
+    residual_norm: float
+    relative_residual: float
+    abs_tol: float
+    residual_norm_0: float
+    R: Any
+    du: Any
+    apply: Callable
+    revert: Callable
+    move: Callable
+    evaluate: Callable
+    debug_log: Optional[Callable] = None
 
 
 class AbstractField:
@@ -92,6 +146,8 @@ class AbstractField:
         self.params.update(params_updated)
         if override_params is not None:
             self.params.update(override_params)
+        if self.params.get("profile_phases", False):
+            _prof.enable()
 
         # Device selection (after params loaded)
         self.device = str(self.params.get("device", "cuda"))
@@ -108,7 +164,8 @@ class AbstractField:
             f"{self.params.project_name}-{datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}",
         )
         os.makedirs(self.path, exist_ok=True)
-        self.log = partial(log, output_file=os.path.join(self.path, "log.txt"))
+        self.log = FieldLog(os.path.join(self.path, "log.txt"))
+        _drop_retired_params(self.params, self.log)
         config_file_src = getattr(config_module, "__file__", None)
         if config_file_src is None:
             raise FileNotFoundError(
@@ -299,7 +356,17 @@ class AbstractField:
 
         # Solver config
         mc["solver_type"] = str(self.params.get("linear_solver", "cg")).lower()
-        mc["cg_backend"] = str(self.params.get("cg_backend_assembled", "amgx")).lower()
+        mc["cg_backend"] = str(self.params.get("cg_backend_assembled", "gmg")).lower()
+        if mc["cg_backend"] == "gmg" and (
+            self.params.get("octree_mesh", None) is None or self.dim != 3
+        ):
+            # GMG needs an octree cut (3-D): grid meshes and 2-D problems use
+            # AMGX.  A capability check, not a user option.
+            mc["cg_backend"] = "amgx"
+        if mc["solver_type"] == "matrix_free_cg":
+            from .solver_guards import matrix_free_guard
+
+            matrix_free_guard(self)
 
         # Common reusable buffers
         mc["du_update"] = wp.zeros(n_nodes, dtype=self.dtype, device=self.device)
@@ -316,12 +383,26 @@ class AbstractField:
         mc["R_restrict_buf"] = wp.zeros(n_nodes, dtype=vecd_type, device=self.device)
         mc["b_fixed_buf"] = wp.zeros(n_nodes, dtype=vecd_type, device=self.device)
 
+        # Krylov scratch (solution and preconditioner buffers) and the tangent's
+        # Warp temporaries, kept for every load/time step on this mesh instead
+        # of being created again by each step().  The per-step flags that the
+        # former fresh dict reset are cleared at the start of each step().
+        mc["step_solve_cache"] = {}
+        mc["tangent_tmp_store"] = fem.TemporaryStore()
+
         # BSR matrix infrastructure (topology-dependent, reused across load steps)
         mc["K"] = None
         mc["K_extended"] = None
         mc["scatter_mapping"] = None
         mc["actual_nnz_std"] = 0
         mc["extended_differs"] = False
+        # Values-only tangent state (core/fast_assembly.py): pattern + slot map
+        # into the K above, so it is dropped whenever K is.
+        mc["tangent_pattern"] = None
+        mc["values_only_tangent"] = None
+        mc["tangent_pattern_error"] = None
+        mc["projection_state"] = None
+        mc["K_solved"] = None
         # Unlike the per-step scratch cache, this survives load/time steps on
         # the same mesh.  JAX-AMG needs it to retain the expanded scalar-CSR
         # pattern and its hierarchy; pyamgx deliberately continues to use the
@@ -331,6 +412,9 @@ class AbstractField:
         # problem's coefficients; genuine pattern misses are cold setups
         # already, so the flag adds no work after a topology-changing remesh.
         mc["jaxamg_solve_cache"] = {"jaxamg_force_rebuild": True}
+        # GMG (cg_backend_assembled="gmg", stage C5b): per-mesh hierarchy,
+        # created lazily by _gmg_cache() at the first solve on this mesh.
+        mc["gmg_cache"] = None
 
         # Constraint condensation state
         mc["has_cond"] = self._has_affine_constraints
@@ -349,6 +433,23 @@ class AbstractField:
 
         # _step_cache is populated fresh in step(); just ensure attr exists.
         self._step_cache = {}
+
+    def _gmg_cache(self):
+        """The per-mesh GMG cache (``gmg_backend``), created on first use."""
+        mc = self._mesh_cache
+        cache = mc.get("gmg_cache")
+        if cache is None:
+            from . import gmg_backend
+            from .jax_amg_solver import resolve_amgx_backend
+
+            cache = gmg_backend.make_cache(self)
+            fb = cache["fallback"]
+            if fb in {"amgx", "jaxamg"} and resolve_amgx_backend(fb) == "jaxamg":
+                cache["fallback_cache"] = mc["jaxamg_solve_cache"]
+            else:
+                cache["fallback_cache"] = mc["step_solve_cache"]
+            mc["gmg_cache"] = cache
+        return cache
 
     def _body_force_cache_ready(self):
         """Whether all fields/quadratures needed by body assembly are current.
@@ -770,13 +871,31 @@ class AbstractField:
         return bc_mask, bc_values
 
     def _scale_dirichlet_bc_values(self, scale):
-        """Rebuild bc_values_f32 with Dirichlet values scaled by `scale`."""
-        scaled = self._bc_values_full * scale  # torch * scalar, stays on GPU
-        _scalar = getattr(self.dtype, "_wp_scalar_type_", self.dtype)
-        _torch_dtype = torch.float64 if _scalar == wp.float64 else torch.float32
-        self.bc_values_f32 = wp.from_torch(
-            scaled.to(dtype=_torch_dtype).contiguous(), dtype=self.dtype
-        )
+        """Write the Dirichlet values scaled by `scale` into bc_values_f32.
+
+        In place, by one kernel on Warp's stream: the array built with the
+        mesh is reused for every load and time step instead of being
+        allocated again by each step().
+        """
+        from .newton_kernels import scale_bc_values
+
+        full = self._bc_values_full
+        out = self.bc_values_f32
+        key = (full.data_ptr(), out.ptr, out.shape[0])
+        views = getattr(self, "_bc_scale_views", None)
+        if views is None or views[0] != key:
+            _scalar = getattr(self.dtype, "_wp_scalar_type_", self.dtype)
+            full_flat = wp.from_torch(full.reshape(-1), dtype=wp.float64)
+            out_flat = wp.array(
+                ptr=out.ptr,
+                dtype=_scalar,
+                shape=(out.shape[0] * self.dim,),
+                device=out.device,
+                copy=False,
+            )
+            views = (key, full_flat, out_flat)
+            self._bc_scale_views = views
+        scale_bc_values(views[1], float(scale), views[2], self.device)
 
     def _build_affine_constraint_gpu_data(self):
         """Convert affine_constraints list to GPU arrays and select kernels.
@@ -902,8 +1021,25 @@ class AbstractField:
         """
         return self.e
 
+    @_prof.timed("newton_solve")
     def step(self, tape=None):
         """Perform one Newton-Raphson solve at the current self.current_load_scale.
+
+        See ``_newton_step`` for the solve.  The per-iteration log lines are
+        printed as they come but reach the log file in one write per step
+        (``utils.FieldLog``), also when the step raises.
+        """
+        try:
+            return self._newton_step(tape)
+        finally:
+            _flush = getattr(self.log, "flush", None)
+            if _flush is not None:
+                _ptok = _prof.start("newton_log")
+                _flush()
+                _prof.stop(_ptok)
+
+    def _newton_step(self, tape=None):
+        """The Newton loop of ``step()``.
 
         Can be called standalone after initialization. Updates tracking variables
         (residual_history, newton_iterations, etc.) cumulatively.
@@ -917,9 +1053,20 @@ class AbstractField:
         Raises RuntimeError if Newton solver does not converge.
         """
         mc = self._mesh_cache
+        _ptok_setup = _prof.start("step_setup")
+        if "step_solve_cache" not in mc:
+            # A mesh cache built before these keys existed (or by hand).
+            mc["step_solve_cache"] = {}
+            mc["tangent_tmp_store"] = fem.TemporaryStore()
+        # Once-per-step requests that a fresh per-step dict used to drop:
+        # pyamgx rebuilds its hierarchy on a step's first solve ("amgx_fresh"
+        # absent), and a JAX-AMG rebuild request raised by a slow solve here
+        # applies within the step only.
+        mc["step_solve_cache"].pop("amgx_fresh", None)
+        mc["step_solve_cache"].pop("jaxamg_force_rebuild", None)
         self._step_cache = {
-            "solve_cache": {},
-            "tangent_tmp_store": fem.TemporaryStore(),
+            "solve_cache": mc["step_solve_cache"],
+            "tangent_tmp_store": mc["tangent_tmp_store"],
         }
         sc = self._step_cache
         n_nodes = self.space.node_count()
@@ -949,7 +1096,11 @@ class AbstractField:
         )
         if mc["has_cond"]:
             self._enforce_affine_constraints(self.bc_values_f32)
+        _prof.stop(_ptok_setup)
 
+        # Per-iteration lines: printed now, written to the log file with the
+        # rest of the step's lines (one file write per step, not per line).
+        _log_iter = getattr(self.log, "defer", self.log)
         _ew_prev_residual_norm = None
         _ew_prev_eta = None
         # apply_step() evaluates the residual at the accepted updated state.
@@ -957,9 +1108,28 @@ class AbstractField:
         # the identical residual again at the top of the loop.
         _cached_residual = None
 
-        for iteration in range(self.params.max_iter):
+        self.newton_stopped_early = False
+        # Set when the step ends at the residual's precision floor
+        # (_newton_at_precision_floor) instead of at relative_tol.
+        self.newton_stalled_at_floor = False
+        _floor_hist0 = len(self.relative_residual_history)
+        # Hybrid tangent (C9): a redo repeats the current iteration with the
+        # Gauss-Newton tangent after the exact one was rejected
+        # (_hybrid_tangent_rejected); it re-evaluates the residual at the same
+        # u but records, logs and tests nothing twice.
+        self.newton_tangent_redos = 0
+        _redo_gauss_newton = False
+        _cg_atol_last = None
+        iteration = 0
+        while iteration < self.params.max_iter:
+            # Feedback for the hooks below: the Newton iteration within this
+            # load step, and whether this pass is the converged (tape) pass,
+            # which assembles K for the adjoint but solves nothing.
+            self.newton_iteration = iteration
+            self.newton_converged_pass = False
             # Hook for per-iteration pre-processing (e.g., Nitsche beta recompute)
-            self._pre_newton_iteration(iteration)
+            if not _redo_gauss_newton:
+                self._pre_newton_iteration(iteration)
             # Enforce constraints before residual evaluation
             if mc["has_cond"]:
                 self._enforce_affine_constraints(self.bc_values_f32)
@@ -1007,12 +1177,15 @@ class AbstractField:
                 )
 
             abs_tol = self.params.get("absolute_tol", 1e-8)
-            self.log(
-                f"  scale={self.current_load_scale:.4f} Iter {iteration}: "
-                f"||R|| = {residual_norm:.3e}, rel = {relative_residual:.3e}"
-            )
-            self.residual_history.append(residual_norm)
-            self.relative_residual_history.append(relative_residual)
+            if not _redo_gauss_newton:
+                _ptok = _prof.start("newton_log")
+                _log_iter(
+                    f"  scale={self.current_load_scale:.4f} Iter {iteration}: "
+                    f"||R|| = {residual_norm:.3e}, rel = {relative_residual:.3e}"
+                )
+                _prof.stop(_ptok)
+                self.residual_history.append(residual_norm)
+                self.relative_residual_history.append(relative_residual)
 
             if math.isnan(residual_norm):
                 raise RuntimeError(
@@ -1020,10 +1193,39 @@ class AbstractField:
                     f"(load scale {self.current_load_scale:.4f}). "
                 )
 
-            if iteration > 0 and (
+            converged_now = (not _redo_gauss_newton) and iteration > 0 and (
                 residual_norm < abs_tol or relative_residual < self.params.relative_tol
+            )
+            if not converged_now and not _redo_gauss_newton and self._newton_stop_early(
+                iteration, residual_norm, relative_residual
             ):
+                # Accept the current iterate as the step's answer.  The residual
+                # just recorded is the one after the last update, so the final
+                # residual below is that one; with a tape, the adjoint pass
+                # follows as for a converged step.
+                self.newton_stopped_early = True
+                converged_now = True
+            if not converged_now and not _redo_gauss_newton and self._newton_at_precision_floor(
+                self.relative_residual_history[_floor_hist0:], R
+            ):
+                # relative_tol lies below what the residual's precision
+                # resolves: accept the iterate (as converged) with a warning
+                # instead of iterating to max_iter and raising.
+                self.newton_stalled_at_floor = True
+                converged_now = True
+                self.log(
+                    f"WARNING: Newton stalled at the precision floor at iteration "
+                    f"{iteration} (load scale {self.current_load_scale:.4f}): the "
+                    f"relative residual {relative_residual:.3e} has not decreased for "
+                    f"{self._PRECISION_FLOOR_WINDOW} iterations near the rounding floor "
+                    f"of the {_residual_precision_name(R)} residual (below sqrt(eps)), "
+                    f"so relative_tol={self.params.relative_tol:.1e} is out of reach.  "
+                    f"Accepting this iterate; use_mixed_precision=True gives a float64 "
+                    f"residual."
+                )
+            if converged_now:
                 step_converged = True
+                self.newton_converged_pass = True
                 self.newton_iterations += iteration + 1
                 self.final_residual = residual_norm
                 self.final_relative_residual = relative_residual
@@ -1051,7 +1253,10 @@ class AbstractField:
                     R = R_tape
                 # Falls through to K/matvec assembly (for adjoint); solve is skipped.
 
-            if not step_converged:
+            if _redo_gauss_newton:
+                # Same residual, same Krylov tolerance as the rejected attempt.
+                cg_atol = _cg_atol_last
+            elif not step_converged:
                 # Eisenstat-Walker adaptive CG tolerance.
                 # Active for wp_cg paths (matrix-free and native assembled).
                 # AMGX backends use their own fixed, backend-specific tolerance.
@@ -1086,11 +1291,29 @@ class AbstractField:
                         ),
                     )
                     cg_atol = eta * residual_norm
-                    self.log(f"  EW: eta = {eta:.3e}, atol = {cg_atol:.3e}")
+                    _ptok = _prof.start("newton_log")
+                    _log_iter(f"  EW: eta = {eta:.3e}, atol = {cg_atol:.3e}")
+                    _prof.stop(_ptok)
                 else:
                     cg_atol = None
             else:
                 cg_atol = None
+            _cg_atol_last = cg_atol
+
+            # Hybrid Nitsche tangent (C9), the one place the choice is made:
+            # Gauss-Newton (no d2P term, SPD) on each load step's first update
+            # and on a redo, the exact Hessian otherwise -- always on the
+            # converged (tape) pass, whose K the adjoint reuses.  Read by
+            # NitscheNeoHookean._add_to_tangent; core/nitsche_energy.md has
+            # the evidence and why the exact tangent alone fails.
+            self._tangent_skip_d2P = (not step_converged) and (
+                iteration == 0 or _redo_gauss_newton
+            )
+            _can_redo = (
+                not self._tangent_skip_d2P
+                and mc["solver_type"] == "cg"
+                and self._hybrid_nitsche_tangent()
+            )
 
             if mc["solver_type"] == "matrix_free_cg":
                 tangent_int = self._tangent_integrand
@@ -1202,6 +1425,7 @@ class AbstractField:
                             dim=self.dim,
                             mv_routine=matvec,
                             _cache=sc["solve_cache"],
+                            x0=self._masked_initial_guess(iteration),
                         )
                     except Exception as e:
                         self.log(
@@ -1220,6 +1444,9 @@ class AbstractField:
                     "accumulate_dtype": self._tangent_accumulate_dtype(),
                     "output_dtype": self._tangent_accumulate_dtype(),
                     "quadrature": self._default_quadrature(),
+                    # Keep exact-zero blocks: the scatter mapping into
+                    # K_extended assumes K's pattern never changes on a mesh.
+                    "bsr_options": {"prune_numerical_zeros": False},
                 }
 
                 # Build common tangent integrate kwargs with extra values
@@ -1242,7 +1469,17 @@ class AbstractField:
                 )
                 _tangent_common.update(self._extra_integrate_kwargs())
 
-                if (
+                _ptok = _prof.start("tangent_assembly")
+                # Values-only assembly (core/fast_assembly.py) for the supported
+                # Nitsche configuration: writes volume + Nitsche tangent straight
+                # into the fixed pattern, with this iteration's hybrid-tangent
+                # choice (C9).  None -> fem.integrate below.
+                from .fast_assembly import values_only_tangent
+
+                _vo_tangent = values_only_tangent(self)
+                if _vo_tangent is not None:
+                    K = _vo_tangent.assemble(self, skip_d2P=self._tangent_skip_d2P)
+                elif (
                     mc["has_cond"]
                     and mc["K_extended"] is not None
                     and mc["extended_differs"]
@@ -1297,8 +1534,11 @@ class AbstractField:
                         if mc["extended_differs"]:
                             K = mc["K_extended"]
 
+                _prof.stop(_ptok)
                 # Hook for auxiliary tangent contributions (e.g. Nitsche boundary)
-                self._add_to_tangent(K)
+                if _vo_tangent is None:
+                    self._add_to_tangent(K)
+                self._add_diagonal_tangent(K)
 
                 b = -R
 
@@ -1310,19 +1550,43 @@ class AbstractField:
                 # K and projector must share scalar type. b is float64 —
                 # project_linear_system would call bsr_mv(K, b_f64) → type mismatch
                 # if K is float32. Split into matrix projection and manual RHS masking.
+                _ptok = _prof.start("projection")
                 fem.normalize_dirichlet_projector(self.bd_matrix)
-                fem.project_system_matrix(K, self.bd_matrix)
+                # Same result as fem.project_system_matrix, written per block on
+                # K's fixed pattern instead of rebuilding it (core/fast_assembly.py).
+                from .fast_assembly import project_system_matrix_values_only
+
+                project_system_matrix_values_only(K, self.bd_matrix, mc)
+                # The matrix actually solved (K_extended when the hanging-node
+                # pattern differs; mc["K"] then only holds the standard pattern).
+                mc["K_solved"] = K
                 wp.launch(
                     _mask_inplace,
                     dim=n_nodes,
                     inputs=[b, self.free_mask_wp],
                     device=self.device,
                 )
+                _prof.stop(_ptok)
+                if self.params.get("debug_dump_linear_system", False):
+                    from .debug_dump import dump_linear_system
+
+                    dump_linear_system(self, K, b, iteration, tape_pass=step_converged)
+
+                if mc["cg_backend"] == "gmg" and not step_converged:
+                    # New tangent values for the multigrid hierarchy.  The tape
+                    # pass defers this to the adjoint solve (if one happens).
+                    from . import gmg_backend
+
+                    _ptok = _prof.start("gmg_update")
+                    gmg_backend.update(self._gmg_cache(), K)
+                    _prof.stop(_ptok)
 
                 if not step_converged:
                     try:
                         solve_cache = sc["solve_cache"]
-                        if mc["cg_backend"] in {"amgx", "jaxamg"}:
+                        if mc["cg_backend"] == "gmg":
+                            solve_cache = self._gmg_cache()
+                        elif mc["cg_backend"] in {"amgx", "jaxamg"}:
                             from .jax_amg_solver import resolve_amgx_backend
 
                             if resolve_amgx_backend(mc["cg_backend"]) == "jaxamg":
@@ -1344,8 +1608,16 @@ class AbstractField:
                                 "scale_system_to_unit_diagonal", False
                             ),
                             jaxamg_max_iters=self.params.get("jaxamg_max_iters", None),
+                            x0=self._masked_initial_guess(iteration),
                         )
                     except Exception as e:
+                        if _can_redo:
+                            _redo_gauss_newton = True
+                            _cached_residual = None
+                            self._hybrid_tangent_rejected(
+                                iteration, f"linear solve failed: {e}", _log_iter
+                            )
+                            continue
                         self.log(
                             f"ERROR: Linear solver failed at iteration {iteration}: {e}"
                         )
@@ -1383,10 +1655,30 @@ class AbstractField:
                         )
 
                 else:
+                    # The converged pass assembles with the exact tangent
+                    # (_tangent_skip_d2P is False there), so the adjoint
+                    # solves with dR/du and the gradient is exact.
                     _adj_K = K  # defined in solver branch above
+                    # GMG keeps its hierarchy in the per-mesh cache, not in the
+                    # per-step solve cache: hand it to the adjoint explicitly,
+                    # with the tape pass's values loaded on first use.
+                    _adj_cache = solve_cache
+                    _adj_gmg = None
+                    if mc["cg_backend"] == "gmg":
+                        _adj_gmg = self._gmg_cache()
+                        _adj_cache = _adj_gmg
+                        _adj_gmg["adjoint_values_of"] = None
 
                     def _adjoint_solve(b):
                         self.log(f"Solving adjoint system")
+                        if _adj_gmg is not None and (
+                            _adj_gmg.get("adjoint_values_of") is None
+                            or _adj_gmg.get("values_of") != _adj_gmg["adjoint_values_of"]
+                        ):
+                            from . import gmg_backend
+
+                            gmg_backend.update(_adj_gmg, _adj_K)
+                            _adj_gmg["adjoint_values_of"] = _adj_gmg.get("values_of")
                         return solve_linear_system(
                             _adj_K,
                             b,
@@ -1394,7 +1686,7 @@ class AbstractField:
                             device=device,
                             dim=dim,
                             cg_backend=mc["cg_backend"],
-                            _cache=solve_cache,
+                            _cache=_adj_cache,
                             use_mixed_precision=use_mixed_precision,
                             scale_system_to_unit_diagonal=self.params.get(
                                 "scale_system_to_unit_diagonal", False
@@ -1453,6 +1745,13 @@ class AbstractField:
 
             mc["scalar_buf"].zero_()
             if not check_finite(du, n_nodes, self.device, result_buf=mc["scalar_buf"]):
+                if _can_redo:
+                    _redo_gauss_newton = True
+                    _cached_residual = None
+                    self._hybrid_tangent_rejected(
+                        iteration, "linear solve gave NaN/Inf", _log_iter
+                    )
+                    continue
                 self.log(
                     f"ERROR: Linear solver produced NaN/Inf at iteration {iteration}"
                 )
@@ -1488,10 +1787,32 @@ class AbstractField:
             # Cast solver dtype → float32 for field update (stays on GPU)
             wp.utils.array_cast(in_array=du, out_array=mc["du_update"])
 
+            # Negative curvature of the exact tangent.  Neither backend reports
+            # it: JAX-AMG/AMGX PCG returns only a status and Warp's CG only an
+            # iteration count and residual.  The test used instead is the
+            # descent condition -R.du > 0 (b = -R on the free DOFs), one dot
+            # product: K_GN is SPD, so its update always passes, and an update
+            # that fails it proves K^-1 is not positive on R, i.e. K is
+            # indefinite there.  A failed solve, a NaN update or a line search
+            # that cannot reduce its merit (below) also count as rejection.
+            if _can_redo and self._residual_is_energy_gradient():
+                from .newton_kernels import masked_dot
+
+                if not masked_dot(
+                    b, mc["du_update"], self.free_mask_wp, self.device,
+                    result_buf=mc["scalar_buf"],
+                ) > 0.0:
+                    _redo_gauss_newton = True
+                    _cached_residual = None
+                    self._hybrid_tangent_rejected(
+                        iteration, "not a descent direction (negative curvature)",
+                        _log_iter,
+                    )
+                    continue
+
             debug_fn = self.log if self.params.get("debug_line_search", False) else None
 
-            def apply_step(alpha_trial):
-                nonlocal _cached_residual
+            def move_step(alpha_trial):
                 fem.linalg.array_axpy(
                     x=mc["du_update"],
                     y=self.u.dof_values,
@@ -1499,6 +1820,13 @@ class AbstractField:
                 )
                 if mc["has_cond"]:
                     self._enforce_affine_constraints(self.bc_values_f32)
+
+            def apply_step(alpha_trial):
+                move_step(alpha_trial)
+                return evaluate_step()
+
+            def evaluate_step():
+                nonlocal _cached_residual
                 R_trial = self._evaluate_residual(
                     mc["domain"],
                     mc["test"],
@@ -1542,36 +1870,44 @@ class AbstractField:
                 if mc["has_cond"]:
                     self._enforce_affine_constraints(self.bc_values_f32)
 
-            line_search_enabled = bool(self.params.get("line_search_enabled", True))
-            if line_search_enabled:
-                (
-                    accepted,
-                    residual_after_step,
-                    relative_after_step,
-                    alpha_used,
-                ) = backtracking_line_search(
-                    residual_norm,
-                    relative_residual,
-                    abs_tol,
-                    self.params,
-                    apply_step,
-                    revert_step,
-                    _step_residual_norm_0,
+            (
+                accepted,
+                residual_after_step,
+                relative_after_step,
+                alpha_used,
+            ) = self._line_search(
+                NewtonLineSearch(
+                    residual_norm=residual_norm,
+                    relative_residual=relative_residual,
+                    abs_tol=abs_tol,
+                    residual_norm_0=_step_residual_norm_0,
+                    R=R,
+                    du=mc["du_update"],
+                    apply=apply_step,
+                    revert=revert_step,
+                    move=move_step,
+                    evaluate=evaluate_step,
                     debug_log=debug_fn,
                 )
-
-                if not accepted:
-                    raise RuntimeError(
-                        "Line search failed to reduce residual; Newton step rejected."
+            )
+            if not accepted:
+                if _can_redo:
+                    # The line search left u where the iteration started.
+                    _redo_gauss_newton = True
+                    _cached_residual = None
+                    self._hybrid_tangent_rejected(
+                        iteration, "line search failed", _log_iter
                     )
-
-                residual_norm = residual_after_step
-                relative_residual = relative_after_step
-            else:
-                alpha_used = 1.0
-                residual_norm, relative_residual = apply_step(alpha_used)
+                    continue
+                raise RuntimeError(
+                    "Line search failed to reduce residual; Newton step rejected."
+                )
+            residual_norm = residual_after_step
+            relative_residual = relative_after_step
 
             self.line_search_alphas.append(float(alpha_used))
+            _redo_gauss_newton = False
+            iteration += 1
 
         if not step_converged:
             raise RuntimeError(
@@ -1579,21 +1915,33 @@ class AbstractField:
                 f"Final residual: {residual_norm:.3e}"
             )
 
-        self._last_K = mc["K"]
+        _k_solved = mc.get("K_solved")
+        self._last_K = mc["K"] if _k_solved is None else _k_solved
 
-        # Snapshot mutable GPU arrays immediately after Newton convergence.
-        # At this point the GPU has no pending work beyond the forward solve;
-        # tape.backward() hasn't been called yet.  Each .numpy() call here is a
-        # ~1 ms device-to-host copy, vs ~730 ms if deferred to save() where they
-        # would sync the entire constraint backward pass (tape replay of hundreds
-        # of Helmholtz CG kernel launches).
-        self._u_snapshot_np = self.u.dof_values.numpy().copy()
-        self._e_snapshot_np = self.e.dof_values.numpy().copy()
-        _pre = getattr(self, "_current_preprocessed_e", None)
-        if _pre is not None and _pre is not self.e:
-            self._pre_snapshot_np = _pre.dof_values.numpy().copy()
+        # Snapshot mutable GPU arrays immediately after Newton convergence,
+        # for a save() that follows a tape.backward().  At this point the GPU
+        # has no pending work beyond the forward solve; each .numpy() call
+        # here is a ~1 ms device-to-host copy, vs ~730 ms if deferred to
+        # save() where they would sync the entire constraint backward pass
+        # (tape replay of hundreds of Helmholtz CG kernel launches).  Without
+        # a tape no backward pass sits between this step and a save(), whose
+        # own .numpy() then waits for nothing, so the copies (three host
+        # transfers per step, each a device synchronisation) are skipped.
+        _ptok = _prof.start("step_snapshot")
+        if tape is not None:
+            self._u_snapshot_np = self.u.dof_values.numpy().copy()
+            self._e_snapshot_np = self.e.dof_values.numpy().copy()
+            _pre = getattr(self, "_current_preprocessed_e", None)
+            if _pre is not None and _pre is not self.e:
+                self._pre_snapshot_np = _pre.dof_values.numpy().copy()
+            else:
+                self._pre_snapshot_np = None
         else:
+            # Drop any older snapshot: save() must not show a previous state.
+            self._u_snapshot_np = None
+            self._e_snapshot_np = None
             self._pre_snapshot_np = None
+        _prof.stop(_ptok)
 
     def forward(self, tape=None, on_load_step=None):
         """Solve nonlinear elasticity problem using Newton-Raphson with load stepping.
@@ -1640,7 +1988,8 @@ class AbstractField:
             self.current_load_scale = 1.0
 
         mc = self._mesh_cache
-        self._last_K = mc["K"]
+        _k_solved = mc.get("K_solved")
+        self._last_K = mc["K"] if _k_solved is None else _k_solved
         return
 
     def _normalized_scalar(self, value, name):
@@ -2228,6 +2577,7 @@ class AbstractField:
         )
         self.log(f"Saved numpy: displacement_t{time}.npy")
 
+    @_prof.timed("residual")
     def _evaluate_residual(
         self,
         domain,
@@ -2274,7 +2624,19 @@ class AbstractField:
         if _quadrature is not None:
             _integrate_kwargs["quadrature"] = _quadrature
         _integrate_kwargs.update(self._extra_integrate_kwargs())
-        if tape is not None:
+        # Values-only residual (core/fast_assembly.py, stage C8b): the volume
+        # and Nitsche terms in one deterministic pass for supported
+        # configurations; None -> fem.integrate below and in
+        # _add_to_residual.  A tape pass always takes fem.integrate, whose
+        # kernels the adjoint differentiates.
+        _vo_residual = None
+        if tape is None:
+            from .fast_assembly import values_only_residual
+
+            _vo_residual = values_only_residual(self)
+        if _vo_residual is not None:
+            R = _vo_residual.assemble(self)
+        elif tape is not None:
             R = wp.zeros(
                 self.space.node_count(),
                 dtype=vecd_type,
@@ -2319,8 +2681,11 @@ class AbstractField:
                     x=R_body, y=R, alpha=-self.current_load_scale
                 )
 
-        # Hook for additional residual contributions (e.g. Nitsche boundary terms)
-        self._add_to_residual(R, tape=tape)
+        # Hook for additional residual contributions (e.g. Nitsche boundary
+        # terms); the values-only residual already holds them.
+        if _vo_residual is None:
+            self._add_to_residual(R, tape=tape)
+        self._add_nodal_residual(R)
 
         return R
 
@@ -2625,6 +2990,17 @@ class AbstractField:
         """
         pass
 
+    def _add_nodal_residual(self, R):
+        """Hook: add per-node residual terms (e.g. a lumped-mass inertia) in-place.
+
+        Called last in ``_evaluate_residual``, after either residual assembly
+        (values-only, or ``fem.integrate`` plus ``_add_to_residual``) and the
+        external loads.  Overriding it, unlike ``_add_to_residual``, keeps the
+        values-only residual (core/fast_assembly.py); it is the residual
+        counterpart of ``_add_diagonal_tangent``.
+        """
+        pass
+
     def _add_to_tangent(self, K):
         """Hook: add extra contributions to the tangent BSR matrix in-place.
 
@@ -2633,12 +3009,152 @@ class AbstractField:
         """
         pass
 
+    def _add_diagonal_tangent(self, K):
+        """Hook: add diagonal-block tangent terms (e.g. a lumped mass) in-place.
+
+        Called after either tangent assembly (values-only, or ``fem.integrate``
+        plus ``_add_to_tangent``), before condensation.  Overriding it, unlike
+        ``_add_to_tangent``, keeps the values-only tangent (core/fast_assembly.py).
+        """
+        pass
+
     def _pre_newton_iteration(self, iteration):
         """Hook called at the start of each Newton iteration in step().
 
         Override for per-iteration pre-processing (e.g. Nitsche beta recompute).
+        ``self.newton_iteration`` (the same index) and
+        ``self.newton_converged_pass`` are readable from every hook that
+        step() calls during the iteration.
         """
         pass
+
+    def _hybrid_nitsche_tangent(self):
+        """Whether ``_add_to_tangent`` has a Gauss-Newton variant (C9).
+
+        True for fields whose tangent drops a gap-weighted term on request
+        (``NitscheNeoHookean``, through ``_tangent_skip_d2P``); step() then
+        redoes an iteration whose exact tangent was rejected.
+        """
+        return False
+
+    def _residual_is_energy_gradient(self):
+        """Whether R is the gradient of an energy, so -R.du > 0 means descent."""
+        return False
+
+    def _hybrid_tangent_rejected(self, iteration, reason, log_fn):
+        """Book-keep one redo of a Newton iteration with the Gauss-Newton tangent."""
+        self.newton_tangent_redos += 1
+        log_fn(
+            f"  Newton iteration {iteration}: exact tangent rejected ({reason}); "
+            f"redoing it with the Gauss-Newton tangent"
+        )
+
+    # Precision-floor stall (batch-2 fix 2): at least this many Newton
+    # iterations in a row without lowering the step's best relative residual
+    # by 10 %, with that best below sqrt(machine epsilon) of the residual.
+    _PRECISION_FLOOR_WINDOW = 3
+
+    def _newton_at_precision_floor(self, rel_history, R):
+        """True when the load step's residual stalls at its rounding floor.
+
+        ``rel_history`` holds the step's relative residuals, the current one
+        last.  Stalled means: the last ``_PRECISION_FLOOR_WINDOW`` values never
+        went below 0.9 times the best value before them, and that best is
+        below ``sqrt(eps)`` of the residual's precision (3.5e-4 in float32,
+        1.5e-8 in float64).  Newton converges quadratically there, so one more
+        exact step would reach rounding; iterations that cannot lower the
+        residual then only show it (the f32 sphere at relative_tol=1e-8 sat
+        at 3e-6 to 5e-5 while every later step was rejected or useless).  A
+        slow but real decrease (by 10 % per window) is never called a stall.
+        """
+        k = self._PRECISION_FLOOR_WINDOW
+        if len(rel_history) <= k:
+            return False
+        best_before = min(rel_history[:-k])
+        eps = 1.1920929e-07 if _residual_precision_name(R) == "float32" else 2.220446e-16
+        if not best_before < math.sqrt(eps):
+            return False
+        return min(rel_history[-k:]) >= 0.9 * best_before
+
+    def _newton_stop_early(self, iteration, residual_norm, relative_residual):
+        """Hook: end the load step now and accept the current iterate.
+
+        Called once per Newton iteration that has not converged, after the
+        residual of the current iterate (the one after the last update) is
+        recorded and before any tangent is assembled.  Returning True ends
+        the step as if it had converged: the bookkeeping (``final_residual``,
+        ``newton_iterations``) is the converged step's, the tape pass follows
+        when a tape is given, and ``self.newton_stopped_early`` is set.  A
+        Newton budget, for example, returns ``iteration >= budget``.
+        """
+        return False
+
+    def _linear_solve_initial_guess(self, iteration):
+        """Hook: initial guess for this iteration's linear solve, or None (zero).
+
+        Returns an array like the update ``du`` (the field's vector dtype, one
+        entry per node) in the solver's unknowns: its values on Dirichlet DOFs
+        and hanging-node slaves are ignored (step() masks them to zero, which
+        is where the solution of the projected, condensed system lies).  The
+        guess changes only where the Krylov solve starts, not the system.  The
+        native and matrix-free CG paths stop on an absolute tolerance, so a
+        good guess saves iterations there.  JAX-AMG (AMGX PCG with
+        ``RELATIVE_INI``) stops on the residual relative to the *initial* one,
+        ``||b - K x0||``, so a good guess tightens its target in absolute
+        terms instead: a more accurate update at about the same iteration
+        count.  The AMGX configuration is left as it is.
+        """
+        return None
+
+    def _masked_initial_guess(self, iteration):
+        """The hook's guess, copied and masked to the free DOFs (or None)."""
+        x0 = self._linear_solve_initial_guess(iteration)
+        if x0 is None:
+            return None
+        mc = self._mesh_cache
+        buf = mc.get("x0_buf")
+        if buf is None or buf.shape[0] != x0.shape[0] or buf.dtype != x0.dtype:
+            buf = wp.empty_like(x0)
+            mc["x0_buf"] = buf
+        wp.copy(dest=buf, src=x0)
+        wp.launch(
+            _mask_inplace,
+            dim=buf.shape[0],
+            inputs=[buf, self.free_mask_wp],
+            device=self.device,
+        )
+        return buf
+
+    def _line_search(self, ls):
+        """Hook: choose the step length along this iteration's Newton update.
+
+        *ls* is a ``NewtonLineSearch``.  ``ls.apply(alpha)`` moves u by
+        alpha*du and returns the new (residual norm, relative residual);
+        ``ls.revert(alpha)`` undoes such a move.  ``ls.move(alpha)`` moves
+        without evaluating anything and ``ls.evaluate()`` evaluates the
+        residual at the current u.  The residual evaluated last is reused by
+        the next Newton iteration, so the hook must finish with an evaluation
+        at the accepted u (``apply`` or ``evaluate``).  ``ls.R`` is the
+        condensed residual at the starting u and ``ls.du`` the full update;
+        ``ls.R`` is overwritten by the first evaluation.
+
+        Returns (accepted, residual norm, relative residual, alpha).  The
+        default is the residual backtracking of ``utils.backtracking_line_search``,
+        or the full step when ``line_search_enabled`` is False.
+        """
+        if bool(self.params.get("line_search_enabled", True)):
+            return backtracking_line_search(
+                ls.residual_norm,
+                ls.relative_residual,
+                ls.abs_tol,
+                self.params,
+                ls.apply,
+                ls.revert,
+                ls.residual_norm_0,
+                debug_log=ls.debug_log,
+            )
+        residual_norm, relative_residual = ls.apply(1.0)
+        return True, residual_norm, relative_residual, 1.0
 
     def compute_traction_dirichlet(self, type="PK1"):
         """
@@ -2701,6 +3217,14 @@ class AbstractField:
         pvd_path = self.vtu_writer.write_pvd()
         self.vtu_writer.shutdown()
         self.log(f"Simulation finalized. Open {pvd_path} in ParaView to view results.")
+        self._write_phase_timings()
+
+    def _write_phase_timings(self):
+        """Log and save the phase timer's report (``profile_phases`` only)."""
+        _timer = _prof.get_timer()
+        if _timer is not None:
+            self.log(_timer.format())
+            _timer.save(os.path.join(self.path, "phase_timings.json"))
 
     def get_displacement(self):
         """Get displacement field as numpy array (N, dim)."""
@@ -2715,6 +3239,7 @@ class OctreeField(AbstractField):
     for the base class to handle constraint enforcement.
     """
 
+    @_prof.timed("octree_mesh_state")
     def _build_mesh_state(self):
         """Build mesh from octree_mesh param, or fall back to grid."""
         octree = self.params.get("octree_mesh", None)
@@ -2731,7 +3256,14 @@ class OctreeField(AbstractField):
             hex_indices = wp.from_torch(elements_t, dtype=wp.int32)
 
             if self.use_mixed_precision:
-                nodes_f64_t = nodes_t.to(dtype=torch.float64)
+                # Exact float64 positions from the lattice keys when the mesh
+                # carries its frame; otherwise the stored positions, widened.
+                from .octree_cut import exact_node_positions
+
+                nodes_f64_t = exact_node_positions(octree)
+                if nodes_f64_t is None:
+                    nodes_f64_t = nodes_t.to(dtype=torch.float64)
+                nodes_f64_t = nodes_f64_t.to(self.device).contiguous()
                 positions_f64 = wp.from_torch(nodes_f64_t, dtype=wp.vec3d)
                 self.geo = fem.Hexmesh(
                     hex_vertex_indices=hex_indices,
@@ -2766,6 +3298,11 @@ class OctreeField(AbstractField):
                 self.affine_constraints.append(
                     (face_data[:, 0], face_data[:, 1:], 0.25)
                 )
+            _inv_mode = self.params.get("check_octree_invariants", "warn")
+            if str(_inv_mode).lower() != "off":
+                from .octree_invariants import check_field_mesh
+
+                check_field_mesh(self, edge_h, face_h, elements_t, nodes_t, _inv_mode)
 
             # Create function space and field
             self.space = fem.make_polynomial_space(
@@ -2864,142 +3401,27 @@ class OctreeField(AbstractField):
             npas.append(torch.round(span[ax] / min_sp).long().item() + 1)
         return tuple(npas)
 
-    def _interpolate_displacement(self, old_nodes, old_disp, old_elems):
-        """Interpolate displacement from an old octree mesh onto the current mesh.
+    @_prof.timed("warm_start_interp")
+    def _interpolate_displacement(self, old_mesh, old_disp):
+        """Transfer the displacement from an old octree mesh onto the current one.
 
-        Three-phase strategy optimized for octree remeshing where most nodes
-        are shared between old and new meshes:
-
-        1. **Exact match** — grid-index lookup copies displacement directly
-           for nodes present in both meshes (O(V log V), handles majority).
-        2. **Trilinear interpolation** — for remaining nodes inside old
-           elements, evaluate trilinear shape functions (only the small
-           unmatched subset).
-        3. **Nearest-neighbor extrapolation** — for nodes outside all old
-           elements, copy displacement from the nearest already-assigned node.
-
-        After all phases, applies Dirichlet BCs and hanging-node constraints.
-
-        Args:
-            old_nodes: (V_old, 3) float32 torch tensor of old node positions.
-            old_disp:  (V_old, D) torch tensor of old displacement values.
-            old_elems: (M_old, 8) torch tensor of old element connectivity.
+        ``old_mesh`` is a ``transfer.field_mesh(self)`` snapshot taken before
+        the rebuild, ``old_disp`` the ``(V_old, D)`` displacement on it.  The
+        keyed ``TransferOp`` (stage C2) copies values at shared nodes bit for
+        bit, evaluates the old finite-element field at new nodes inside the
+        old mesh (exact for refinement), copies the nearest assigned node to
+        nodes outside it (today's rule), and ties hanging nodes.  It replaced
+        a position match and a dense (V_rem x M_old) element-box test.
+        Dirichlet BCs and hanging constraints are then re-applied.
         """
-        new_nodes = self._prev_octree_nodes  # set by _build_mesh_state
-        device = new_nodes.device
-        V_new = len(new_nodes)
-        D = old_disp.shape[1]
-        new_u = torch.zeros(V_new, D, device=device, dtype=old_disp.dtype)
+        from .transfer import transfer_to_field
 
-        # ---- Phase 1: exact grid-index matching ----
-        # Compute minimum grid spacing across both meshes (handles depth changes)
-        dx = torch.zeros(3, device=device)
-        for ax in range(3):
-            spacings = []
-            for ns in (old_nodes, new_nodes):
-                ux = torch.unique(ns[:, ax])
-                if len(ux) >= 2:
-                    spacings.append((ux[1:] - ux[:-1]).min())
-            dx[ax] = min(spacings) if spacings else 1.0
-        origin = torch.minimum(old_nodes.min(dim=0).values, new_nodes.min(dim=0).values)
-
-        old_gi = torch.round((old_nodes - origin) / dx).long()
-        new_gi = torch.round((new_nodes - origin) / dx).long()
-
-        # Flatten to scalar keys for searchsorted matching
-        all_gi = torch.cat([old_gi, new_gi], dim=0)
-        npa_max = all_gi.max(dim=0).values + 1
-        stride = torch.tensor(
-            [npa_max[1] * npa_max[2], npa_max[2], 1], device=device, dtype=torch.long
-        )
-        old_keys = (old_gi * stride).sum(dim=1)
-        new_keys = (new_gi * stride).sum(dim=1)
-
-        old_keys_sorted, old_sort_idx = old_keys.sort()
-        positions = torch.searchsorted(old_keys_sorted, new_keys)
-        positions_clamped = positions.clamp(max=len(old_keys_sorted) - 1)
-        matched = (positions < len(old_keys_sorted)) & (
-            old_keys_sorted[positions_clamped] == new_keys
-        )
-        matched_old_idx = old_sort_idx[positions_clamped]
-        new_u[matched] = old_disp[matched_old_idx[matched]]
-
-        n_matched = int(matched.sum())
-        remaining = ~matched
-        remaining_idx = torch.where(remaining)[0]
-
-        # ---- Phase 2: trilinear interpolation for nodes inside old elements ----
-        n_interp = 0
-        n_extrap = 0
-        if len(remaining_idx) > 0:
-            rem_nodes = new_nodes[remaining_idx]
-
-            # Element bounding boxes from old mesh
-            elem_pos = old_nodes[old_elems.long()]  # (M, 8, 3)
-            elem_lo = elem_pos.min(dim=1).values  # (M, 3)
-            elem_hi = elem_pos.max(dim=1).values  # (M, 3)
-            elem_size = elem_hi - elem_lo  # (M, 3)
-
-            tol = elem_size.min().item() * 1e-6
-            inside = (
-                (rem_nodes.unsqueeze(1) >= elem_lo.unsqueeze(0) - tol)
-                & (rem_nodes.unsqueeze(1) <= elem_hi.unsqueeze(0) + tol)
-            ).all(
-                dim=2
-            )  # (V_rem, M)
-            has_elem = inside.any(dim=1)
-            elem_idx = inside.float().argmax(dim=1)
-
-            # Interpolate for nodes inside an old element
-            inside_mask = has_elem
-            inside_idx = remaining_idx[inside_mask]
-            if len(inside_idx) > 0:
-                ie = elem_idx[inside_mask]
-                local = (new_nodes[inside_idx] - elem_lo[ie]) / elem_size[ie].clamp(
-                    min=1e-12
-                )
-                local.clamp_(0.0, 1.0)
-                xi, eta, zeta = local[:, 0], local[:, 1], local[:, 2]
-
-                N = torch.stack(
-                    [
-                        (1 - xi) * (1 - eta) * (1 - zeta),
-                        xi * (1 - eta) * (1 - zeta),
-                        xi * eta * (1 - zeta),
-                        (1 - xi) * eta * (1 - zeta),
-                        (1 - xi) * (1 - eta) * zeta,
-                        xi * (1 - eta) * zeta,
-                        xi * eta * zeta,
-                        (1 - xi) * eta * zeta,
-                    ],
-                    dim=1,
-                )  # (V_inside, 8)
-
-                corner_disp = old_disp[old_elems[ie].long()]  # (V_inside, 8, D)
-                new_u[inside_idx] = (N.unsqueeze(-1) * corner_disp).sum(dim=1)
-                n_interp = len(inside_idx)
-
-            # ---- Phase 3: nearest-neighbor extrapolation for remaining ----
-            outside_mask = ~has_elem
-            outside_idx = remaining_idx[outside_mask]
-            if len(outside_idx) > 0:
-                assigned_idx = (
-                    torch.cat([torch.where(matched)[0], inside_idx])
-                    if len(inside_idx) > 0
-                    else torch.where(matched)[0]
-                )
-                dists = torch.cdist(
-                    new_nodes[outside_idx].float(),
-                    new_nodes[assigned_idx].float(),
-                )
-                nearest = dists.argmin(dim=1)
-                new_u[outside_idx] = new_u[assigned_idx[nearest]]
-                n_extrap = len(outside_idx)
-
-        self.log(
-            f"  Displacement warm-start: {n_matched} matched, "
-            f"{n_interp} interpolated, {n_extrap} extrapolated"
-        )
+        try:
+            new_u, op = transfer_to_field(self, old_mesh, old_disp)
+        except ValueError as exc:  # meshes that are not on one octree lattice
+            self.log(f"  Displacement warm-start skipped: {exc}")
+            return
+        self.log(f"  Displacement warm-start: {op.summary()}")
 
         # Write to warp field and apply constraints.  ``new_u`` is a scratch
         # buffer assembled from indexed copies and is non-leaf; detach so
@@ -3050,16 +3472,16 @@ class OctreeField(AbstractField):
 
         # Capture old state before rebuild (for interpolation)
         old_state = None
-        old_nodes = getattr(self, "_prev_octree_nodes", None)
-        old_elems = getattr(self, "_prev_octree_elements", None)
         if (
             interpolate
-            and old_nodes is not None
-            and old_elems is not None
+            and getattr(self, "_prev_octree_nodes", None) is not None
+            and getattr(self, "_prev_octree_elements", None) is not None
             and hasattr(self, "u")
         ):
+            from .transfer import field_mesh
+
             old_disp = wp.to_torch(self.u.dof_values).clone()  # (V_old, 3) f32
-            old_state = (old_nodes, old_disp, old_elems)
+            old_state = (field_mesh(self), old_disp)
 
         octree_mesh = {
             "nodes": nodes_t,

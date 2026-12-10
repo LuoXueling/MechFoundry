@@ -40,7 +40,7 @@ params = dotdict(
     # debug_dump_iteration=None,
     linear_solver="cg",  # "cg", "matrix_free_cg", or "autodiff_matrix_free_cg"
     ew_enabled=False,
-    cg_backend_assembled="amgx",
+    cg_backend_assembled="gmg",  # octree GMG (AMGX automatically on grid meshes and 2-D); or "amgx", "jaxamg", "pyamgx", "native"
     # ========== Material Properties ==========
     E=10.0,  # Young's modulus
     nu=0.3,  # Poisson's ratio

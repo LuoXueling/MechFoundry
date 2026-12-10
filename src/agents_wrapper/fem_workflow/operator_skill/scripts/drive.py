@@ -19160,15 +19160,17 @@ def material_simplification(session: Path, plan: dict[str, Any] | None = None) -
 # The settings a stalled solve's own message names ("-- try ..."), tried before the case is called
 # impossible (runs gave up on a stall without them), with the values solver_settings.md
 # gives.  scale_system_to_unit_diagonal is left out: in logged sessions it raised the residual and
-# rescued none, so it is the ladder's last rung only (last_resort_due).  One retry that sets a named
-# one is not counted.
+# rescued none, so it is the ladder's last rung only (last_resort_due).  beta_max_over_e is left
+# out too: caps of 200 and 500 E made PCG diverge on the bunny at depth 8 and 1000 E did not help
+# (Probe D), and 500 raised a thin-member stall from 6.9e-3 to 2.0 (known_issues.md #1).  One retry
+# that sets a named one is not counted.
 SOLVER_REMEDY = "solver_remedy.json"
-ERROR_REMEDIES = {"beta_max_over_e": 500, "use_mixed_precision": True}
+ERROR_REMEDIES = {"use_mixed_precision": True}
 
 
 def error_remedies(session: Path, plan: dict[str, Any], error: str | None) -> dict[str, Any]:
-    """The settings the failed solve's message names that the plan has not set (beta_max_over_e for
-    a uniform material only), once per session: {setting: value}."""
+    """The settings the failed solve's message names that the plan has not set, once per session:
+    {setting: value}."""
     text = str(error or "")
     if " -- try " not in text:
         return {}
@@ -19176,12 +19178,7 @@ def error_remedies(session: Path, plan: dict[str, Any], error: str | None) -> di
         return {}
     told = text.split(" -- try ", 1)[1]
     settings = plan.get("settings") or {}
-    try:
-        uniform = applied_materials(session, plan)[0] == "uniform"
-    except Exception:
-        uniform = str((plan.get("material") or {}).get("mode") or "uniform") == "uniform"
-    return {k: v for k, v in ERROR_REMEDIES.items()
-            if k in told and not settings.get(k) and (k != "beta_max_over_e" or uniform)}
+    return {k: v for k, v in ERROR_REMEDIES.items() if k in told and not settings.get(k)}
 
 
 def _plan_but(session: Path, plan: dict[str, Any], named: list[str]) -> str:
@@ -19402,9 +19399,8 @@ def _scaled_load(value: Any, scale: float) -> Any:
 
 
 # The ladder's last rung (solver_settings.md §2): scale_system_to_unit_diagonal, one attempt, named
-# only once the rungs above it are spent -- the fallback backend, the triage, mixed precision and the
-# β cap (or a ladder change taken in its place: a part material, or members too thin for it) -- and a
-# solve attempt remains.  Last because in a logged session it raised the residual (known_issues.md
+# only once the rungs above it are spent -- the fallback backend, the triage, mixed precision and one
+# ladder change (or a β cap an older plan set, or a part material) -- and a solve attempt remains.  Last because in a logged session it raised the residual (known_issues.md
 # #1); a result stands on Newton's own unscaled residual, and the report says it ran scaled.
 UNIT_DIAGONAL = "unit_diagonal.json"      # {"ladder": failures read at the ladder, "offered": bool}
 

@@ -547,8 +547,10 @@ class MaterialParameters(BaseModel):
 BC_FIX_METHODS: tuple[str, ...] = ("zip", "mask")
 # The settings card's linear-solver choices, first the default, and the label
 # each is shown with.  run_forward maps them to the solver's cg_backend_assembled.
-LINEAR_SOLVERS: tuple[str, ...] = ("jaxamg", "pyamgx")
-LINEAR_SOLVER_LABELS: dict[str, str] = {"jaxamg": "JAX-AMG (default)", "pyamgx": "pyamgx"}
+LINEAR_SOLVERS: tuple[str, ...] = ("gmg", "jaxamg", "pyamgx")
+LINEAR_SOLVER_LABELS: dict[str, str] = {
+    "gmg": "Geometric multigrid (default)", "jaxamg": "JAX-AMG", "pyamgx": "pyamgx",
+}
 
 
 # The marker optimization_failure_advice() puts in a message, so a caller that
@@ -688,13 +690,15 @@ class ShapeOptSettings(BaseModel):
     # elements otherwise drive beta thousands of times above E, and the condition
     # number follows.  None leaves it uncapped.
     beta_max_over_e: float | None = Field(default=None, gt=0)
-    # The assembled system's AMG backend.  "jaxamg" is the solve this workflow
-    # has always run (cg_backend_assembled="amgx": JAX-AMG, or pyamgx only when
-    # JAX-AMG cannot be imported), so settings stored without the key keep it.
-    # "pyamgx" runs the same AMGX AMG but keeps its last iterate whatever AMGX
-    # reports, so Newton's residual check is what validates the solve; it helps
-    # an ill-conditioned case where JAX-AMG raises at Newton iteration 0.
-    linear_solver: Literal["jaxamg", "pyamgx"] = "jaxamg"
+    # The assembled system's backend.  "gmg" (the default since stage C5c) is
+    # the octree geometric multigrid; it falls back to JAX-AMG on its own if a
+    # solve fails, and settings stored without the key run it.  "jaxamg" is
+    # the AMGX solve this workflow ran before (cg_backend_assembled="amgx":
+    # JAX-AMG, or pyamgx only when JAX-AMG cannot be imported).  "pyamgx" runs
+    # the same AMGX AMG but keeps its last iterate whatever AMGX reports, so
+    # Newton's residual check is what validates the solve; it helps an
+    # ill-conditioned case where JAX-AMG raises at Newton iteration 0.
+    linear_solver: Literal["gmg", "jaxamg", "pyamgx"] = "gmg"
     # How BC patches survive a design update.  "mask" freezes the SDF on the
     # BC region; "zip" (the exact iteration-0 patch stitched back every remesh)
     # is the alternative.  The solver core's "graft" (snap BC vertices to the
