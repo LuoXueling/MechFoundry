@@ -857,6 +857,7 @@ def build_case(args) -> list[str]:
     proposal = BCProposal.model_validate_json(args.bc_json.read_text(encoding="utf-8"))
     material = MaterialParameters.model_validate_json(args.material_json.read_text(encoding="utf-8"))
     settings = ShapeOptSettings.model_validate_json(args.settings_json.read_text(encoding="utf-8"))
+    _require_tangent_f64_allowed(settings)
     transform = json.loads(args.transform_json.read_text(encoding="utf-8"))
     if int(transform["octree_depth"]) != args.octree_depth:
         raise ValueError("case octree depth must match the geometry transform")
@@ -1418,6 +1419,15 @@ def assembled_backend(linear_solver: str) -> str:
 _JAXAMG_NATIVE = ("jaxamg._ext", "jaxamg._amgx", "jaxamg._ext._amgx")
 
 
+def _require_tangent_f64_allowed(settings) -> None:
+    """Refuse a float64 tangent outside its recovery step (models.tangent_f64_problem)."""
+    from src.agents_wrapper.fem_workflow.models import tangent_f64_problem
+
+    problem = tangent_f64_problem(settings)
+    if problem:
+        raise ValueError(problem)
+
+
 def _require_fresh_amgx(backend: str) -> None:
     """Refuse a pyamgx solve in a process whose AMGX JAX-AMG already started."""
     if backend == "pyamgx" and any(name in sys.modules for name in _JAXAMG_NATIVE):
@@ -1458,6 +1468,7 @@ def run_forward(args) -> list[str]:
     mesh = _mesh(Path(case["surface"]))
     material = MaterialParameters.model_validate(case["material"])
     settings = ShapeOptSettings.model_validate(case["shape_opt"])
+    _require_tangent_f64_allowed(settings)
     if material.mode in FIELD_MODES and settings.run_mode != "forward":
         raise ValueError("spatial material fields currently support forward solves only")
     loads = case.get("loads") or {
@@ -1566,7 +1577,8 @@ def run_forward(args) -> list[str]:
         "dirichlet_bcs_dict": dirichlet, "neumann_bcs_dict": neumann,
         "phase_field_epsilon": phase_field_epsilon,
         "sharp_volumetric": False,
-        "tangent_f64": False,
+        # float32 unless the operator runner's recovery step set it (_require_tangent_f64_allowed).
+        "tangent_f64": settings.tangent_f64,
         "use_mixed_precision": settings.use_mixed_precision,
         # Gradient descent is the only optimizer this workflow drives; the
         # solver default is MMA, so pin it.
@@ -1622,6 +1634,8 @@ def run_forward(args) -> list[str]:
         f"max_optimize_iters={int(problem.params.max_optimize_iters)}, "
         f"output_per_optimize_step={int(problem.params.output_per_optimize_step)}, "
         f"volume_as_is={bool(problem.params.volume_as_is)}"
+        # Only when on, so a float32 tangent's line reads as it always did.
+        + (", tangent_f64=True" if settings.tangent_f64 else "")
     )
     scaled = bool(settings.scale_system_to_unit_diagonal)
     if settings.run_mode == "shape_optimization":

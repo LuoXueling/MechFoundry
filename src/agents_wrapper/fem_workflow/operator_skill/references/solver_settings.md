@@ -20,6 +20,7 @@ keeps the rest (the driver's `notes` name them). The card also shows
 | `phase_field_epsilon_factor` | 0.5 | diffuse-boundary width ε = f·h | leave it; 1.0 smooths slivers at a cost in accuracy |
 | `line_search_enabled` | false | Armijo backtracking in Newton | when Newton oscillates or diverges (rel > 1) under large loads |
 | `scale_system_to_unit_diagonal` | false | Jacobi-scales the linear system; the reported ‖b − Kx‖/‖b‖ is then the scaled system's | §2's last rung only (it once raised the residual); failed with it on earlier: remove it first |
+| `tangent_f64` | false | the tangent in float64 | only when a failed solve's `next` offers it (§2) |
 | `beta_max_over_e` | null | caps the Nitsche penalty β at this multiple of E (with `parts` or `vomp` not applied) | never: 200–500 made PCG diverge, 1000 did nothing (depth 8) |
 | `sdf_bc_fix_method` | `mask` | how BC patches survive optimization remeshes: the SDF is frozen there (faces may drift slightly) | keep it; `zip` (iteration-0 patch stitched back) needs clean BC patches (§4) |
 | `gd_lr` | 0.01 | the gradient step on the SDF (units of length²) | **calibrate for every optimization** (§4) |
@@ -48,8 +49,10 @@ linear solver (GMG, AMG fallback; others via `solve-backend`), neo-Hookean mater
 - **‖b − Kx‖/‖b‖ of 1 or more on the unscaled system** is a singular or nearly singular system: no
   setting below helps; the stop's `next` names the change in the supports, components or parts.
 - **Linear solver fails** (`JAX-AMG solve failed … NOT_CONVERGED after 1000 iterations
-  (||b - Kx||/||b||=…)`, under 1): SKILL.md's order (procedure step 3): `solve-backend` first
-  (the runner runs it); then a triage cause the stop's `next` names; then, comparing
+  (||b - Kx||/||b||=…)`, under 1): SKILL.md's order (procedure step 3): if the log shows GMG
+  found the float32 tangent indefinite, `tangent_f64: true` first (forward only; `next` offers it,
+  once, uncounted); `solve-backend` (the runner runs it); then a triage cause the stop's
+  `next` names; then, comparing
   ‖b − Kx‖/‖b‖:
   1. `use_mixed_precision: true`, if the run was float32;
   2. last resort, with a solve left (`next` names it): `scale_system_to_unit_diagonal: true`,

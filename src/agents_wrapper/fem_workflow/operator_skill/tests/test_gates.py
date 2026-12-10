@@ -938,7 +938,7 @@ def test_the_judgement_form_names_every_problem_at_once():
 # ---------------------------------------------------------------------- other --
 
 SKILL = SCRIPTS.parent
-TEXT_BUDGET = 158_374          # the skill's text after the Part 1 solver update (783512c); was 157_338 at fd61387
+TEXT_BUDGET = 158_736          # +362 for the tangent_f64 rung; 158_374 after the Part 1 solver update (783512c)
 
 
 def test_skill_text_within_budget():

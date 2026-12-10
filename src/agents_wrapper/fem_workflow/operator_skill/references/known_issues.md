@@ -29,8 +29,8 @@ that touched the run.
 
 **10. GMG falls back to AMGX on nearly singular tangents** (weak supports): a float32 tangent
 GMG finds indefinite goes to JAX-AMG, which may fail; the runner's pyamgx then converges in some
-runs and not others. A float64 tangent (`tangent_f64`, no workflow setting) can make it converge
-on GMG. A tangent still indefinite in float64 converges via AMGX.
+runs and not others. A float64 tangent can make it converge on GMG: the stop's `next` offers
+`tangent_f64` (solver_settings.md §2). A tangent still indefinite in float64 converges via AMGX.
 
 ## LLM stages
 

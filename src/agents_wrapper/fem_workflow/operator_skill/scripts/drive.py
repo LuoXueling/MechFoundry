@@ -191,7 +191,7 @@ def prepare_answer(card: dict[str, Any], workflow: dict[str, Any], answer: Any,
     """
     from src.agents_wrapper.fem_workflow.models import (
         FIELD_MODES, GeometryGenerationSettings, PartMaterial, SegmentationSettings,
-        ShapeOptSettings, UNIT_SYSTEMS,
+        ShapeOptSettings, UNIT_SYSTEMS, tangent_f64_problem,
     )
     from src.agents_wrapper.fem_workflow.graph import needs_cad_revision, _implausible_part
 
@@ -579,6 +579,9 @@ def prepare_answer(card: dict[str, Any], workflow: dict[str, Any], answer: Any,
                                 "the VRAM of depth 7")
             if parsed.remesh_init_octree_depth > parsed.remesh_octree_depth:
                 errors.append("remesh_init_octree_depth cannot exceed remesh_octree_depth")
+            problem = tangent_f64_problem(parsed)
+            if problem:
+                errors.append(problem)
         prepared.gpu, prepared.workers = True, ["solver"]
     return prepared
 
@@ -1815,6 +1818,12 @@ def cmd_answer(args) -> None:
                 "no card is waiting" + (f"; pending step {state['next']}: use `retry`"
                                         if state["next"] else "; the session is complete"))})
             return
+        if card.get("kind") == "shape_opt_settings":
+            answer, problem = tangent_f64_answer(session, answer, card)
+            if problem:
+                emit({"ok": False, "session_id": args.session_id, "kind": card.get("kind"),
+                      "error": problem, "hint": "nothing was sent"})
+                return
         # Linted as the workflow will read it -- merged over the card, as the
         # workflow does for every field an answer leaves out -- even when the
         # answer is sent as given.
@@ -6036,14 +6045,18 @@ def plan_settings(plan: dict[str, Any]) -> dict[str, Any]:
     """
     from src.agents_wrapper.fem_workflow.models import ShapeOptSettings
     known = ShapeOptSettings.model_fields
-    settings = {k: v for k, v in (plan.get("settings") or {}).items() if k in known}
+    # tangent_f64_evidence is the runner's to add (tangent_f64_answer), never the plan's
+    settings = {k: v for k, v in (plan.get("settings") or {}).items()
+                if k in known and k != "tangent_f64_evidence"}
     if "sdf_bc_fix_method" in settings:
         settings["sdf_bc_fix_method"] = ShapeOptSettings.retire_graft(settings["sdf_bc_fix_method"])
     return {**ShapeOptSettings().model_dump(mode="json"), "use_mixed_precision": True, **settings}
 
 
 def _settings_changed(plan_settings: dict[str, Any], defaults: dict[str, Any]) -> list[str]:
-    return sorted(k for k, v in plan_settings.items() if defaults.get(k) != v)
+    # the evidence follows tangent_f64 (tangent_f64_answer): not a change of its own
+    return sorted(k for k, v in plan_settings.items()
+                  if k != "tangent_f64_evidence" and defaults.get(k) != v)
 
 
 # A segmentation that ran out of GPU memory fails the same way when sent again unchanged: one run
@@ -18611,6 +18624,11 @@ def cmd_run(args) -> None:
                 # The extents, leaf size, thickness and sections all change with
                 # the scale: the geometry stop shows them again.
                 stop, rescaled = "geometry", False
+            if kind == "shape_opt_settings":
+                answer, problem = tangent_f64_answer(session, answer)
+                if problem:
+                    finish("error", error=problem)
+                    return
             prepared = prepare_answer(card, state["workflow"], answer, merge=True, force=False)
             oom = (segmentation_oom_problem(session, prepared.answer) or body_lock_problem(session, prepared.answer)
                    if kind == "bc_input" else None)
@@ -18651,7 +18669,8 @@ def cmd_run(args) -> None:
                 charged = charge_attempt(session, stage, attempt_identity(stage, prepared.answer, plan))
                 counts.clear()
                 counts.update(charged["counts"])
-                if stage == "solve" and charged["counted"] and remedy_retry(session, plan):
+                if stage == "solve" and charged["counted"] and (
+                        remedy_retry(session, plan) or remedy_retry(session, plan, TANGENT_F64)):
                     # the one retry with a setting the solver's own message named: not counted
                     refund_attempt(session, stage, attempt_identity(stage, prepared.answer, plan))
                     counts.clear()
@@ -18779,7 +18798,8 @@ def cmd_run(args) -> None:
                 continue        # the runner's correction of bounds on the extreme goes first
             if (stop == "solve" and kind == "shape_opt_settings" and isinstance(after, dict)
                     and backend_fallback(after.get("solve_error"))
-                    and not fallback_pointless(session, plan, after.get("solve_error"))):
+                    and not fallback_pointless(session, plan, after.get("solve_error"))
+                    and not tangent_f64_due(session, plan, after.get("solve_error"))):
                 # The message names its one remedy: the runner takes it (solve_fallback).  A
                 # constraint problem takes none: the stop says it at once (solve_failure_next).
                 value = solve_fallback(args, session, after["solve_error"], plan)
@@ -19191,11 +19211,12 @@ def _plan_but(session: Path, plan: dict[str, Any], named: list[str]) -> str:
     return _normalized({**plan, "settings": settings})
 
 
-def remedy_retry(session: Path, plan: dict[str, Any]) -> bool:
+def remedy_retry(session: Path, plan: dict[str, Any], record_name: str = SOLVER_REMEDY) -> bool:
     """Whether this solve is the one uncounted retry with a setting the solver's message named
-    (SOLVER_REMEDY): that setting set, and the plan otherwise the failed solve's (a
-    retry that also changed the case was once refunded); taken once, then recorded as used."""
-    path = lib.operator_dir(session) / SOLVER_REMEDY
+    (SOLVER_REMEDY; TANGENT_F64: the runner's float64-tangent rung): that setting set, and the plan
+    otherwise the failed solve's (a retry that also changed the case was once refunded); taken
+    once, then recorded as used."""
+    path = lib.operator_dir(session) / record_name
     record = lib.read_json(path, {}) or {}
     named = record.get("named") or []
     settings = plan.get("settings") or {}
@@ -19204,6 +19225,57 @@ def remedy_retry(session: Path, plan: dict[str, Any]) -> bool:
         return False
     lib.write_json(path, {**record, "used": True})
     return True
+
+
+# The float64-tangent rung (solver_settings.md §2, known_issues.md #10): offered once per session,
+# and only on evidence -- a forward GMG solve whose linear solve failed after GMG found the float32
+# tangent indefinite (models.GMG_INDEFINITE in the failed run's log).  Measured on a nearly singular
+# body at depth 8: GMG converged in 3 Newton iterations (0.85 s) with it, where the pyamgx fallback
+# converged in one run of two (29 iterations, 34 s); on a tangent indefinite in float64 too it cost
+# 29 %, so it is never set up front.  It goes before the pyamgx fallback, and its retry is not
+# counted (remedy_retry).  The plan sets plan.settings.tangent_f64; the runner adds the evidence
+# (tangent_f64_answer), without which the workflow refuses it.
+TANGENT_F64 = "tangent_f64.json"   # {"named": ["tangent_f64"], "used", "plan", "evidence", "run"}
+
+
+def tangent_f64_due(session: Path, plan: dict[str, Any], error: str | None) -> str | None:
+    """The failed run's log line in which GMG found the float32 tangent indefinite, when the
+    float64-tangent rung is due (not offered before, a forward GMG solve with a float32 tangent, a
+    linear failure under 1 on the unscaled system); else None."""
+    from src.agents_wrapper.fem_workflow.models import GMG_INDEFINITE
+    text = str(error or "")
+    if "Linear solver failed" not in text or (lib.operator_dir(session) / TANGENT_F64).exists():
+        return None
+    settings = plan_settings(plan)
+    if (settings.get("tangent_f64") or settings.get("run_mode") != "forward"
+            or settings.get("linear_solver") != "gmg"):
+        return None
+    if scaled_solve(text, session) or singular_solve(text, session=session):
+        return None
+    log = failed_solve_log(session)
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log else []
+    except OSError:
+        return None
+    found = next((m for m in map(GMG_INDEFINITE.search, lines) if m), None)
+    return found.string[found.start():].strip()[:300] if found else None
+
+
+def tangent_f64_answer(session: Path, answer: Any,
+                       card: dict[str, Any] | None = None) -> tuple[Any, str | None]:
+    """The settings answer with the runner's evidence for a float64 tangent (TANGENT_F64), or the
+    refusal of a tangent_f64 the runner never offered: (answer, problem).  An answer's own
+    tangent_f64_evidence is never used."""
+    if not isinstance(answer, dict) or answer.get("action") == "finish":
+        return answer, None
+    answer = {k: v for k, v in answer.items() if k != "tangent_f64_evidence"}
+    on = answer.get("tangent_f64", ((card or {}).get("defaults") or {}).get("tangent_f64"))
+    evidence = (lib.read_json(lib.operator_dir(session) / TANGENT_F64, {}) or {}).get("evidence")
+    if on and not evidence:
+        return answer, ("plan.settings.tangent_f64 is the runner's recovery rung, not a setting to "
+                        "choose: a failed solve's next offers it only after GMG found the float32 "
+                        "tangent indefinite (solver_settings.md §2). Remove it")
+    return {**answer, "tangent_f64_evidence": evidence if on else None}, None
 
 
 def solve_failure_next(session: Path, plan: dict[str, Any], error: str | None,
@@ -19426,7 +19498,8 @@ def failure_next(session: Path, plan: dict[str, Any], error: str | None,
                  attempts_left: dict[str, Any] | None = None, fallback_failed: bool = False) -> tuple[str, str]:
     """The one change a failed solve takes next, first that applies: a singular system's supports
     and components (or the material triage), the material triage, then the solver ladder.
-    (text, branch): "scaled", "singular", "remedy", "triage", "last_resort" or "ladder"."""
+    (text, branch): "scaled", "singular", "tangent_f64", "remedy", "triage", "last_resort" or
+    "ladder"."""
     left = (attempts_left or {}).get("solve")
     tail = (f" ({left} solve attempt{'s' if left != 1 else ''} left; each graph solve and each "
             "fallback counts)" if isinstance(left, int) else "")
@@ -19462,6 +19535,18 @@ def failure_next(session: Path, plan: dict[str, Any], error: str | None,
                    "geometry's components), or a part hanging from the holds by members a few leaves "
                    f"thick given members over {SLENDER_HOLD_LEAVES:g} leaves (a section stand-in)")
                 + ", then run again. Not scale_system_to_unit_diagonal or beta_max_over_e" + tail), "singular")
+    evidence = tangent_f64_due(session, plan, error)
+    if evidence:
+        # GMG's own diagnosis: the float32 tangent is indefinite (TANGENT_F64)
+        log = failed_solve_log(session)
+        lib.write_json(lib.operator_dir(session) / TANGENT_F64, {
+            "named": ["tangent_f64"], "used": False, "plan": _plan_but(session, plan, ["tangent_f64"]),
+            "evidence": evidence, "run": log.parent.name if log else None})
+        return ((("the solve failed" + (" and the fallback did not converge either" if fallback_failed else ""))
+                 + f": its log shows GMG found the float32 tangent indefinite ({evidence}). The one change: "
+                   "plan.settings.tangent_f64: true (the tangent in float64; the runner adds the evidence), "
+                   "then run again: that one retry is not counted. If it fails too, the fallback runs "
+                   "as usual" + tail), "tangent_f64")
     named = error_remedies(session, plan, error)
     if named:
         # what the solver's own message names, before any triage cause or the case is called impossible
