@@ -16,9 +16,11 @@ from integer node keys and Morton codes, never from position comparisons:
    slaves are folded into their masters, so the row sees only the old free
    values and gives the same result from either side of a coarse/fine face.
 3. **Fill** new nodes outside the old mesh (old holes, regions trimmed before)
-   with the row of the nearest assigned node (today's rule).  A neighbour
-   average over the new mesh's elements was tried and dropped: it was not
-   reliably better as a warm start (on two growing-domain cases in
+   with the row of the nearest assigned node (today's rule), or, with
+   ``fill="extrapolate"``, with the nearest old leaf's trilinear field
+   evaluated outside the leaf (exact for affine fields; see ``build``).  A
+   neighbour average over the new mesh's elements was tried and dropped: it
+   was not reliably better as a warm start (on two growing-domain cases in
    a local warm-start check its first Newton
    residual was 1.2% lower and 40% higher than the nearest copy's).
 4. **Constrain**: rows of the new cut's hanging slaves are replaced by the
@@ -444,6 +446,7 @@ class TransferOp:
         new: OctreeCut,
         constrain: bool = True,
         fold_old_slaves: bool = True,
+        fill: str = "nearest",
     ) -> "TransferOp":
         """Build the operator from two cuts on one lattice frame.
 
@@ -454,7 +457,28 @@ class TransferOp:
                 so the result satisfies the new hanging constraints.
             fold_old_slaves: move interpolation weights on old slaves onto
                 their masters.
+            fill: rule for new nodes outside the old mesh (step 3).
+                ``"nearest"`` (default): copy the nearest assigned node's
+                row.  Rows stay convex, so the result keeps the old range.
+                ``"extrapolate"``: evaluate the nearest old leaf's trilinear
+                field at the node, outside the leaf (rows sum to one but are
+                not convex).  It reproduces any affine field, so a rigid
+                motion or a uniform strain carries over exactly, where a copy
+                shifts the node by the field's change over the gap.  Use it
+                for the state of a moving body (AdaptiveBody re-cuts, I4: a
+                copy of a spinning sphere's u inverted elements).  Keep
+                ``"nearest"`` for warm starts of a solve on a grown domain
+                and for bounded fields: when the domain grows by a leaf or
+                more across a free surface, the old solution's boundary layer
+                does not continue into the new region, and extrapolating it
+                gave larger warm-start errors and up to 3 more Newton
+                iterations (a local warm-start check); on the
+                shape-optimization goldens, where growth is mostly under a
+                leaf, the two give the same Newton counts (P1x change
+                report).
         """
+        if fill not in ("nearest", "extrapolate"):
+            raise ValueError(f"fill must be 'nearest' or 'extrapolate', got {fill!r}")
         if not _frames_compatible(old, new):
             raise ValueError(
                 "TransferOp: the cuts are on different lattice frames; build them "
@@ -498,10 +522,29 @@ class TransferOp:
                 groups.append(_coalesced_group(r, c, w, V_old))
                 assigned[um[hit]] = True
 
-        # 3. fill nodes outside the old mesh with the nearest assigned row
+        # 3. fill nodes outside the old mesh: nearest assigned row, or the
+        #    nearest old leaf's field extrapolated
         n_near = 0
         if not bool(assigned.all()):
-            groups, assigned, n_near = _nearest_fill(new, groups, new2old, assigned, V_old)
+            if fill == "extrapolate":
+                ua = torch.nonzero(~assigned).squeeze(1)
+                uu = _lattice_of(old, new.node_ijk[ua], new.depth)
+                e = nearest_leaves(old, uu)
+                ok = e >= 0
+                if bool(ok.any()):
+                    ua, uu, e = ua[ok], uu[ok], e[ok]
+                    lv = old.elem_level[e].long()
+                    sc = (torch.ones_like(lv) << (old.depth - lv)).to(torch.float64).unsqueeze(1)
+                    anchor = (morton_decode(old.elem_code[e]) << (old.depth - lv).unsqueeze(1)).to(torch.float64)
+                    r, c, w = _trilinear_triplets(old, ua, e, (uu - anchor) / sc)
+                    if fold_old_slaves:
+                        r, c, w = _fold_slaves(r, c, w, _slave_table(old))
+                    groups.append(_coalesced_group(r, c, w, V_old))
+                    assigned[ua] = True
+                    n_near = int(ua.numel())
+            if not bool(assigned.all()):
+                groups, assigned, n_more = _nearest_fill(new, groups, new2old, assigned, V_old)
+                n_near += n_more
         n_unassigned = int((~assigned).sum())
 
         # 4. new hanging constraints

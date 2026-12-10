@@ -434,6 +434,71 @@ def test_nearest_fill_matches_todays_nearest_copy():
         assert (pos[match] - pos[i]).norm(dim=1).min() <= dmin + 1e-12
 
 
+def _holed_cut(radius=0.18):
+    """A with a ball-shaped hole (the old mesh of the hole tests)."""
+    A = make_cut("A")
+    d, _ = trimmed_dict(A, ball_keep(A, (0.3, 0.5, 0.5), radius, inside=False))
+    return OctreeCut.from_octree_dict(d, frame=FRAME)
+
+
+def test_fill_rule_is_checked():
+    with pytest.raises(ValueError):
+        TransferOp.build(make_cut("A"), make_cut("B"), fill="copy")
+
+
+def test_extrapolating_fill_is_exact_for_affine_fields():
+    """fill="extrapolate": nodes in the hole take the nearest old leaf's trilinear field,
+    extrapolated: constants and affine fields carry over exactly everywhere,
+    the hole included, and the new hanging constraints hold."""
+    full = make_cut("B")
+    oc = _holed_cut()
+    op = TransferOp.build(oc, full, fill="extrapolate")
+    assert op.counts["unassigned"] == 0
+    assert op.counts["nearest"] > 0  # the fill count
+    assert op_rows_are_affine(op)  # rows sum to one (they are not convex)
+    y1 = op.apply(torch.full((oc.n_nodes, 2), 3.25, dtype=torch.float64))
+    assert (y1 - 3.25).abs().max().item() < 1e-13
+    ya = op.apply(affine(oc.positions("f64")))
+    want = affine(full.positions("f64"))
+    assert (ya - want).abs().max().item() < 1e-12
+    assert tie_residual(full, op.apply(constrained_random(oc, k=1))) < 1e-12
+
+
+_CORNERS = ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))
+
+
+def test_extrapolating_fill_uses_the_nearest_leaf():
+    """fill="extrapolate", no constraints, each hole node's value is the trilinear field of
+    its nearest old leaf, evaluated at the node (reference coordinates
+    outside [0, 1]); inside the old domain the old FE function is kept."""
+    from core.transfer import nearest_leaves
+
+    full = make_cut("B")
+    oc = _holed_cut()
+    x = constrained_random(oc, k=3)
+    y = TransferOp.build(oc, full, constrain=False, fill="extrapolate").apply(x)
+    pos = full.positions("f64")
+    inside = sample_inside(oc, pos)
+    assert (y[inside] - sample_points(oc, x, pos[inside])).abs().max().item() < 1e-13
+    hole = torch.nonzero(~inside).squeeze(1)
+    assert hole.numel() > 0
+    u = full.node_ijk[hole].to(torch.float64)
+    e = nearest_leaves(oc, u)
+    lo = oc.elem_anchor[e].to(torch.float64)
+    sc = oc.elem_scale[e].to(torch.float64).unsqueeze(1)
+    ref = (u - lo) / sc
+    assert bool(((ref < 0) | (ref > 1)).any(1).all())  # outside their leaf
+    off = torch.tensor(_CORNERS, dtype=torch.float64)
+    corner = lo.unsqueeze(1) + sc.unsqueeze(1) * off  # [n, 8, 3] lattice
+    # the leaf's corner values (sampled, so hanging corners are resolved)
+    cv = sample_points(oc, x, oc.frame.positions(corner.reshape(-1, 3))).reshape(-1, 8, 3)
+    w = torch.ones(hole.numel(), 8, dtype=torch.float64)
+    for a in range(3):
+        w = w * torch.where(off[:, a] > 0, ref[:, a:a + 1], 1.0 - ref[:, a:a + 1])
+    want = (w.unsqueeze(2) * cv).sum(1)
+    assert (y[hole] - want).abs().max().item() < 1e-11
+
+
 def test_keep_elem_holes_equal_compacted_holes():
     A, B = make_cut("A"), make_cut("B")
     keep = ball_keep(A, (0.3, 0.5, 0.5), 0.18, inside=False)
