@@ -1472,9 +1472,10 @@ class AbstractField:
 
                 _ptok = _prof.start("tangent_assembly")
                 # Values-only assembly (core/fast_assembly.py) for the supported
-                # Nitsche configuration: writes volume + Nitsche tangent straight
-                # into the fixed pattern, with this iteration's hybrid-tangent
-                # choice (C9).  None -> fem.integrate below.
+                # configurations (the Nitsche hex field, the plain neo-Hookean
+                # field on P1 tets): writes the tangent straight into the fixed
+                # pattern, with this iteration's hybrid-tangent choice (C9).
+                # None -> fem.integrate below.
                 from .fast_assembly import values_only_tangent
 
                 _vo_tangent = values_only_tangent(self)
@@ -2625,8 +2626,8 @@ class AbstractField:
         if _quadrature is not None:
             _integrate_kwargs["quadrature"] = _quadrature
         _integrate_kwargs.update(self._extra_integrate_kwargs())
-        # Values-only residual (core/fast_assembly.py, stage C8b): the volume
-        # and Nitsche terms in one deterministic pass for supported
+        # Values-only residual (core/fast_assembly.py, stages C8b and B1): the
+        # volume (and Nitsche) terms in one deterministic pass for supported
         # configurations; None -> fem.integrate below and in
         # _add_to_residual.  A tape pass always takes fem.integrate, whose
         # kernels the adjoint differentiates.

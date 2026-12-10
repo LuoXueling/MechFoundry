@@ -1,4 +1,4 @@
-"""Values-only tangent, residual and Dirichlet projection (stages C8, C8b).
+"""Values-only tangent, residual and Dirichlet projection (stages C8, C8b, B1).
 
 The sparse pattern of the tangent K never changes on a mesh, so it is built
 once per mesh, together with gather lists: for every block (r, c), r <= c, of
@@ -75,6 +75,23 @@ when no tape is recording; a tape pass, and every configuration
 :func:`unsupported_residual_reason` rejects, keeps ``fem.integrate``.  It
 agrees with ``fem.integrate`` to round-off (the per-point sums are grouped
 differently), not bit for bit.
+
+P1 tetrahedra (stage B1).  The plain ``NeoHookean`` field on a degree-1
+``fem.Tetmesh`` (the body-fitted ``TetNeoHookean`` of
+``experiments/bodyfitted_vs_nitsche``) takes the same route
+(:func:`p1_unsupported_reason` says when): the pattern is built once per mesh
+from the tet connectivity (10 corner pairs a <= b per element), and per
+iteration one thread per element computes grad u, F, J, F^-1 once and writes
+its 10 blocks ``vol * ddot(dP[grad N_b], grad N_a)`` (the shared
+:func:`_nh_block_func`) or its 4 corner forces ``vol * P grad N_a``; the
+gathers are the hex ones.  On a P1 tet the integrand is constant per element,
+so the element volume replaces the quadrature rule.  K and R agree with
+``fem.integrate`` to round-off: the float64 residual to ~1e-16; the float32
+tangent to float32 rounding (``fem.integrate`` accumulates it in float32, this
+path in float64 with one rounding per element block and one per matrix block).
+The external loads (the per-side traction table, body force) are assembled
+once at set-up and added by ``_evaluate_residual`` after either path.  P2 tets
+and every other configuration fall back to ``fem.integrate``.
 
 This module is imported lazily from ``step()`` and ``_evaluate_residual``.
 Its kernels are generated on first use and live in their own modules.
@@ -167,6 +184,46 @@ def _qp_struct(cd):
     return _QP_STRUCTS[cd]
 
 
+_NH_BLOCK_FUNCS = {}
+
+
+def _nh_block_func(cd):
+    """The neo-Hookean tangent block, shared by the hex (Nitsche) and P1 tet kernels.
+
+    ``nh_block(F, F^-T, mu J^(-2/3), ln J, I1/3, kappa, x, y)`` is
+    sum_{J,L} x_J (dP_iJ / dF_kL) y_L for the production neo-Hookean P
+    (``neoHookean.py`` ``tangent``):
+
+        mu J^(-2/3) [-2/3 (A x) (x) (F^-T y) + (x.y) I - 2/3 (F^-T x) (x) (F y)
+                     + I1/3 (F^-T y) (x) (F^-T x)]
+        + kappa [(F^-T x) (x) (F^-T y) - ln J (F^-T y) (x) (F^-T x)],
+
+    with A = F - I1/3 F^-T, in the contraction type *cd*.
+    """
+    if cd in _NH_BLOCK_FUNCS:
+        return _NH_BLOCK_FUNCS[cd]
+    vec3c = wp.types.vector(length=3, dtype=cd)
+    mat33c = wp.types.matrix(shape=(3, 3), dtype=cd)
+    _m23c = cd(-2.0 / 3.0)
+
+    @wp.func
+    def nh_block(F: mat33c, FiT: mat33c, muJ23: cd, lnJ: cd, I1_3: cd, kappa: cd, x: vec3c, y: vec3c):
+        cx = FiT * x
+        cy = FiT * y
+        A = F - I1_3 * FiT
+        iso = (
+            _m23c * wp.outer(A * x, cy)
+            + wp.dot(x, y) * wp.identity(n=3, dtype=cd)
+            + _m23c * wp.outer(cx, F * y)
+            + I1_3 * wp.outer(cy, cx)
+        )
+        vol = wp.outer(cx, cy) - lnJ * wp.outer(cy, cx)
+        return muJ23 * iso + kappa * vol
+
+    _NH_BLOCK_FUNCS[cd] = nh_block
+    return nh_block
+
+
 def _tangent_kernels(sd, od):
     """Kernels for kinematics dtype *sd* and K scalar type *od*.
 
@@ -211,24 +268,11 @@ def _tangent_kernels(sd, od):
     def to_c3(v: vec3s):
         return vec3c(cd(v[0]), cd(v[1]), cd(v[2]))
 
+    nh_block = _nh_block_func(cd)
+
     @wp.func
     def bvol(d: QPData, kappa: cd, x: vec3c, y: vec3c):
-        # sum_{J,L} x_J (dP_iJ / dF_kL) y_L for the production neo-Hookean P:
-        # mu J^(-2/3) [-2/3 (A x) (x) (F^-T y) + (x.y) I - 2/3 (F^-T x) (x) (F y)
-        #              + I1/3 (F^-T y) (x) (F^-T x)]
-        # + kappa [(F^-T x) (x) (F^-T y) - ln J (F^-T y) (x) (F^-T x)],
-        # with A = F - I1/3 F^-T.
-        cx = d.FiT * x
-        cy = d.FiT * y
-        A = d.F - d.I1_3 * d.FiT
-        iso = (
-            _m23c * wp.outer(A * x, cy)
-            + wp.dot(x, y) * wp.identity(n=3, dtype=cd)
-            + _m23c * wp.outer(cx, d.F * y)
-            + d.I1_3 * wp.outer(cy, cx)
-        )
-        vol = wp.outer(cx, cy) - d.lnJ * wp.outer(cy, cx)
-        return d.muJ23 * iso + kappa * vol
+        return nh_block(d.F, d.FiT, d.muJ23, d.lnJ, d.I1_3, kappa, x, y)
 
     @wp.func
     def d2p_dot(d: QPData, kappa: cd, H1: mat33c, H2: mat33c, gp: vec3c, g: vec3c):
@@ -721,6 +765,156 @@ def _residual_kernels(sd, od):
     return _RESIDUAL_KERNELS[key]
 
 
+_P1_KERNELS = {}
+
+# Upper-triangular corner pairs (a <= b) of a tet, np.triu_indices(4) order.
+_P1_PAIRS = np.triu_indices(4)
+
+
+def _p1_kernels(sd, od):
+    """P1 tetrahedron kernels for kinematics dtype *sd* and K / R scalar type *od*.
+
+    On a P1 tet the shape gradients are constant, so grad u, F, P and dP/dF
+    are constant per element and the element integral is the element volume
+    times the integrand, whatever rule ``_default_quadrature`` names.  One
+    thread per element computes the kinematics once and writes its 10 tangent
+    blocks (corner pairs a <= b), or its 4 corner forces.  Precision as for
+    the hex kernels: the contraction runs in float64 whenever the kinematics
+    or K are float64, and each element block is rounded once to K's type.
+    The per-block / per-node gathers are the hex ones (they do not depend on
+    the element type).
+    """
+    key = (sd, od)
+    if key in _P1_KERNELS:
+        return _P1_KERNELS[key]
+    cd = wp.float64 if (sd == wp.float64 or od == wp.float64) else wp.float32
+    vec3s = wp.types.vector(length=3, dtype=sd)
+    mat33s = wp.types.matrix(shape=(3, 3), dtype=sd)
+    mat43s = wp.types.matrix(shape=(4, 3), dtype=sd)
+    vec3c = wp.types.vector(length=3, dtype=cd)
+    mat33c = wp.types.matrix(shape=(3, 3), dtype=cd)
+    mat33o = wp.types.matrix(shape=(3, 3), dtype=od)
+    _m23 = sd(-2.0 / 3.0)
+    _third = sd(1.0 / 3.0)
+    _sixth = sd(1.0 / 6.0)
+    _one = sd(1.0)
+    nh_block = _nh_block_func(cd)
+
+    @wp.func
+    def to_c33(m: mat33s):
+        return mat33c(
+            cd(m[0, 0]), cd(m[0, 1]), cd(m[0, 2]),
+            cd(m[1, 0]), cd(m[1, 1]), cd(m[1, 2]),
+            cd(m[2, 0]), cd(m[2, 1]), cd(m[2, 2]),
+        )
+
+    @wp.func
+    def to_c3(v: vec3s):
+        return vec3c(cd(v[0]), cd(v[1]), cd(v[2]))
+
+    @wp.func
+    def tet_gradients(pos: wp.array(dtype=vec3s), conn: wp.array2d(dtype=int), e: int):
+        # Rows: grad N_a = J^-T dN_a with Warp's P1 reference basis
+        # N_0 = 1 - x - y - z, N_1 = x, N_2 = y, N_3 = z (Tetmesh.cell_position)
+        # and J = [p1 - p0, p2 - p0, p3 - p0] (cell_deformation_gradient).
+        p0 = pos[conn[e, 0]]
+        e0 = pos[conn[e, 1]] - p0
+        e1 = pos[conn[e, 2]] - p0
+        e2 = pos[conn[e, 3]] - p0
+        Jm = mat33s(e0[0], e1[0], e2[0], e0[1], e1[1], e2[1], e0[2], e1[2], e2[2])
+        JiT = wp.transpose(wp.inverse(Jm))
+        g1 = JiT * vec3s(_one, sd(0.0), sd(0.0))
+        g2 = JiT * vec3s(sd(0.0), _one, sd(0.0))
+        g3 = JiT * vec3s(sd(0.0), sd(0.0), _one)
+        g0 = JiT * vec3s(-_one, -_one, -_one)
+        G = mat43s()
+        G[0] = g0
+        G[1] = g1
+        G[2] = g2
+        G[3] = g3
+        return G
+
+    @wp.func
+    def tet_volume(pos: wp.array(dtype=vec3s), conn: wp.array2d(dtype=int), e: int):
+        # fem.measure (|det J|) times the reference volume 1/6.
+        p0 = pos[conn[e, 0]]
+        e0 = pos[conn[e, 1]] - p0
+        e1 = pos[conn[e, 2]] - p0
+        e2 = pos[conn[e, 3]] - p0
+        Jm = mat33s(e0[0], e1[0], e2[0], e0[1], e1[1], e2[1], e0[2], e1[2], e2[2])
+        return wp.abs(wp.determinant(Jm)) * _sixth
+
+    @wp.func
+    def deformation(u: wp.array(dtype=vec3s), conn: wp.array2d(dtype=int), e: int, G: mat43s):
+        gu = mat33s()
+        for b in range(4):
+            gu += wp.outer(u[conn[e, b]], G[b])
+        return wp.identity(n=3, dtype=sd) + gu
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def p1_tangent_kernel(
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        u: wp.array(dtype=vec3s),
+        pair_a: wp.array(dtype=wp.int32),
+        pair_b: wp.array(dtype=wp.int32),
+        mu: sd,
+        kappa: cd,
+        Eb: wp.array(dtype=mat33o),
+    ):
+        # One thread per element: the tangent integrand ``ddot(dP[grad du],
+        # grad v)`` (neoHookean.py ``tangent``) for its 10 corner pairs a <= b,
+        # times the element volume; (b, a) is the transpose (major symmetry of
+        # the hyperelastic dP/dF).
+        e = wp.tid()
+        G = tet_gradients(pos, conn, e)
+        F = deformation(u, conn, e, G)
+        J = wp.determinant(F)
+        FiT = to_c33(wp.transpose(wp.inverse(F)))
+        Fc = to_c33(F)
+        muJ23 = cd(mu * wp.pow(J, _m23))
+        lnJ = cd(wp.log(J))
+        I1_3 = cd(wp.ddot(F, F) * _third)
+        w = cd(tet_volume(pos, conn, e))
+        for p in range(10):
+            ga = to_c3(G[pair_a[p]])
+            gb = to_c3(G[pair_b[p]])
+            blk = w * nh_block(Fc, FiT, muJ23, lnJ, I1_3, kappa, ga, gb)
+            Eb[10 * e + p] = mat33o(
+                od(blk[0, 0]), od(blk[0, 1]), od(blk[0, 2]),
+                od(blk[1, 0]), od(blk[1, 1]), od(blk[1, 2]),
+                od(blk[2, 0]), od(blk[2, 1]), od(blk[2, 2]),
+            )
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def p1_residual_kernel(
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        u: wp.array(dtype=vec3s),
+        mu: sd,
+        kappa: sd,
+        Eb: wp.array(dtype=vec3c),
+    ):
+        # One thread per element: the stress integrand ``P : grad v``
+        # (neoHookean.py ``stress``) times the element volume, per corner.
+        e = wp.tid()
+        G = tet_gradients(pos, conn, e)
+        F = deformation(u, conn, e, G)
+        J = wp.determinant(F)
+        FiT = wp.transpose(wp.inverse(F))
+        I1 = wp.ddot(F, F)
+        iso = mu * wp.pow(J, _m23)
+        P = iso * F + (kappa * wp.log(J) - iso * I1 * _third) * FiT
+        wP = tet_volume(pos, conn, e) * P
+        for a in range(4):
+            Eb[4 * e + a] = to_c3(wP * G[a])
+
+    gather_kernel = _tangent_kernels(sd, od)[4]
+    rgather_kernel = _residual_kernels(sd, od)[2]
+    _P1_KERNELS[key] = (p1_tangent_kernel, gather_kernel, p1_residual_kernel, rgather_kernel)
+    return _P1_KERNELS[key]
+
+
 _PROJECTION_KERNELS = {}
 
 
@@ -787,13 +981,15 @@ def _block_keys(K):
 def element_pattern(conn, n_nodes, block_type, device):
     """Standard tangent pattern: every (test, trial) corner pair of every element.
 
-    Built from the connectivity only, so no block can be pruned.  The values
-    are zero.  It equals the pattern ``fem.integrate`` produces over all cells
+    Built from the connectivity only (any number of corners per element: 8
+    for a hex, 4 for a P1 tet), so no block can be pruned.  The values are
+    zero.  It equals the pattern ``fem.integrate`` produces over all cells
     when no block is pruned.
     """
     conn_t = wp.to_torch(conn).to(torch.int32)
-    rows = conn_t[:, :, None].expand(-1, 8, 8).reshape(-1).contiguous()
-    cols = conn_t[:, None, :].expand(-1, 8, 8).reshape(-1).contiguous()
+    m = int(conn_t.shape[1])
+    rows = conn_t[:, :, None].expand(-1, m, m).reshape(-1).contiguous()
+    cols = conn_t[:, None, :].expand(-1, m, m).reshape(-1).contiguous()
     K = bsr_zeros(n_nodes, n_nodes, block_type, device=device)
     bsr_set_from_triplets(
         K,
@@ -811,34 +1007,38 @@ def _gather_lists(conn, K):
 
     Every (element e, test corner a, trial corner b) contributes to exactly one
     block of K, (conn[e,a], conn[e,b]).  Only blocks with row <= column are
-    assembled; the others are their transposes.  Returns int32 tensors:
+    assembled; the others are their transposes.  With m corners per element
+    (8 for a hex, 4 for a P1 tet) and P = m (m + 1) / 2 corner pairs a <= b,
+    returns int32 tensors:
 
     * ``owners``: the blocks with row <= column that some element touches;
     * ``mirror``: for each owner, the index of its transposed block;
     * ``cstart`` (nnz + 1) and ``contrib``: for block s, its element blocks
       in ``contrib[cstart[s]:cstart[s+1]]``, by element, each encoded as
-      ``2 * (36 e + pair) + transposed`` with ``pair`` the index of
-      (min(a, b), max(a, b)) in ``np.triu_indices(8)`` order.
+      ``2 * (P e + pair) + transposed`` with ``pair`` the index of
+      (min(a, b), max(a, b)) in ``np.triu_indices(m)`` order.
     """
     keys, n_active, _ = _block_keys(K)
     conn_t = wp.to_torch(conn).to(torch.int64)
+    m = int(conn_t.shape[1])
+    npair = m * (m + 1) // 2
     ncol = int(K.ncol)
-    rows = conn_t[:, :, None].expand(-1, 8, 8).reshape(-1)
-    cols = conn_t[:, None, :].expand(-1, 8, 8).reshape(-1)
+    rows = conn_t[:, :, None].expand(-1, m, m).reshape(-1)
+    cols = conn_t[:, None, :].expand(-1, m, m).reshape(-1)
     upper = rows <= cols
-    lin = torch.nonzero(upper).squeeze(1)  # 64 e + 8 a + b, ascending
+    lin = torch.nonzero(upper).squeeze(1)  # m^2 e + m a + b, ascending
     q = rows[lin] * ncol + cols[lin]
     del rows, cols, upper
-    # Element block buffer index: 36 e + pair(min(a,b), max(a,b)), times 2,
+    # Element block buffer index: P e + pair(min(a,b), max(a,b)), times 2,
     # plus 1 when a > b (the stored block is the transpose).
-    pidx = torch.full((8, 8), -1, dtype=torch.int64, device=lin.device)
-    iu = torch.triu_indices(8, 8, device=lin.device)
-    pidx[iu[0], iu[1]] = torch.arange(36, device=lin.device)
+    pidx = torch.full((m, m), -1, dtype=torch.int64, device=lin.device)
+    iu = torch.triu_indices(m, m, device=lin.device)
+    pidx[iu[0], iu[1]] = torch.arange(npair, device=lin.device)
     pidx = torch.maximum(pidx, pidx.T)
-    e = lin // 64
-    ab = lin - 64 * e
-    a_, b_ = ab // 8, ab - 8 * (ab // 8)
-    cid = 2 * (36 * e + pidx[a_, b_]) + (a_ > b_).to(torch.int64)
+    e = lin // (m * m)
+    ab = lin - (m * m) * e
+    a_, b_ = ab // m, ab - m * (ab // m)
+    cid = 2 * (npair * e + pidx[a_, b_]) + (a_ > b_).to(torch.int64)
     del e, ab, a_, b_, lin
     idx = torch.searchsorted(keys, q)
     idx.clamp_(max=max(n_active - 1, 0))
@@ -889,6 +1089,19 @@ def _check_affine_cells(geo, conn):
         raise PatternError("non-affine cells (the kernel assumes a constant Jacobian)")
 
 
+def cell_connectivity(geo):
+    """The element-to-node array of a Hexmesh (8 corners) or Tetmesh (4 vertices).
+
+    For the degree-1 spaces the values-only paths support, node a of element
+    e is this array's entry (e, a).
+    """
+    if isinstance(geo, fem.Hexmesh):
+        return geo.hex_vertex_indices
+    if isinstance(geo, fem.Tetmesh):
+        return geo.tet_vertex_indices
+    raise PatternError(f"no cell connectivity for {type(geo).__name__}")
+
+
 def _target_matrix(mc):
     if mc["has_cond"] and mc["extended_differs"] and mc["K_extended"] is not None:
         return mc["K_extended"]
@@ -930,8 +1143,9 @@ class TangentPattern:
         mc = field._mesh_cache
         t0 = time.perf_counter()
         geo = field.geo
-        conn = geo.hex_vertex_indices
-        _check_affine_cells(geo, conn)
+        conn = cell_connectivity(geo)
+        if isinstance(geo, fem.Hexmesh):
+            _check_affine_cells(geo, conn)
         if mc["K"] is None:
             od = field._tangent_accumulate_dtype()
             block_type = wp.mat33d if od == wp.float64 else wp.mat33
@@ -971,13 +1185,17 @@ class TangentPattern:
 
 
 def unsupported_reason(field):
-    """``None`` when the values-only tangent reproduces *field*'s tangent, else why not."""
+    """``None`` when the values-only tangent reproduces *field*'s tangent, else why not.
+
+    Two configurations are supported: the Nitsche hex field (below) and the
+    plain neo-Hookean field on P1 tetrahedra (:func:`p1_unsupported_reason`).
+    """
     from .abstract_field import AbstractField
     from .neoHookean import NeoHookean
     from .nitsche_field import NitscheNeoHookean
 
     if not isinstance(field, NitscheNeoHookean):
-        return f"material {type(field).__name__}"
+        return p1_unsupported_reason(field)
     cls = type(field)
     for name, owner in (
         ("_make_tangent_integrand", NeoHookean),
@@ -1017,6 +1235,74 @@ def _configuration_reason(field):
     ):
         return "Nitsche quadrature not built"
     return None
+
+
+# The plain neo-Hookean integrands the P1 paths reproduce (by qualified name, so
+# a subclass that installs other ones, e.g. TopoOpt's SIMP integrands, falls
+# back to fem.integrate).
+_P1_INTEGRANDS = (
+    ("_stress_integrand", "NeoHookean._make_stress_integrand.<locals>.stress"),
+    ("_tangent_integrand", "NeoHookean._make_tangent_integrand.<locals>.tangent"),
+)
+
+
+def p1_unsupported_reason(field):
+    """``None`` when the P1 tet paths reproduce *field*'s tangent and residual, else why not.
+
+    Supported: a ``NeoHookean`` (not Nitsche) on a degree-1 ``fem.Tetmesh``
+    in 3-D with a uniform material, whose integrands, residual and tangent
+    hooks are the base class's.  ``_default_quadrature`` may be overridden
+    (the body-fitted ``TetNeoHookean`` pins order 2) as long as it returns
+    ``None`` or a ``RegularQuadrature``: on a P1 tet grad u, F, P and dP/dF
+    are constant per element, so every rule that integrates constants gives
+    the element volume times the integrand.  ``_tangent_accumulate_dtype``
+    only sets K's scalar type and may be overridden as well.  The external
+    loads (the cached Neumann and body-force vectors) are added by
+    ``_evaluate_residual`` after either path.
+    """
+    from .abstract_field import AbstractField
+    from .neoHookean import NeoHookean
+    from .nitsche_field import NitscheNeoHookean
+
+    cls = type(field)
+    if not isinstance(field, NeoHookean) or isinstance(field, NitscheNeoHookean):
+        return f"material {cls.__name__}"
+    geo = getattr(field, "geo", None)
+    if not isinstance(geo, fem.Tetmesh):
+        return f"{cls.__name__} on {type(geo).__name__}: only P1 tetrahedra and Nitsche hexahedra"
+    if field.dim != 3 or int(field.params.get("elem_order", 1)) != 1:
+        return f"{cls.__name__}: only 3-D P1 tetrahedra (elem_order {field.params.get('elem_order', 1)})"
+    if field.space.node_count() != geo.vertex_count():
+        return f"{cls.__name__}: the space's nodes are not the mesh vertices"
+    if field._has_spatial_material:
+        return "spatial material"
+    for name, owner in (
+        ("_make_stress_integrand", NeoHookean),
+        ("_make_tangent_integrand", NeoHookean),
+        ("_evaluate_residual", AbstractField),
+        ("_add_to_residual", AbstractField),
+        ("_add_to_tangent", AbstractField),
+        ("_post_tangent_assembly", AbstractField),
+        ("_extra_integrate_values", AbstractField),
+        ("_extra_integrate_kwargs", AbstractField),
+    ):
+        if getattr(cls, name) is not getattr(owner, name):
+            return f"{cls.__name__} overrides {name}"
+    for attr, qualname in _P1_INTEGRANDS:
+        integrand = getattr(field, attr, None)
+        func = getattr(integrand, "func", None)
+        if getattr(func, "__qualname__", None) != qualname:
+            return f"{attr} is {getattr(integrand, 'name', integrand)}"
+    quadrature = field._default_quadrature()
+    if quadrature is not None and not isinstance(quadrature, fem.RegularQuadrature):
+        return f"quadrature {type(quadrature).__name__}"
+    return None
+
+
+def _is_p1(field):
+    from .nitsche_field import NitscheNeoHookean
+
+    return not isinstance(field, NitscheNeoHookean)
 
 
 def _log_once(field, msg):
@@ -1251,8 +1537,9 @@ def values_only_tangent(field):
             pat = TangentPattern.from_mesh_cache(field)
             mc["values_only_tangent"] = None
         vot = mc.get("values_only_tangent")
-        if vot is None or vot.pattern is not pat:
-            vot = ValuesOnlyTangent(field, pat)
+        cls = P1ValuesOnlyTangent if _is_p1(field) else ValuesOnlyTangent
+        if vot is None or vot.pattern is not pat or type(vot) is not cls:
+            vot = cls(field, pat)
             mc["values_only_tangent"] = vot
         vot._quadrature_state(field)
     except PatternError as exc:
@@ -1288,7 +1575,7 @@ def unsupported_residual_reason(field):
     from .nitsche_field import NitscheNeoHookean
 
     if not isinstance(field, NitscheNeoHookean):
-        return f"material {type(field).__name__}"
+        return p1_unsupported_reason(field)
     cls = type(field)
     for name, owner in (
         ("_evaluate_residual", AbstractField),
@@ -1313,6 +1600,23 @@ def unsupported_residual_reason(field):
     if getattr(field, "_nitsche_stress_B", None) is None:
         return "Nitsche body load unknown"
     return _configuration_reason(field)
+
+
+def _node_incidence(conn, n_nodes):
+    """Per node, its (element, corner) incidences sorted by element.
+
+    Returns int32 tensors ``nstart`` (n_nodes + 1) and ``inc``: node n's
+    incidences are ``inc[nstart[n]:nstart[n+1]]``, each ``m e + corner`` for
+    m corners per element, ascending (so by element index).
+    """
+    flat = wp.to_torch(conn).to(torch.int64).reshape(-1)
+    if flat.numel() and (int(flat.min()) < 0 or int(flat.max()) >= n_nodes):
+        raise PatternError("connectivity refers to nodes outside the space")
+    order = torch.argsort(flat, stable=True)  # by node, then m e + corner
+    counts = torch.bincount(flat, minlength=n_nodes)
+    nstart = torch.zeros(n_nodes + 1, dtype=torch.int64, device=flat.device)
+    nstart[1:] = torch.cumsum(counts, 0)
+    return nstart.to(torch.int32).contiguous(), order.to(torch.int32).contiguous()
 
 
 class ValuesOnlyResidual(_QuadratureTables):
@@ -1356,18 +1660,9 @@ class ValuesOnlyResidual(_QuadratureTables):
             self.sd, self.od
         )
         self.vec3o = wp.types.vector(length=3, dtype=self.od)
-        flat = wp.to_torch(conn).to(torch.int64).reshape(-1)
-        if flat.numel() and (int(flat.min()) < 0 or int(flat.max()) >= self.n_nodes):
-            raise PatternError("connectivity refers to nodes outside the space")
-        order = torch.argsort(flat, stable=True)  # by node, then 8 e + corner
-        counts = torch.bincount(flat, minlength=self.n_nodes)
-        nstart = torch.zeros(self.n_nodes + 1, dtype=torch.int64, device=flat.device)
-        nstart[1:] = torch.cumsum(counts, 0)
-        self._inc_t = order.to(torch.int32).contiguous()
-        self._nstart_t = nstart.to(torch.int32).contiguous()
+        self._nstart_t, self._inc_t = _node_incidence(conn, self.n_nodes)
         self.inc = wp.from_torch(self._inc_t, dtype=wp.int32)
         self.nstart = wp.from_torch(self._nstart_t, dtype=wp.int32)
-        del flat, order, counts, nstart
         RQPData = _rqp_struct(self.cd)
         vec3c = wp.types.vector(length=3, dtype=self.cd)
         self.qpbuf = wp.empty(self.n_elem * 8, dtype=RQPData, device=field.device)
@@ -1445,6 +1740,133 @@ class ValuesOnlyResidual(_QuadratureTables):
         return R
 
 
+class P1ValuesOnlyTangent:
+    """Values-only tangent of a plain neo-Hookean field on P1 tetrahedra.
+
+    Per iteration: ``K.values <- 0``, one thread per element writes its 10
+    corner-pair blocks (``_p1_kernels``), and the hex gather kernel sums them
+    per block of ``pattern.target`` in a fixed order (element index) and
+    mirrors the transpose.  No atomics, so K is reproducible bit for bit and
+    exactly symmetric.
+    """
+
+    def __init__(self, field, pattern):
+        self.pattern = pattern
+        self.sd = field._integrand_scalar_dtype
+        self.od = pattern.target.scalar_type
+        self.cd = wp.float64 if wp.float64 in (self.sd, self.od) else wp.float32
+        self.tangent_kernel, self.gather_kernel, _, _ = _p1_kernels(self.sd, self.od)
+        dev = field.device
+        self._pair_a = wp.array(_P1_PAIRS[0].astype(np.int32), dtype=wp.int32, device=dev)
+        self._pair_b = wp.array(_P1_PAIRS[1].astype(np.int32), dtype=wp.int32, device=dev)
+        self.Eb = wp.empty(pattern.n_elem * 10, dtype=pattern.target.values.dtype, device=dev)
+
+    def _quadrature_state(self, field):
+        """Nothing per quadrature: the P1 integrand is constant per element."""
+
+    def assemble(self, field, skip_d2P=None):
+        """Zero ``pattern.target`` and write this iteration's tangent into it.
+
+        *skip_d2P* is accepted for the call signature of the Nitsche
+        assembler; there is no d2P term here.
+        """
+        pat = self.pattern
+        K = pat.target
+        dev = field.device
+        K.values.zero_()
+        wp.launch(
+            self.tangent_kernel,
+            dim=pat.n_elem,
+            inputs=[
+                pat.conn,
+                field.geo.positions,
+                field.u.dof_values,
+                self._pair_a,
+                self._pair_b,
+                self.sd(field.mu),
+                self.cd(field.kappa),
+                self.Eb,
+            ],
+            device=dev,
+        )
+        wp.launch(
+            self.gather_kernel,
+            dim=pat.n_owners,
+            inputs=[pat.owners, pat.mirror, pat.cstart, pat.contrib, self.Eb, K.values],
+            device=dev,
+        )
+        return K
+
+
+class P1ValuesOnlyResidual:
+    """Values-only internal residual of a plain neo-Hookean field on P1 tetrahedra.
+
+    One thread per element writes ``vol P grad N_a`` for its 4 corners; the
+    hex per-node gather sums them in element order and rounds once to R's
+    type.  No atomics, so R is reproducible bit for bit.  It agrees with
+    ``fem.integrate`` to round-off (the volume is |det J| / 6 instead of the
+    sum of the rule's weights times |det J|).
+    """
+
+    def __init__(self, field):
+        geo = field.geo
+        t0 = time.perf_counter()
+        self.geo = geo
+        self.conn = cell_connectivity(geo)
+        self.n_elem = int(self.conn.shape[0])
+        self.n_nodes = int(field.space.node_count())
+        self.sd = field._integrand_scalar_dtype
+        self.od = wp.float64 if field.use_mixed_precision else wp.float32
+        self.cd = wp.float64 if wp.float64 in (self.sd, self.od) else wp.float32
+        _, _, self.residual_kernel, self.rgather_kernel = _p1_kernels(self.sd, self.od)
+        self.vec3o = wp.types.vector(length=3, dtype=self.od)
+        self._nstart_t, self._inc_t = _node_incidence(self.conn, self.n_nodes)
+        self.inc = wp.from_torch(self._inc_t, dtype=wp.int32)
+        self.nstart = wp.from_torch(self._nstart_t, dtype=wp.int32)
+        vec3c = wp.types.vector(length=3, dtype=self.cd)
+        self.Eb = wp.empty(self.n_elem * 4, dtype=vec3c, device=field.device)
+        self.setup_s = time.perf_counter() - t0
+
+    def matches(self, field):
+        return (
+            self.geo is field.geo
+            and self.conn is field.geo.tet_vertex_indices
+            and self.n_nodes == field.space.node_count()
+            and self.sd == field._integrand_scalar_dtype
+        )
+
+    def _quadrature_state(self, field):
+        """Nothing per quadrature: the P1 integrand is constant per element."""
+
+    def assemble(self, field):
+        """A new array holding the internal residual at ``field.u``, before the
+        cached Neumann and body loads (what ``fem.integrate(_stress_integrand)``
+        gives)."""
+        dev = field.device
+        sd = self.sd
+        wp.launch(
+            self.residual_kernel,
+            dim=self.n_elem,
+            inputs=[
+                self.conn,
+                field.geo.positions,
+                field.u.dof_values,
+                sd(field.mu),
+                sd(field.kappa),
+                self.Eb,
+            ],
+            device=dev,
+        )
+        R = wp.empty(self.n_nodes, dtype=self.vec3o, device=dev)
+        wp.launch(
+            self.rgather_kernel,
+            dim=self.n_nodes,
+            inputs=[self.nstart, self.inc, self.Eb, R],
+            device=dev,
+        )
+        return R
+
+
 def values_only_residual(field):
     """Return the values-only residual for *field*'s current mesh, or ``None``.
 
@@ -1462,9 +1884,10 @@ def values_only_residual(field):
         return None
     try:
         vor = mc.get("values_only_residual")
-        if vor is None or not vor.matches(field):
+        cls = P1ValuesOnlyResidual if _is_p1(field) else ValuesOnlyResidual
+        if vor is None or type(vor) is not cls or not vor.matches(field):
             mc["values_only_residual"] = None
-            vor = ValuesOnlyResidual(field)
+            vor = cls(field)
             mc["values_only_residual"] = vor
         vor._quadrature_state(field)
     except PatternError as exc:
