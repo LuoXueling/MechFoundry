@@ -1325,29 +1325,75 @@ def count_non_manifold_edges(faces_t):
     return int((counts != 2).sum().item())
 
 
+def _face_component_labels(faces_t):
+    """Connected-component label per face (faces sharing a vertex connect).
+
+    Labels are vertex roots from hook-and-compress union-find on the faces'
+    vertex graph, all tensor ops on ``faces_t``'s device: every edge hooks the
+    larger of its two roots onto the smaller, then pointer jumping flattens
+    the forest; this repeats until no edge joins two roots.  The label of a
+    component is the smallest vertex index in it.
+    """
+    f = faces_t.to(torch.int64)
+    V = int(f.max().item()) + 1
+    u = torch.cat([f[:, 0], f[:, 1]])
+    v = torch.cat([f[:, 1], f[:, 2]])
+    parent = torch.arange(V, dtype=torch.int64, device=f.device)
+    while True:
+        pu, pv = parent[u], parent[v]
+        lo, hi = torch.minimum(pu, pv), torch.maximum(pu, pv)
+        diff = lo != hi
+        if not bool(diff.any()):
+            break
+        parent.scatter_reduce_(0, hi[diff], lo[diff], reduce="amin")
+        while True:
+            grand = parent[parent]
+            if torch.equal(grand, parent):
+                break
+            parent = grand
+    return parent[f[:, 0]]
+
+
 def filter_non_watertight_components(faces_t, keep_largest=True):
     """Drop connected components whose edges aren't all shared by exactly
     two faces.  The largest CC (typically the body) is kept unconditionally
     when ``keep_largest=True`` to avoid catastrophic loss when MC produces
     a near-watertight body surface with a few sliver-edge defects.
 
+    Components connect faces through shared vertices
+    (``_connected_components_tri_faces``); of equally large ones the one
+    holding the lowest face index counts as the largest.  Components share no
+    vertex, so an edge's face count is the same within its component as in
+    the whole surface.
+
     Returns a face-index tensor (LongTensor) selecting the surviving faces.
     """
-    if faces_t.shape[0] == 0:
-        return torch.zeros(0, dtype=torch.long, device=faces_t.device)
-    ccs = _connected_components_tri_faces(faces_t)
-    if not ccs:
-        return torch.zeros(0, dtype=torch.long, device=faces_t.device)
-    biggest = max(ccs, key=len) if keep_largest else None
-    keep_ids = []
-    for cc in ccs:
-        if cc is biggest:
-            keep_ids.extend(cc)
-            continue
-        sub = faces_t[torch.tensor(cc, dtype=torch.long, device=faces_t.device)]
-        if count_non_manifold_edges(sub) == 0:
-            keep_ids.extend(cc)
-    return torch.tensor(sorted(keep_ids), dtype=torch.long, device=faces_t.device)
+    device = faces_t.device
+    F = int(faces_t.shape[0])
+    if F == 0:
+        return torch.zeros(0, dtype=torch.long, device=device)
+    f = faces_t.to(torch.int64)
+    label = _face_component_labels(f)
+    # Faces of components with an edge not shared by exactly two faces.
+    directed = torch.cat([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], dim=0)
+    undirected, _ = directed.sort(dim=1)
+    V = int(f.max().item()) + 1
+    keys = undirected[:, 0] * V + undirected[:, 1]
+    _, inv, counts = torch.unique(keys, return_inverse=True, return_counts=True)
+    face_of_edge = torch.arange(F, device=device).repeat(3)
+    bad_edge = counts[inv] != 2
+    bad = torch.zeros(V, dtype=torch.bool, device=device)
+    bad[label[face_of_edge[bad_edge]]] = True
+    keep = ~bad[label]
+    if keep_largest:
+        size = torch.bincount(label, minlength=V)
+        first = torch.full((V,), F, dtype=torch.int64, device=device)
+        first.scatter_reduce_(0, label, torch.arange(F, device=device), reduce="amin")
+        # Largest by face count, ties to the component seen first.
+        is_max = size == size.max()
+        biggest = torch.where(is_max, first, torch.full_like(first, F)).argmin()
+        keep |= label == biggest
+    return torch.nonzero(keep).squeeze(1)
 
 
 def _check_no_nested_loops(verts, loops):
