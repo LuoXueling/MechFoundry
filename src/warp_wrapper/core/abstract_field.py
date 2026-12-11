@@ -13,7 +13,9 @@ import torch
 import json
 import os
 import importlib
+import inspect
 import shutil
+import warnings
 from functools import partial
 from datetime import datetime
 import pickle
@@ -70,6 +72,86 @@ _RETIRED_PARAMS = {
     ),
 }
 _retired_params_logged = set()
+
+
+# config_override.pkl: the overrides of a run, one plain pickled dict.  Keys
+# that cannot be stored are listed under this key with the reason, never
+# dropped silently.
+CONFIG_OVERRIDE_UNSAVED_KEY = "__unsaved__"
+_CONFIG_OVERRIDE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _override_not_stored(v):
+    """Why an override value is left out by design, or ``None``.
+
+    Tensors and arrays (``octree_mesh``) would make the file huge, and a bound
+    method (a ``geometric_func`` override) would drag its object into the
+    pickle.  Dict keys count, since BC dicts are keyed by their predicates."""
+    if isinstance(v, (torch.Tensor, np.ndarray)):
+        return "array data"
+    if inspect.ismethod(v):
+        return "bound method"
+    if isinstance(v, dict):
+        items = [x for kv in v.items() for x in kv]
+    elif isinstance(v, (list, tuple, set, frozenset)):
+        items = list(v)
+    else:
+        return None
+    for x in items:
+        why = _override_not_stored(x)
+        if why is not None:
+            return why
+    return None
+
+
+def _write_config_override(path, override_params, log=None):
+    """Write ``override_params`` to ``path`` as one pickled dict.
+
+    Each key is pickled on its own, so a value that cannot be pickled (a BC
+    dict holding lambdas) costs only its own key.  Module-level functions
+    pickle by reference and are kept, so they load back.  Every key left out
+    is listed under ``CONFIG_OVERRIDE_UNSAVED_KEY`` as ``{key: reason}``;
+    unpicklable ones also raise a warning.  Returns that listing.
+    """
+    saved, unsaved, failed = {}, {}, []
+    for k, v in override_params.items():
+        why = _override_not_stored(v)
+        if why is None:
+            try:
+                blob = pickle.dumps(v)
+            except Exception as e:  # PicklingError, AttributeError, TypeError, ...
+                why = f"not picklable ({type(e).__name__}: {e})"
+                failed.append(k)
+            else:
+                if len(blob) > _CONFIG_OVERRIDE_MAX_BYTES:
+                    why = f"too large ({len(blob)} bytes pickled)"
+                else:
+                    saved[k] = v
+        if k in failed:
+            r = repr(v)
+            unsaved[k] = f"{why}; value: {r[:300]}{'...' if len(r) > 300 else ''}"
+        elif why is not None:
+            unsaved[k] = f"{why}; value: {type(v).__name__}"
+    if unsaved:
+        saved[CONFIG_OVERRIDE_UNSAVED_KEY] = unsaved
+    try:
+        with open(path, "wb") as file:
+            pickle.dump(saved, file)
+    except Exception as e:
+        msg = f"config_override.pkl could not be written: {type(e).__name__}: {e}"
+        if log is not None:
+            log(msg)
+        warnings.warn(msg, stacklevel=3)
+        return {k: "file not written" for k in override_params}
+    if unsaved:
+        msg = (f"config_override.pkl: {len(unsaved)} override(s) not saved, "
+               f"listed under '{CONFIG_OVERRIDE_UNSAVED_KEY}': "
+               + ", ".join(f"{k} ({unsaved[k].split(';')[0]})" for k in unsaved))
+        if log is not None:
+            log(msg)
+        if failed:
+            warnings.warn(msg, stacklevel=3)
+    return unsaved
 
 
 def _drop_retired_params(params, log):
@@ -174,27 +256,10 @@ class AbstractField:
         shutil.copy2(config_file_src, os.path.join(self.path, "config.py"))
 
         if override_params is not None:
-            # Strip heavy / non-pickleable entries (callables, tensors, arrays,
-            # dicts/lists containing them).  Bound-method overrides like
-            # ``geometric_func`` would otherwise drag self into the pickle and
-            # blow the file up to GBs; ``octree_mesh`` carries large tensors.
-            def _is_lightweight(v):
-                if callable(v):
-                    return False
-                if isinstance(v, (torch.Tensor, np.ndarray)):
-                    return False
-                if isinstance(v, dict):
-                    return all(_is_lightweight(x) for x in v.values())
-                if isinstance(v, (list, tuple)):
-                    return all(_is_lightweight(x) for x in v)
-                return True
-
-            slim = {k: v for k, v in override_params.items() if _is_lightweight(v)}
-            try:
-                with open(os.path.join(self.path, "config_override.pkl"), "wb") as file:
-                    pickle.dump(slim, file)
-            except Exception:
-                pass
+            _write_config_override(
+                os.path.join(self.path, "config_override.pkl"),
+                override_params, self.log,
+            )
 
         # Dimension and dtype
         self.dim = self.params.dim

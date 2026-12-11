@@ -197,6 +197,8 @@ params = dotdict(
     sdf_bc_fix_method="mask",  # BC region preservation: "mask" (freeze), "graft" (snap to init surface), or "zip" (exact patch)
     # remesh_clip_bbox: ((xlo,ylo,zlo),(xhi,yhi,zhi)) — physical bbox to clip outer octree; omit for no clip
     # remeshing_trimesh: path-A geometry dict {mesh, mesh_center, h_target[, clip_bbox]}
+    sdf_reinit_exact_band=None,  # MC reinit: exact distance only within this many finest leaves of the surface, a bounded interpolant beyond (None = exact everywhere)
+    sdf_cache_dir=None,  # Folder for the on-disk cache of the path-A SDF bootstrap (remeshing.sdf_cache_*); None = no cache
     # remeshing_geo_func: path-B geometry dict {geo_func, physical_extents or (axis_scale+geo_min+h_target)[, filter_sdf_func, clip_bbox]}
     # ----- Surface Output (Shape Optimization) -----
     output_surface_vtu=False,  # Marching-cubes surface mesh as VTU (ParaView)

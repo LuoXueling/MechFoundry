@@ -93,6 +93,29 @@ The external loads (the per-side traction table, body force) are assembled
 once at set-up and added by ``_evaluate_residual`` after either path.  P2 tets
 and every other configuration fall back to ``fem.integrate``.
 
+Ragged quadrature (refined-quadrature Nitsche mode).  With ``geometric_func``
+and ``quad_refinement_depth`` the Nitsche integrand runs on sub-cell Gauss
+points of its own: a different number per boundary element, padded to a
+common width per row and stored flat or in chunks
+(``NitscheNeoHookean._build_adaptive_quadrature_recursive``), while the
+standard quadrature keeps 8 Gauss points everywhere.  :class:`RaggedPoints`
+turns the active slots of every chunk (:class:`RaggedSegment`, from
+:func:`ragged_segments`) into a per-element CSR, built once per quadrature:
+element, reference position and weight per point, in element order.  The
+kernels evaluate N and dN at each point's own reference position
+(:func:`_q1_shape_func`), so they need no per-point tables.  Per iteration
+the 8-point qp kernel writes the volume records with an all-zero boundary mask,
+one ragged qp launch per segment writes the Nitsche records, and the element
+kernels walk the 8 Gauss points and then the element's CSR range, sharing the
+per-point functions (``qp_record``, ``point_block``, ``rqp_record``) with the
+8-point kernels; the gathers and the pattern are unchanged.  The point
+records are built for consecutive element ranges of at most
+``RAGGED_BATCH_POINTS`` points at a time (the bunny at depth 7 with two
+sub-cell levels has 33 M points), which bounds their memory and changes no
+bit: an element's points always fall in one batch.  K and R agree
+with ``fem.integrate`` to round-off, as on the 8-point layout.
+``sharp_volumetric`` and spatial materials still fall back, here as there.
+
 This module is imported lazily from ``step()`` and ``_evaluate_residual``.
 Its kernels are generated on first use and live in their own modules.
 """
@@ -147,6 +170,48 @@ def reference_tables(points):
             N[q, a] = f[0] * f[1] * f[2]
             dN[q, a] = [s[0] * f[1] * f[2], f[0] * s[1] * f[2], f[0] * f[1] * s[2]]
     return N, dN
+
+
+_Q1_FUNCS = {}
+
+
+def _q1_shape_func(t):
+    """``q1_shape(xi, a)``: corner a's Q1 reference gradient and value at *xi*.
+
+    Returned as a 4-vector ``(dN_x, dN_y, dN_z, N)`` in scalar type *t*, with
+    the same products as :func:`reference_tables` (Warp Hexmesh corner order),
+    so a float64 evaluation equals the table entry bit for bit.  The ragged
+    kernels evaluate it at each point's own reference position.
+    """
+    if t in _Q1_FUNCS:
+        return _Q1_FUNCS[t]
+    vec3t = wp.types.vector(length=3, dtype=t)
+    vec4t = wp.types.vector(length=4, dtype=t)
+    _one = t(1.0)
+
+    @wp.func
+    def q1_shape(xi: vec3t, a: int):
+        # Corner bits of _CORNERS: x = 0 1 1 0 0 1 1 0, y = 0 0 1 1 0 0 1 1,
+        # z = 0 0 0 0 1 1 1 1.
+        fx = xi[0]
+        sx = _one
+        if ((a + 1) // 2) % 2 == 0:
+            fx = _one - xi[0]
+            sx = -_one
+        fy = xi[1]
+        sy = _one
+        if (a // 2) % 2 == 0:
+            fy = _one - xi[1]
+            sy = -_one
+        fz = xi[2]
+        sz = _one
+        if a < 4:
+            fz = _one - xi[2]
+            sz = -_one
+        return vec4t(sx * fy * fz, fx * sy * fz, fx * fy * sz, fx * fy * fz)
+
+    _Q1_FUNCS[t] = q1_shape
+    return q1_shape
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +383,57 @@ def _tangent_kernels(sd, od):
         e2 = pos[conn[e, 4]] - p0
         return mat33s(e0[0], e1[0], e2[0], e0[1], e1[1], e2[1], e0[2], e1[2], e2[2])
 
+    @wp.func
+    def qp_record(
+        F: mat33s,
+        mu: sd,
+        w_vol: sd,
+        nit: int,
+        wn: sd,
+        phi: sd,
+        pr: wp.vec3,
+        beta: wp.float32,
+        gmag: wp.float32,
+        g: wp.vec3,
+        phi_floor: sd,
+        one_minus_floor: sd,
+        phi_thr: sd,
+    ):
+        # One point's record: the kinematics of F, the volume weight w_vol
+        # (plus, at an active Nitsche point (nit != 0) with correction weight
+        # wn, phi_weight wn) and the gated Nitsche data.
+        J = wp.determinant(F)
+        FiT = wp.transpose(wp.inverse(F))
+        d = QPData()
+        d.F = to_c33(F)
+        d.FiT = to_c33(FiT)
+        d.muJ23 = cd(mu * wp.pow(J, _m23))
+        d.lnJ = cd(wp.log(J))
+        d.I1_3 = cd(wp.ddot(F, F) * _third)
+        wv = w_vol
+        w_nit = _zero
+        pen = _zero
+        gp = vec3s()
+        psiD = vec3s()
+        if nit != 0:
+            wv += wn * (one_minus_floor * phi + phi_floor)
+            psiD = vec3s(sd(pr[0]), sd(pr[1]), sd(pr[2]))
+            if psiD[0] > _half or psiD[1] > _half or psiD[2] > _half:
+                if phi > phi_thr:
+                    w_nit = wn
+                    pen = sd(beta) * sd(gmag) * wn
+                    gp = vec3s(sd(g[0]), sd(g[1]), sd(g[2]))
+                else:
+                    psiD = vec3s()
+            else:
+                psiD = vec3s()
+        d.w_vol = cd(wv)
+        d.w_nit = cd(w_nit)
+        d.pen = cd(pen)
+        d.gp = to_c3(gp)
+        d.psiD = to_c3(psiD)
+        return d
+
     @wp.kernel(enable_backward=False, module="unique")
     def qp_kernel(
         conn: wp.array2d(dtype=int),
@@ -341,6 +457,9 @@ def _tangent_kernels(sd, od):
         out: wp.array(dtype=QPData),
         dmask: wp.array(dtype=wp.int32),
     ):
+        # One thread per (element, Gauss point).  With all-zero is_bnd (the
+        # ragged layout) only the volume weight is used, and the per-QP
+        # Nitsche arrays are not read.
         i = wp.tid()
         e = i // 8
         q = i - 8 * e
@@ -351,47 +470,44 @@ def _tangent_kernels(sd, od):
         for b in range(8):
             gu += wp.outer(u[conn[e, b]], JiT * dN[q, b])
         F = wp.identity(n=3, dtype=sd) + gu
-        J = wp.determinant(F)
-        FiT = wp.transpose(wp.inverse(F))
-        d = QPData()
-        d.F = to_c33(F)
-        d.FiT = to_c33(FiT)
-        d.muJ23 = cd(mu * wp.pow(J, _m23))
-        d.lnJ = cd(wp.log(J))
-        d.I1_3 = cd(wp.ddot(F, F) * _third)
-        w_vol = w_std[e, q] * detJ
-        w_nit = _zero
-        pen = _zero
-        gp = vec3s()
-        psiD = vec3s()
+        nit = int(0)
+        wn = _zero
+        phi = _zero
+        pr = wp.vec3()
+        beta = wp.float32(0.0)
+        gmag = wp.float32(0.0)
+        g = wp.vec3()
         if is_bnd[e] != 0:
             k = 8 * e + q
             if active_arr[k] != 0:
+                nit = 1
                 wn = w_cor[e, q] * detJ
                 phi = sd(phi_arr[k])
-                w_vol += wn * (one_minus_floor * phi + phi_floor)
                 pr = psiD_arr[k]
-                psiD = vec3s(sd(pr[0]), sd(pr[1]), sd(pr[2]))
-                if psiD[0] > _half or psiD[1] > _half or psiD[2] > _half:
-                    if phi > phi_thr:
-                        w_nit = wn
-                        pen = sd(beta_arr[k]) * sd(gmag_arr[k]) * wn
-                        g = gphi_arr[k]
-                        gp = vec3s(sd(g[0]), sd(g[1]), sd(g[2]))
-                    else:
-                        psiD = vec3s()
-                else:
-                    psiD = vec3s()
-        d.w_vol = cd(w_vol)
-        d.w_nit = cd(w_nit)
-        d.pen = cd(pen)
-        d.gp = to_c3(gp)
-        d.psiD = to_c3(psiD)
+                beta = beta_arr[k]
+                gmag = gmag_arr[k]
+                g = gphi_arr[k]
+        d = qp_record(
+            F, mu, w_std[e, q] * detJ, nit, wn, phi, pr, beta, gmag, g,
+            phi_floor, one_minus_floor, phi_thr,
+        )
         out[i] = d
-        if skip_d2p == 0 and w_nit != _zero:
+        if skip_d2p == 0 and d.w_nit != _zeroc:
             dmask[i] = 1
         else:
             dmask[i] = 0
+
+    @wp.func
+    def write_hessian(d: QPData, kappa: cd, g: vec3c, Hb: wp.array2d(dtype=cd), j: int):
+        # Row j of Hb: the 9x9 F-Hessian H[(i,J),(k,L)] of
+        # Phi(F) = (P(F) grad phi) . g, stored row (i,J) = 3i+J, column 3k+L.
+        # It is symmetric (a true Hessian), so 45 of the 81 entries are evaluated.
+        for r in range(9):
+            Er = unit33(r)
+            for c in range(r, 9):
+                h = d2p_dot(d, kappa, unit33(c), Er, d.gp, g)
+                Hb[j, 9 * r + c] = h
+                Hb[j, 9 * c + r] = h
 
     @wp.kernel(enable_backward=False, module="unique")
     def hessian_kernel(
@@ -404,10 +520,8 @@ def _tangent_kernels(sd, od):
         kappa: cd,
         Hb: wp.array2d(dtype=cd),
     ):
-        # Dirichlet-active band points only (skip_d2P=False): the 9x9 F-Hessian
-        # H[(i,J),(k,L)] of Phi(F) = (P(F) grad phi) . g with
-        # g = psi_D (.) (u_q - u_bar_q), stored row (i,J) = 3i+J, column 3k+L.
-        # It is symmetric (a true Hessian), so 45 of the 81 entries are evaluated.
+        # Dirichlet-active band points only (skip_d2P=False), with
+        # g = psi_D (.) (u_q - u_bar_q).
         j = wp.tid()
         i = int(qidx[j])
         e = i // 8
@@ -418,13 +532,45 @@ def _tangent_kernels(sd, od):
         ub = ubar_arr[i]
         dlt = uq - vec3s(sd(ub[0]), sd(ub[1]), sd(ub[2]))
         d = qpd[i]
-        g = wp.cw_mul(d.psiD, to_c3(dlt))
-        for r in range(9):
-            Er = unit33(r)
-            for c in range(r, 9):
-                h = d2p_dot(d, kappa, unit33(c), Er, d.gp, g)
-                Hb[j, 9 * r + c] = h
-                Hb[j, 9 * c + r] = h
+        write_hessian(d, kappa, wp.cw_mul(d.psiD, to_c3(dlt)), Hb, j)
+
+    @wp.func
+    def point_block(
+        blk: mat33c,
+        d: QPData,
+        ga: vec3c,
+        gb: vec3c,
+        Na: cd,
+        Nb: cd,
+        kappa: cd,
+        sym_sign: cd,
+        skip_d2p: int,
+        h: int,
+        Hb: wp.array2d(dtype=cd),
+    ):
+        # blk plus one point's contribution to the block of corners (a, b),
+        # with reference-to-physical gradients ga, gb and shape values Na, Nb;
+        # h is the point's row in Hb (-1: no d2P term).
+        out = blk + d.w_vol * bvol(d, kappa, ga, gb)
+        if d.w_nit != _zeroc:
+            Dp = wp.diag(d.psiD)
+            cons = Na * (Dp * bvol(d, kappa, d.gp, gb))
+            symm = Nb * wp.transpose(Dp * bvol(d, kappa, d.gp, ga))
+            out += d.w_nit * (cons + sym_sign * symm)
+            out += (d.pen * Na * Nb) * Dp
+            if skip_d2p == 0:
+                # d2P term: sum_JL H[(i,J),(k,L)] ga_J gb_L.
+                if h >= 0:
+                    hb = mat33c()
+                    for ii in range(3):
+                        for kk in range(3):
+                            acc = _zeroc
+                            for jj in range(3):
+                                for ll in range(3):
+                                    acc += Hb[h, 9 * (3 * ii + jj) + 3 * kk + ll] * ga[jj] * gb[ll]
+                            hb[ii, kk] = acc
+                    out += (d.w_nit * sym_sign) * hb
+        return out
 
     @wp.func
     def element_block(
@@ -447,31 +593,10 @@ def _tangent_kernels(sd, od):
         JiT = to_c33(wp.transpose(wp.inverse(elem_jacobian(pos, conn, e))))
         blk = mat33c()
         for q in range(8):
-            d = qpd[8 * e + q]
-            ga = JiT * dN[q, a]
-            gb = JiT * dN[q, b]
-            blk += d.w_vol * bvol(d, kappa, ga, gb)
-            if d.w_nit != _zeroc:
-                Na = Nv[q, a]
-                Nb = Nv[q, b]
-                Dp = wp.diag(d.psiD)
-                cons = Na * (Dp * bvol(d, kappa, d.gp, gb))
-                symm = Nb * wp.transpose(Dp * bvol(d, kappa, d.gp, ga))
-                blk += d.w_nit * (cons + sym_sign * symm)
-                blk += (d.pen * Na * Nb) * Dp
-                if skip_d2p == 0:
-                    # d2P term: sum_JL H[(i,J),(k,L)] ga_J gb_L.
-                    h = hidx[8 * e + q]
-                    if h >= 0:
-                        hb = mat33c()
-                        for ii in range(3):
-                            for kk in range(3):
-                                acc = _zeroc
-                                for jj in range(3):
-                                    for ll in range(3):
-                                        acc += Hb[h, 9 * (3 * ii + jj) + 3 * kk + ll] * ga[jj] * gb[ll]
-                                hb[ii, kk] = acc
-                        blk += (d.w_nit * sym_sign) * hb
+            blk = point_block(
+                blk, qpd[8 * e + q], JiT * dN[q, a], JiT * dN[q, b], Nv[q, a], Nv[q, b],
+                kappa, sym_sign, skip_d2p, hidx[8 * e + q], Hb,
+            )
         return blk
 
     @wp.kernel(enable_backward=False, module="unique")
@@ -554,8 +679,151 @@ def _tangent_kernels(sd, od):
         if m != slot:
             Kv[m] = wp.transpose(ob)
 
+    # --- Ragged points (see RaggedPoints): the point's element and reference
+    # position come from the per-element CSR, and N, dN are evaluated at it.
+    q1s = _q1_shape_func(sd)
+    q1c = _q1_shape_func(cd)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def rag_qp_kernel(
+        src: wp.array(dtype=wp.int32),
+        dst: wp.array(dtype=wp.int32),
+        base: int,
+        p0: int,
+        rag_elem: wp.array(dtype=wp.int32),
+        rag_ref: wp.array(dtype=vec3s),
+        rag_w: wp.array(dtype=sd),
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        u: wp.array(dtype=vec3s),
+        phi_arr: wp.array(dtype=wp.float32),
+        gphi_arr: wp.array(dtype=wp.vec3),
+        gmag_arr: wp.array(dtype=wp.float32),
+        beta_arr: wp.array(dtype=wp.float32),
+        ubar_arr: wp.array(dtype=wp.vec3),
+        psiD_arr: wp.array(dtype=wp.vec3),
+        mu: sd,
+        phi_floor: sd,
+        one_minus_floor: sd,
+        phi_thr: sd,
+        skip_d2p: int,
+        out: wp.array(dtype=QPData),
+        dmask: wp.array(dtype=wp.int32),
+        gap: wp.array(dtype=vec3c),
+    ):
+        # One thread per active point of one segment in the current batch: k
+        # is its slot in the segment's per-QP arrays, p its index in the CSR,
+        # and its record is base + p - p0 (p0: the batch's first point).
+        # Every CSR point is an active Nitsche point; its whole weight is the
+        # correction weight.
+        j = wp.tid()
+        k = int(src[j])
+        p = int(dst[j])
+        e = int(rag_elem[p])
+        xi = rag_ref[p]
+        Jm = elem_jacobian(pos, conn, e)
+        detJ = wp.determinant(Jm)
+        JiT = wp.transpose(wp.inverse(Jm))
+        gu = mat33s()
+        uq = vec3s()
+        for b in range(8):
+            s = q1s(xi, b)
+            ub = u[conn[e, b]]
+            gu += wp.outer(ub, JiT * vec3s(s[0], s[1], s[2]))
+            uq += s[3] * ub
+        F = wp.identity(n=3, dtype=sd) + gu
+        d = qp_record(
+            F, mu, _zero, 1, rag_w[p] * detJ, sd(phi_arr[k]), psiD_arr[k], beta_arr[k],
+            gmag_arr[k], gphi_arr[k], phi_floor, one_minus_floor, phi_thr,
+        )
+        out[base + p - p0] = d
+        if skip_d2p == 0 and d.w_nit != _zeroc:
+            dmask[base + p - p0] = 1
+            ubr = ubar_arr[k]
+            dlt = uq - vec3s(sd(ubr[0]), sd(ubr[1]), sd(ubr[2]))
+            gap[p - p0] = wp.cw_mul(d.psiD, to_c3(dlt))
+        else:
+            dmask[base + p - p0] = 0
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def rag_hessian_kernel(
+        qidx: wp.array(dtype=wp.int32),
+        base: int,
+        qpd: wp.array(dtype=QPData),
+        gap: wp.array(dtype=vec3c),
+        kappa: cd,
+        Hb: wp.array2d(dtype=cd),
+    ):
+        # Dirichlet-active ragged points only (indices >= base).
+        j = wp.tid()
+        i = int(qidx[j])
+        write_hessian(qpd[i], kappa, gap[i - base], Hb, j)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def rag_element_kernel(
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        qpd: wp.array(dtype=QPData),
+        dN: wp.array2d(dtype=vec3c),
+        Nv: wp.array2d(dtype=cd),
+        rstart: wp.array(dtype=wp.int32),
+        rag_ref: wp.array(dtype=vec3s),
+        base: int,
+        e0: int,
+        p0: int,
+        pair_a: wp.array(dtype=wp.int32),
+        pair_b: wp.array(dtype=wp.int32),
+        kappa: cd,
+        sym_sign: cd,
+        skip_d2p: int,
+        hidx: wp.array(dtype=wp.int32),
+        Hb: wp.array2d(dtype=cd),
+        Eb: wp.array(dtype=mat33o),
+    ):
+        # One thread per element e0 + t // 36 of the batch and corner pair
+        # a <= b: the 8 Gauss points (records 8 e + q), then the element's
+        # ragged points (records base + r - p0, r in rstart[e] .. rstart[e+1])
+        # in CSR order.  Eb is indexed by the global element.
+        t = wp.tid()
+        e = e0 + t // 36
+        p = t - 36 * (t // 36)
+        a = int(pair_a[p])
+        b = int(pair_b[p])
+        JiT = to_c33(wp.transpose(wp.inverse(elem_jacobian(pos, conn, e))))
+        blk = mat33c()
+        for q in range(8):
+            blk = point_block(
+                blk, qpd[8 * e + q], JiT * dN[q, a], JiT * dN[q, b], Nv[q, a], Nv[q, b],
+                kappa, sym_sign, skip_d2p, hidx[8 * e + q], Hb,
+            )
+        for r in range(int(rstart[e]), int(rstart[e + 1])):
+            xr = rag_ref[r]
+            xi = vec3c(cd(xr[0]), cd(xr[1]), cd(xr[2]))
+            sa = q1c(xi, a)
+            sb = q1c(xi, b)
+            blk = point_block(
+                blk, qpd[base + r - p0],
+                JiT * vec3c(sa[0], sa[1], sa[2]), JiT * vec3c(sb[0], sb[1], sb[2]), sa[3], sb[3],
+                kappa, sym_sign, skip_d2p, hidx[base + r - p0], Hb,
+            )
+        Eb[36 * e + p] = mat33o(
+            od(blk[0, 0]), od(blk[0, 1]), od(blk[0, 2]),
+            od(blk[1, 0]), od(blk[1, 1]), od(blk[1, 2]),
+            od(blk[2, 0]), od(blk[2, 1]), od(blk[2, 2]),
+        )
+
     _TANGENT_KERNELS[key] = (QPData, qp_kernel, hessian_kernel, element_kernel, gather_kernel)
+    _RAGGED_TANGENT_KERNELS[key] = (rag_qp_kernel, rag_hessian_kernel, rag_element_kernel)
     return _TANGENT_KERNELS[key]
+
+
+_RAGGED_TANGENT_KERNELS = {}
+
+
+def _ragged_tangent_kernels(sd, od):
+    """The ragged-point tangent kernels (built with :func:`_tangent_kernels`)."""
+    _tangent_kernels(sd, od)
+    return _RAGGED_TANGENT_KERNELS[(sd, od)]
 
 
 _RESIDUAL_KERNELS = {}
@@ -631,6 +899,83 @@ def _residual_kernels(sd, od):
     def to_s3(v: wp.vec3):
         return vec3s(sd(v[0]), sd(v[1]), sd(v[2]))
 
+    @wp.func
+    def rqp_record(
+        F: mat33s,
+        JiT: mat33s,
+        uq: vec3s,
+        w_vol: sd,
+        nit: int,
+        wn: sd,
+        phi: sd,
+        gp_raw: wp.vec3,
+        psiD_raw: wp.vec3,
+        ubar_raw: wp.vec3,
+        beta: wp.float32,
+        gmag: wp.float32,
+        psiN: wp.float32,
+        nface_raw: wp.vec3,
+        tbar_raw: wp.vec3,
+        mu: sd,
+        kappa: sd,
+        phi_floor: sd,
+        one_minus_floor: sd,
+        phi_thr: sd,
+        sym_sign: sd,
+        body: vec3s,
+        body_scale: sd,
+    ):
+        # One point's record: the volume integrand ``P : grad v``
+        # (neoHookean.py ``stress``) with weight w_vol, plus, at an active
+        # Nitsche point (nit != 0, correction weight wn, displacement uq), the
+        # Nitsche integrand ``nitsche_stress`` (production options), written
+        # as the coefficients of grad N_a and N_a.
+        J = wp.determinant(F)
+        FiT = wp.transpose(wp.inverse(F))
+        I1 = wp.ddot(F, F)
+        iso = mu * wp.pow(J, _m23)
+        lnJ = wp.log(J)
+        P = iso * F + (kappa * lnJ - iso * I1 * _third) * FiT
+        wv = w_vol
+        G = mat33s()  # symmetry-term coefficient of grad v
+        h = vec3s()  # coefficient of v
+        if nit != 0:
+            pw = one_minus_floor * phi + phi_floor
+            wv += wn * pw
+            h = -(wn * body_scale * pw) * body
+            gp = to_s3(gp_raw)
+            psiD = to_s3(psiD_raw)
+            if psiD[0] > _half or psiD[1] > _half or psiD[2] > _half:
+                if phi > phi_thr:
+                    g = wp.cw_mul(psiD, uq - to_s3(ubar_raw))
+                    # Consistency (P grad phi) . (psi_D v) and penalty
+                    # beta |grad phi| (psi_D (u - u_bar)) . (psi_D v).
+                    pen = sd(beta) * sd(gmag)
+                    h += wn * (wp.cw_mul(psiD, P * gp) + pen * wp.cw_mul(psiD, g))
+                    # Symmetry (dP[grad v] grad phi) . g = grad v : dP[g (x) grad phi]
+                    # (major symmetry of the hyperelastic dP/dF), with dP[H]
+                    # the directional derivative of the integrand's P.
+                    H = wp.outer(g, gp)
+                    tr = wp.ddot(FiT, H)
+                    J_m23 = wp.pow(J, _m23)
+                    dJ23 = _m23 * J_m23 * tr
+                    dI1 = _two * wp.ddot(F, H)
+                    dFiT = -(FiT * wp.transpose(H) * FiT)
+                    third_I1 = I1 * _third
+                    A = F - third_I1 * FiT
+                    dA = H - (dI1 * _third) * FiT - third_I1 * dFiT
+                    dP = mu * (dJ23 * A + J_m23 * dA) + kappa * (tr * FiT + lnJ * dFiT)
+                    G = (wn * sym_sign) * dP
+            if psiN > _halff:
+                if phi > phi_thr:
+                    # Neumann: -(t_bar . v) max(0, -grad phi . n_face).
+                    dphidn = wp.max(_zero, -wp.dot(gp, to_s3(nface_raw)))
+                    h -= (wn * dphidn) * to_s3(tbar_raw)
+        d = RQPData()
+        d.M = to_c33((wv * P + G) * JiT)
+        d.h = to_c3(h)
+        return d
+
     @wp.kernel(enable_backward=False, module="unique")
     def rqp_kernel(
         conn: wp.array2d(dtype=int),
@@ -661,11 +1006,10 @@ def _residual_kernels(sd, od):
         body_scale: sd,
         out: wp.array(dtype=RQPData),
     ):
-        # One thread per (element, QP): the volume integrand
-        # ``P : grad v`` (neoHookean.py ``stress``) with the phi-baked
-        # standard weight, plus, at active band points, the Nitsche integrand
-        # ``nitsche_stress`` (production options) with the correction weight,
-        # written as the coefficients of grad N_a and N_a.
+        # One thread per (element, Gauss point): the phi-baked standard
+        # weight, plus, at active band points, the Nitsche integrand with the
+        # correction weight.  With all-zero is_bnd (the ragged layout) only
+        # the volume term is used, and the per-QP arrays are not read.
         i = wp.tid()
         e = i // 8
         q = i - 8 * e
@@ -676,57 +1020,38 @@ def _residual_kernels(sd, od):
         for b in range(8):
             gu += wp.outer(u[conn[e, b]], JiT * dN[q, b])
         F = wp.identity(n=3, dtype=sd) + gu
-        J = wp.determinant(F)
-        FiT = wp.transpose(wp.inverse(F))
-        I1 = wp.ddot(F, F)
-        iso = mu * wp.pow(J, _m23)
-        lnJ = wp.log(J)
-        P = iso * F + (kappa * lnJ - iso * I1 * _third) * FiT
-        w_vol = w_std[e, q] * detJ
-        G = mat33s()  # symmetry-term coefficient of grad v
-        h = vec3s()  # coefficient of v
+        nit = int(0)
+        wn = _zero
+        phi = _zero
+        uq = vec3s()
+        gp_raw = wp.vec3()
+        psiD_raw = wp.vec3()
+        ubar_raw = wp.vec3()
+        beta = wp.float32(0.0)
+        gmag = wp.float32(0.0)
+        psiN = wp.float32(0.0)
+        nface_raw = wp.vec3()
+        tbar_raw = wp.vec3()
         if is_bnd[e] != 0:
             if active_arr[i] != 0:
+                nit = 1
                 wn = w_cor[e, q] * detJ
                 phi = sd(phi_arr[i])
-                pw = one_minus_floor * phi + phi_floor
-                w_vol += wn * pw
-                h = -(wn * body_scale * pw) * body
-                gp = to_s3(gphi_arr[i])
-                psiD = to_s3(psiD_arr[i])
-                if psiD[0] > _half or psiD[1] > _half or psiD[2] > _half:
-                    if phi > phi_thr:
-                        uq = vec3s()
-                        for b in range(8):
-                            uq += Ns[q, b] * u[conn[e, b]]
-                        g = wp.cw_mul(psiD, uq - to_s3(ubar_arr[i]))
-                        # Consistency (P grad phi) . (psi_D v) and penalty
-                        # beta |grad phi| (psi_D (u - u_bar)) . (psi_D v).
-                        pen = sd(beta_arr[i]) * sd(gmag_arr[i])
-                        h += wn * (wp.cw_mul(psiD, P * gp) + pen * wp.cw_mul(psiD, g))
-                        # Symmetry (dP[grad v] grad phi) . g = grad v : dP[g (x) grad phi]
-                        # (major symmetry of the hyperelastic dP/dF), with dP[H]
-                        # the directional derivative of the integrand's P.
-                        H = wp.outer(g, gp)
-                        tr = wp.ddot(FiT, H)
-                        J_m23 = wp.pow(J, _m23)
-                        dJ23 = _m23 * J_m23 * tr
-                        dI1 = _two * wp.ddot(F, H)
-                        dFiT = -(FiT * wp.transpose(H) * FiT)
-                        third_I1 = I1 * _third
-                        A = F - third_I1 * FiT
-                        dA = H - (dI1 * _third) * FiT - third_I1 * dFiT
-                        dP = mu * (dJ23 * A + J_m23 * dA) + kappa * (tr * FiT + lnJ * dFiT)
-                        G = (wn * sym_sign) * dP
-                if psiN_arr[i] > _halff:
-                    if phi > phi_thr:
-                        # Neumann: -(t_bar . v) max(0, -grad phi . n_face).
-                        dphidn = wp.max(_zero, -wp.dot(gp, to_s3(nface_arr[i])))
-                        h -= (wn * dphidn) * to_s3(tbar_arr[i])
-        d = RQPData()
-        d.M = to_c33((w_vol * P + G) * JiT)
-        d.h = to_c3(h)
-        out[i] = d
+                for b in range(8):
+                    uq += Ns[q, b] * u[conn[e, b]]
+                gp_raw = gphi_arr[i]
+                psiD_raw = psiD_arr[i]
+                ubar_raw = ubar_arr[i]
+                beta = beta_arr[i]
+                gmag = gmag_arr[i]
+                psiN = psiN_arr[i]
+                nface_raw = nface_arr[i]
+                tbar_raw = tbar_arr[i]
+        out[i] = rqp_record(
+            F, JiT, uq, w_std[e, q] * detJ, nit, wn, phi, gp_raw, psiD_raw, ubar_raw,
+            beta, gmag, psiN, nface_raw, tbar_raw, mu, kappa, phi_floor,
+            one_minus_floor, phi_thr, sym_sign, body, body_scale,
+        )
 
     @wp.kernel(enable_backward=False, module="unique")
     def relement_kernel(
@@ -761,8 +1086,105 @@ def _residual_kernels(sd, od):
             r += Eb[inc[k]]
         R[n] = vec3o(od(r[0]), od(r[1]), od(r[2]))
 
+    # --- Ragged points (see RaggedPoints and the ragged tangent kernels).
+    q1s = _q1_shape_func(sd)
+    q1c = _q1_shape_func(cd)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def rag_rqp_kernel(
+        src: wp.array(dtype=wp.int32),
+        dst: wp.array(dtype=wp.int32),
+        base: int,
+        p0: int,
+        rag_elem: wp.array(dtype=wp.int32),
+        rag_ref: wp.array(dtype=vec3s),
+        rag_w: wp.array(dtype=sd),
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        u: wp.array(dtype=vec3s),
+        phi_arr: wp.array(dtype=wp.float32),
+        gphi_arr: wp.array(dtype=wp.vec3),
+        gmag_arr: wp.array(dtype=wp.float32),
+        beta_arr: wp.array(dtype=wp.float32),
+        ubar_arr: wp.array(dtype=wp.vec3),
+        tbar_arr: wp.array(dtype=wp.vec3),
+        psiD_arr: wp.array(dtype=wp.vec3),
+        psiN_arr: wp.array(dtype=wp.float32),
+        nface_arr: wp.array(dtype=wp.vec3),
+        mu: sd,
+        kappa: sd,
+        phi_floor: sd,
+        one_minus_floor: sd,
+        phi_thr: sd,
+        sym_sign: sd,
+        body: vec3s,
+        body_scale: sd,
+        out: wp.array(dtype=RQPData),
+    ):
+        # One thread per active point of one segment in the current batch
+        # (slot k, CSR index p, record base + p - p0).
+        j = wp.tid()
+        k = int(src[j])
+        p = int(dst[j])
+        e = int(rag_elem[p])
+        xi = rag_ref[p]
+        Jm = elem_jacobian(pos, conn, e)
+        detJ = wp.determinant(Jm)
+        JiT = wp.transpose(wp.inverse(Jm))
+        gu = mat33s()
+        uq = vec3s()
+        for b in range(8):
+            s = q1s(xi, b)
+            ub = u[conn[e, b]]
+            gu += wp.outer(ub, JiT * vec3s(s[0], s[1], s[2]))
+            uq += s[3] * ub
+        F = wp.identity(n=3, dtype=sd) + gu
+        out[base + p - p0] = rqp_record(
+            F, JiT, uq, _zero, 1, rag_w[p] * detJ, sd(phi_arr[k]), gphi_arr[k], psiD_arr[k],
+            ubar_arr[k], beta_arr[k], gmag_arr[k], psiN_arr[k], nface_arr[k], tbar_arr[k],
+            mu, kappa, phi_floor, one_minus_floor, phi_thr, sym_sign, body, body_scale,
+        )
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def rag_relement_kernel(
+        qpd: wp.array(dtype=RQPData),
+        dN: wp.array2d(dtype=vec3c),
+        Nv: wp.array2d(dtype=cd),
+        rstart: wp.array(dtype=wp.int32),
+        rag_ref: wp.array(dtype=vec3s),
+        base: int,
+        e0: int,
+        p0: int,
+        Eb: wp.array(dtype=vec3c),
+    ):
+        # One thread per (element e0 + t // 8 of the batch, corner): the 8
+        # Gauss points, then the element's ragged points in CSR order.
+        t = wp.tid()
+        e = e0 + t // 8
+        a = t - 8 * (t // 8)
+        r = vec3c()
+        for q in range(8):
+            d = qpd[8 * e + q]
+            r += d.M * dN[q, a] + Nv[q, a] * d.h
+        for p in range(int(rstart[e]), int(rstart[e + 1])):
+            xr = rag_ref[p]
+            s = q1c(vec3c(cd(xr[0]), cd(xr[1]), cd(xr[2])), a)
+            d = qpd[base + p - p0]
+            r += d.M * vec3c(s[0], s[1], s[2]) + s[3] * d.h
+        Eb[8 * e + a] = r
+
     _RESIDUAL_KERNELS[key] = (rqp_kernel, relement_kernel, rgather_kernel)
+    _RAGGED_RESIDUAL_KERNELS[key] = (rag_rqp_kernel, rag_relement_kernel)
     return _RESIDUAL_KERNELS[key]
+
+
+_RAGGED_RESIDUAL_KERNELS = {}
+
+
+def _ragged_residual_kernels(sd, od):
+    """The ragged-point residual kernels (built with :func:`_residual_kernels`)."""
+    _residual_kernels(sd, od)
+    return _RAGGED_RESIDUAL_KERNELS[(sd, od)]
 
 
 _P1_KERNELS = {}
@@ -1201,6 +1623,7 @@ def unsupported_reason(field):
         ("_make_tangent_integrand", NeoHookean),
         ("_make_nitsche_tangent", NitscheNeoHookean),
         ("_add_to_tangent", NitscheNeoHookean),
+        ("_nitsche_values", NitscheNeoHookean),
         ("_default_quadrature", NitscheNeoHookean),
         ("_tangent_accumulate_dtype", NitscheNeoHookean),
         ("_post_tangent_assembly", NitscheNeoHookean),
@@ -1225,8 +1648,8 @@ def _configuration_reason(field):
         return f"symmetry mode {mode}"
     if bool(field.params.get("sharp_volumetric", False)):
         return "sharp_volumetric"
-    if getattr(field, "_nitsche_chunks", None) or getattr(field, "_boundary_only_qps", False):
-        return "sub-cell quadrature chunks"
+    if is_ragged(field):
+        return _ragged_layout_reason(field)
     n_elem = int(field.geo.cell_count())
     if getattr(field, "_qp_per_cell", 8) != 8 or getattr(field, "_n_qp_elements", n_elem) != n_elem:
         return "sub-cell quadrature"
@@ -1331,6 +1754,24 @@ class _QuadratureTables:
 
     _qp_key = None
 
+    def _set_tables(self, points):
+        """N, dN at the 8 reference points *points* (an (8, 3) tensor), in
+        the contraction (Nv, dN) and kinematics (Ns, dN_s) types."""
+        dev = points.device
+        N, dN = reference_tables(points.cpu().numpy())
+        tdc = torch.float64 if self.cd == wp.float64 else torch.float32
+        tds = torch.float64 if self.sd == wp.float64 else torch.float32
+        vec3c = wp.types.vector(length=3, dtype=self.cd)
+        vec3s = wp.types.vector(length=3, dtype=self.sd)
+        self._Nv_t = torch.tensor(N, dtype=tdc, device=dev).contiguous()
+        self._dN_t = torch.tensor(dN, dtype=tdc, device=dev).contiguous()
+        self._dNs_t = torch.tensor(dN, dtype=tds, device=dev).contiguous()
+        self._Ns_t = torch.tensor(N, dtype=tds, device=dev).contiguous()
+        self.Ns = wp.from_torch(self._Ns_t, dtype=self.sd)
+        self.Nv = wp.from_torch(self._Nv_t, dtype=self.cd)
+        self.dN = wp.from_torch(self._dN_t, dtype=vec3c)
+        self.dN_s = wp.from_torch(self._dNs_t, dtype=vec3s)
+
     def _quadrature_state(self, field):
         sq = field._standard_quadrature
         cq = field._correction_quadrature
@@ -1352,25 +1793,259 @@ class _QuadratureTables:
             and torch.equal(sp[0], cp[0])
         ):
             raise PatternError("quadrature points differ between elements or quadratures")
-        dev = sp.device
-        N, dN = reference_tables(sp[0].cpu().numpy())
-        tdc = torch.float64 if self.cd == wp.float64 else torch.float32
-        tds = torch.float64 if self.sd == wp.float64 else torch.float32
-        vec3c = wp.types.vector(length=3, dtype=self.cd)
-        vec3s = wp.types.vector(length=3, dtype=self.sd)
-        self._Nv_t = torch.tensor(N, dtype=tdc, device=dev).contiguous()
-        self._dN_t = torch.tensor(dN, dtype=tdc, device=dev).contiguous()
-        self._dNs_t = torch.tensor(dN, dtype=tds, device=dev).contiguous()
-        self._Ns_t = torch.tensor(N, dtype=tds, device=dev).contiguous()
-        self.Ns = wp.from_torch(self._Ns_t, dtype=self.sd)
-        self.Nv = wp.from_torch(self._Nv_t, dtype=self.cd)
-        self.dN = wp.from_torch(self._dN_t, dtype=vec3c)
-        self.dN_s = wp.from_torch(self._dNs_t, dtype=vec3s)
+        self._set_tables(sp[0])
         self._is_bnd_t = mask.to(torch.int32).contiguous()
         self.is_bnd = wp.from_torch(self._is_bnd_t, dtype=wp.int32)
         # Keep the keyed objects alive so their ids stay unique.
         self._qp_refs = (sq, cq, mask)
         self._qp_key = key
+
+
+# ---------------------------------------------------------------------------
+# Ragged quadrature points (refined-quadrature Nitsche mode)
+# ---------------------------------------------------------------------------
+
+
+# Ragged points per batch: bounds the per-point records (240 bytes per point
+# for the float64 tangent) to about 1 GB; tests lower it to exercise batching.
+RAGGED_BATCH_POINTS = 1 << 22
+
+
+class RaggedSegment:
+    """One block of per-QP Nitsche data in the (rows, slots) layout of an
+    ``ExplicitQuadrature`` over a ``Subdomain``.
+
+    * ``points`` (rows, Q) reference positions in the row's element and
+      ``weights`` (rows, Q), as the quadrature holds them;
+    * ``active`` (rows * Q) int32: the slots that carry a point (the others
+      are padding with zero weight);
+    * ``values``: the per-QP arrays of the Nitsche integrand, indexed by slot
+      ``row * Q + slot`` (``NitscheNeoHookean._nitsche_values``);
+    * ``elements`` (rows) int64: the mesh element of each row (the
+      subdomain's element indices), or ``None`` when not asked for.
+    """
+
+    __slots__ = ("points", "weights", "active", "values", "elements")
+
+    def __init__(self, points, weights, active, values, elements=None):
+        self.points = points
+        self.weights = weights
+        self.active = active
+        self.values = values
+        self.elements = elements
+
+
+def is_ragged(field):
+    """True for the refined-quadrature layout: Nitsche points of their own,
+    over the boundary elements only (flat or in chunks)."""
+    return bool(getattr(field, "_boundary_only_qps", False) or getattr(field, "_nitsche_chunks", None))
+
+
+def ragged_segments(field, with_elements=True):
+    """The Nitsche points of *field*'s refined quadrature as :class:`RaggedSegment` s.
+
+    One segment for the flat layout (``_build_qp_arrays_flat``: the
+    correction quadrature over the boundary elements), one per chunk for the
+    chunked one (``_build_qp_arrays_chunked``).  Row r of a segment lies in
+    element ``boundary_idx[r]`` (flat) or
+    ``boundary_idx[chunk.boundary_local_indices[r]]`` (chunk), as
+    ``_build_correction_domain`` builds the subdomains.
+    """
+    chunks = getattr(field, "_nitsche_chunks", None) or []
+    bidx = None
+    if with_elements:
+        bidx = torch.nonzero(field._boundary_elem_mask).squeeze(1).to(torch.int64)
+    if chunks:
+        return [
+            RaggedSegment(
+                c.points_wp,
+                c.weights_wp,
+                c.qp_active_wp,
+                field._nitsche_values(c),
+                None if bidx is None else bidx[c.boundary_local_indices.to(bidx.device).long()],
+            )
+            for c in chunks
+        ]
+    return [
+        RaggedSegment(
+            field._correction_points_wp,
+            field._correction_weights_wp,
+            field._qp_active_wp,
+            field._nitsche_values(),
+            bidx,
+        )
+    ]
+
+
+_RAGGED_ARRAYS = (
+    "phi_arr", "grad_phi_arr", "grad_phi_mag_arr", "beta_arr", "u_bar_arr",
+    "t_bar_arr", "psi_D_arr", "psi_N_arr", "n_face_arr",
+)
+
+
+def _ragged_layout_reason(field):
+    """``None`` when the refined layout has everything the ragged kernels read."""
+    if getattr(field, "_standard_quadrature", None) is None:
+        return "Nitsche quadrature not built"
+    try:
+        segs = ragged_segments(field, with_elements=False)
+    except AttributeError as exc:
+        return f"Nitsche quadrature not built ({exc})"
+    for seg in segs:
+        if seg.points is None or seg.weights is None or seg.active is None:
+            return "Nitsche quadrature not built"
+        if any(seg.values.get(k) is None for k in _RAGGED_ARRAYS):
+            return "Nitsche QP data not built"
+    return None
+
+
+class RaggedPoints:
+    """Per-element CSR of a ragged layout's active Nitsche points.
+
+    Built once per quadrature from :class:`RaggedSegment` s.  Element e owns
+    points ``rstart[e] .. rstart[e+1]``, in segment order and then slot
+    order; point p has its element ``elem[p]``, its reference position in
+    that element ``ref[p]`` and its weight ``w[p]`` (both in the kinematics
+    type *sd*), so N and dN are evaluated at the point itself.  Segment s
+    owns the points ``maps[s][1]`` (ascending) and reads them from its
+    per-QP arrays at slots ``maps[s][0]``.  Padding slots (``active == 0``)
+    are dropped: the integrands return zero there.
+
+    ``batches`` cuts the elements into consecutive ranges ``[e0, e1)`` whose
+    points ``[p0, p1)`` number at most *batch_points* (an element is never
+    split), each with the slice ``[j0, j1)`` of every segment's map, so that
+    the per-point records of one batch at a time bound the memory.
+    """
+
+    def __init__(self, n_elem, segments, sd, device, batch_points=None):
+        tds = torch.float64 if sd == wp.float64 else torch.float32
+        els, sid, slots, refs, ws = [], [], [], [], []
+        for si, seg in enumerate(segments):
+            pts = wp.to_torch(seg.points)
+            if pts.dim() != 3 or pts.shape[2] != 3:
+                raise PatternError("ragged points are not (rows, slots, 3)")
+            rows, nq = int(pts.shape[0]), int(pts.shape[1])
+            w = wp.to_torch(seg.weights)
+            act = wp.to_torch(seg.active)
+            if w.numel() != rows * nq or act.numel() != rows * nq:
+                raise PatternError("ragged weights or flags do not match the points")
+            if seg.elements is None or int(seg.elements.numel()) != rows:
+                raise PatternError("ragged rows do not match their elements")
+            r, c = torch.nonzero(act.reshape(rows, nq) != 0, as_tuple=True)
+            els.append(seg.elements.to(device=pts.device, dtype=torch.int64)[r])
+            sid.append(torch.full_like(r, si))
+            slots.append(r * nq + c)
+            refs.append(pts[r, c].to(tds))
+            ws.append(w.reshape(rows, nq)[r, c].to(tds))
+        e = torch.cat(els)
+        n = int(e.numel())
+        if n and (int(e.min()) < 0 or int(e.max()) >= n_elem):
+            raise PatternError("ragged points refer to elements outside the mesh")
+        if n >= 2**31 - 8 * n_elem:
+            raise PatternError("too many ragged points for int32 indices")
+        order = torch.argsort(e, stable=True)
+        rank = torch.empty_like(order)
+        rank[order] = torch.arange(n, device=order.device)
+        counts = torch.bincount(e, minlength=n_elem)
+        rstart = torch.zeros(n_elem + 1, dtype=torch.int64, device=e.device)
+        rstart[1:] = torch.cumsum(counts, 0)
+        sid = torch.cat(sid)
+        slots = torch.cat(slots)
+        vec3s = wp.types.vector(length=3, dtype=sd)
+        self.n = n
+        self.max_per_elem = int(counts.max()) if n else 0
+        self._t = {
+            "rstart": rstart.to(torch.int32).contiguous(),
+            "elem": e[order].to(torch.int32).contiguous(),
+            "ref": torch.cat(refs)[order].contiguous(),
+            "w": torch.cat(ws)[order].contiguous(),
+        }
+        self.rstart = wp.from_torch(self._t["rstart"], dtype=wp.int32)
+        self.elem = wp.from_torch(self._t["elem"], dtype=wp.int32)
+        self.ref = wp.from_torch(self._t["ref"], dtype=vec3s)
+        self.w = wp.from_torch(self._t["w"], dtype=sd)
+        self.maps = []
+        dsts = []
+        for si in range(len(segments)):
+            m = sid == si
+            dst, o = torch.sort(rank[m])
+            src = slots[m][o].to(torch.int32).contiguous()
+            dst = dst.to(torch.int32).contiguous()
+            self._t[f"src{si}"], self._t[f"dst{si}"] = src, dst
+            dsts.append(dst)
+            self.maps.append((wp.from_torch(src, dtype=wp.int32), wp.from_torch(dst, dtype=wp.int32)))
+        del order, rank, sid, slots
+        # Element-range batches of at most batch_points points.
+        cap = max(int(batch_points or RAGGED_BATCH_POINTS), self.max_per_elem, 1)
+        rs = rstart.cpu()
+        bounds = [0]
+        while bounds[-1] < n_elem:
+            e0 = bounds[-1]
+            e1 = int(torch.searchsorted(rs, int(rs[e0]) + cap, right=True)) - 1
+            bounds.append(min(max(e1, e0 + 1), n_elem))
+        cuts = torch.tensor([int(rs[b]) for b in bounds], dtype=torch.int32, device=e.device)
+        segcuts = [torch.searchsorted(d, cuts).cpu().tolist() for d in dsts]
+        self.batches = []
+        for i in range(len(bounds) - 1):
+            p0, p1 = int(rs[bounds[i]]), int(rs[bounds[i + 1]])
+            self.batches.append(
+                (bounds[i], bounds[i + 1], p0, p1, [(c[i], c[i + 1]) for c in segcuts])
+            )
+        self.batch_points = max(p1 - p0 for _, _, p0, p1, _ in self.batches)
+
+
+def _dummy_arrays(sd, device):
+    """Length-1 stand-ins for the per-QP arrays of the 8-point kernels, which
+    read them only where is_bnd is set (never, in the ragged layout)."""
+    return {
+        "w_cor": wp.zeros((1, 1), dtype=sd, device=device),
+        "f32": wp.zeros(1, dtype=wp.float32, device=device),
+        "vec3": wp.zeros(1, dtype=wp.vec3, device=device),
+        "i32": wp.zeros(1, dtype=wp.int32, device=device),
+    }
+
+
+class _RaggedTables(_QuadratureTables):
+    """Quadrature state of the ragged layout.
+
+    The standard quadrature (8 Gauss points on every element, phi-baked
+    weights, about 1e-10 on boundary elements) keeps the 8-point tables and
+    the 8-point kernels, run with an all-zero boundary mask so that they add
+    the volume term only; the Nitsche points go into a :class:`RaggedPoints`.
+    Cached on the identity of the standard quadrature, the boundary mask and
+    every segment's points, weights and flags; the per-QP values are read
+    from the field on every call.
+    """
+
+    def _quadrature_state(self, field):
+        sq = field._standard_quadrature
+        mask = field._boundary_elem_mask
+        segs = ragged_segments(field, with_elements=False)
+        key = (id(sq), id(mask)) + tuple(
+            (id(s.points), id(s.weights), id(s.active)) for s in segs
+        )
+        if key == self._qp_key:
+            return segs
+        sp_wp, sw_wp = sq._points, sq._weights
+        for arr in (sp_wp, sw_wp):
+            if arr.shape[0] != self.n_elem or arr.shape[1] != 8:
+                raise PatternError("standard quadrature arrays are not (elements, 8)")
+        sp = wp.to_torch(sp_wp).to(torch.float64)
+        if not torch.equal(sp, sp[:1].expand_as(sp)):
+            raise PatternError("standard quadrature points differ between elements")
+        self._set_tables(sp[0])
+        dev = field.device
+        self._is_bnd_t = torch.zeros(self.n_elem, dtype=torch.int32, device=sp.device)
+        self.is_bnd = wp.from_torch(self._is_bnd_t, dtype=wp.int32)
+        self.dummy = _dummy_arrays(self.sd, dev)
+        self.rag = RaggedPoints(
+            self.n_elem, ragged_segments(field, with_elements=True), self.sd, sp.device,
+            batch_points=RAGGED_BATCH_POINTS,
+        )
+        self._alloc_records(field)
+        self._qp_refs = (sq, mask) + tuple((s.points, s.weights, s.active) for s in segs)
+        self._qp_key = key
+        return segs
 
 
 # ---------------------------------------------------------------------------
@@ -1517,6 +2192,141 @@ class ValuesOnlyTangent(_QuadratureTables):
         return K
 
 
+class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
+    """Values-only tangent of the refined-quadrature (ragged) Nitsche layout.
+
+    Records: 8 per element for the Gauss points of the standard quadrature
+    (volume term only), then one per active Nitsche point of the current
+    batch (record ``8 n_elem + p - p0``).  Per iteration:
+
+        K.values <- 0
+        qp kernel        the 8-point kernel, boundary mask all zero;
+        per batch of elements (RaggedPoints.batches):
+          ragged qp kernel one launch per segment, one thread per active
+                           point: F at the point (N, dN evaluated at its
+                           reference position), the correction weight times
+                           phi_weight and the gated Nitsche data;
+          hessian kernel   (skip_d2P=False only) Dirichlet-active points;
+          element kernel   one thread per (element, corner pair a <= b): the 8
+                           Gauss points, then the element's ragged points;
+        gather kernel    as for the 8-point layout.
+    """
+
+    def __init__(self, field, pattern):
+        super().__init__(field, pattern)
+        (
+            self.rag_qp_kernel,
+            self.rag_hessian_kernel,
+            self.rag_element_kernel,
+        ) = _ragged_tangent_kernels(self.sd, self.od)
+
+    def _alloc_records(self, field):
+        n_rec = 8 * self.n_elem + self.rag.batch_points
+        dev = field.device
+        vec3c = wp.types.vector(length=3, dtype=self.cd)
+        self.qpbuf = wp.empty(n_rec, dtype=self.QPData, device=dev)
+        self.dmask = wp.zeros(n_rec, dtype=wp.int32, device=dev)
+        self.hidx = wp.full(n_rec, -1, dtype=wp.int32, device=dev)
+        self.gap = wp.zeros(max(self.rag.batch_points, 1), dtype=vec3c, device=dev)
+
+    def _hessian(self, field, n_cur):
+        """hidx / Hb for the Dirichlet-active points of the current batch
+        (its n_cur records after the 8-point ones; the Gauss points never
+        carry a d2P term here)."""
+        base = 8 * self.n_elem
+        dm = wp.to_torch(self.dmask)[base : base + n_cur]
+        idx = (torch.nonzero(dm).squeeze(1) + base).to(torch.int32)
+        n_d = int(idx.shape[0])
+        hidx = wp.to_torch(self.hidx)
+        hidx.fill_(-1)
+        if n_d == 0:
+            return
+        hidx[idx.long()] = torch.arange(n_d, dtype=torch.int32, device=hidx.device)
+        if self.Hb.shape[0] < n_d:
+            self.Hb = wp.empty((n_d, 81), dtype=self.cd, device=field.device)
+        self._qidx_t = idx.contiguous()
+        wp.launch(
+            self.rag_hessian_kernel,
+            dim=n_d,
+            inputs=[
+                wp.from_torch(self._qidx_t, dtype=wp.int32),
+                8 * self.n_elem,
+                self.qpbuf,
+                self.gap,
+                self.cd(field.kappa),
+                self.Hb,
+            ],
+            device=field.device,
+        )
+
+    def assemble(self, field, skip_d2P=None):
+        """Zero ``pattern.target`` and write this iteration's tangent into it
+        (*skip_d2P* as for :meth:`ValuesOnlyTangent.assemble`)."""
+        if skip_d2P is None:
+            skip_d2P = getattr(field, "_tangent_skip_d2P", False)
+        skip = 1 if skip_d2P else 0
+        segs = self._quadrature_state(field)
+        sd = self.sd
+        pat = self.pattern
+        rag = self.rag
+        dev = field.device
+        K = pat.target
+        pf = float(field._phi_floor)
+        thr = float(field.params.get("nitsche_phi_threshold", pf))
+        base = 8 * pat.n_elem
+        dm = self.dummy
+        pos, u = field.geo.positions, field.u.dof_values
+        K.values.zero_()
+        wp.launch(
+            self.qp_kernel,
+            dim=base,
+            inputs=[
+                pat.conn, pos, u, self.is_bnd,
+                field._standard_quadrature._weights, dm["w_cor"], dm["f32"], dm["vec3"],
+                dm["f32"], dm["f32"], dm["vec3"], dm["i32"], self.dN_s,
+                sd(field.mu), sd(pf), sd(1.0 - pf), sd(thr), skip, self.qpbuf, self.dmask,
+            ],
+            device=dev,
+        )
+        for e0, e1, p0, p1, slices in rag.batches:
+            for seg, (src, dst), (j0, j1) in zip(segs, rag.maps, slices):
+                if j1 == j0:
+                    continue
+                v = seg.values
+                wp.launch(
+                    self.rag_qp_kernel,
+                    dim=j1 - j0,
+                    inputs=[
+                        src[j0:j1], dst[j0:j1], base, p0, rag.elem, rag.ref, rag.w,
+                        pat.conn, pos, u,
+                        v["phi_arr"], v["grad_phi_arr"], v["grad_phi_mag_arr"], v["beta_arr"],
+                        v["u_bar_arr"], v["psi_D_arr"],
+                        sd(field.mu), sd(pf), sd(1.0 - pf), sd(thr), skip,
+                        self.qpbuf, self.dmask, self.gap,
+                    ],
+                    device=dev,
+                )
+            if not skip:
+                self._hessian(field, p1 - p0)
+            wp.launch(
+                self.rag_element_kernel,
+                dim=(e1 - e0) * 36,
+                inputs=[
+                    pat.conn, pos, self.qpbuf, self.dN, self.Nv,
+                    rag.rstart, rag.ref, base, e0, p0, self._pair_a, self._pair_b,
+                    self.cd(field.kappa), self.cd(1.0), skip, self.hidx, self.Hb, self.Eb,
+                ],
+                device=dev,
+            )
+        wp.launch(
+            self.gather_kernel,
+            dim=pat.n_owners,
+            inputs=[pat.owners, pat.mirror, pat.cstart, pat.contrib, self.Eb, K.values],
+            device=dev,
+        )
+        return K
+
+
 def values_only_tangent(field):
     """Return the values-only assembler for *field*'s current mesh, or ``None``.
 
@@ -1537,7 +2347,12 @@ def values_only_tangent(field):
             pat = TangentPattern.from_mesh_cache(field)
             mc["values_only_tangent"] = None
         vot = mc.get("values_only_tangent")
-        cls = P1ValuesOnlyTangent if _is_p1(field) else ValuesOnlyTangent
+        if _is_p1(field):
+            cls = P1ValuesOnlyTangent
+        elif is_ragged(field):
+            cls = RaggedValuesOnlyTangent
+        else:
+            cls = ValuesOnlyTangent
         if vot is None or vot.pattern is not pat or type(vot) is not cls:
             vot = cls(field, pat)
             mc["values_only_tangent"] = vot
@@ -1740,6 +2555,89 @@ class ValuesOnlyResidual(_QuadratureTables):
         return R
 
 
+class RaggedValuesOnlyResidual(_RaggedTables, ValuesOnlyResidual):
+    """Values-only residual of the refined-quadrature (ragged) Nitsche layout.
+
+    The records of :class:`RaggedValuesOnlyTangent`: the 8-point kernel
+    (volume term with the standard weights, boundary mask all zero), then per
+    batch one ragged qp launch per segment (volume and Nitsche terms at each
+    active Nitsche point) and one thread per (element, corner) over the
+    element's 8 Gauss points and its ragged points; then the per-node gather.
+    """
+
+    def __init__(self, field):
+        super().__init__(field)
+        self.rag_rqp_kernel, self.rag_relement_kernel = _ragged_residual_kernels(self.sd, self.od)
+
+    def _alloc_records(self, field):
+        RQPData = _rqp_struct(self.cd)
+        self.qpbuf = wp.empty(
+            8 * self.n_elem + self.rag.batch_points, dtype=RQPData, device=field.device
+        )
+
+    def assemble(self, field):
+        """A new array holding the internal residual (volume + Nitsche) at
+        ``field.u``, before the cached Neumann and body loads."""
+        segs = self._quadrature_state(field)
+        sd = self.sd
+        dev = field.device
+        rag = self.rag
+        pf = float(field._phi_floor)
+        thr = float(field.params.get("nitsche_phi_threshold", pf))
+        B = tuple(float(b) for b in field._nitsche_stress_B) + (0.0, 0.0, 0.0)
+        vec3s = wp.types.vector(length=3, dtype=sd)
+        body = vec3s(B[0], B[1], B[2])
+        base = 8 * self.n_elem
+        dm = self.dummy
+        pos, u = field.geo.positions, field.u.dof_values
+        common = [
+            sd(field.mu), sd(field.kappa), sd(pf), sd(1.0 - pf), sd(thr), sd(1.0),
+            body, sd(field.current_load_scale), self.qpbuf,
+        ]
+        wp.launch(
+            self.rqp_kernel,
+            dim=base,
+            inputs=[
+                self.conn, pos, u, self.is_bnd,
+                field._standard_quadrature._weights, dm["w_cor"], dm["f32"], dm["vec3"],
+                dm["f32"], dm["f32"], dm["vec3"], dm["vec3"], dm["vec3"], dm["f32"],
+                dm["vec3"], dm["i32"], self.dN_s, self.Ns,
+            ] + common,
+            device=dev,
+        )
+        for e0, e1, p0, p1, slices in rag.batches:
+            for seg, (src, dst), (j0, j1) in zip(segs, rag.maps, slices):
+                if j1 == j0:
+                    continue
+                v = seg.values
+                wp.launch(
+                    self.rag_rqp_kernel,
+                    dim=j1 - j0,
+                    inputs=[
+                        src[j0:j1], dst[j0:j1], base, p0, rag.elem, rag.ref, rag.w,
+                        self.conn, pos, u,
+                        v["phi_arr"], v["grad_phi_arr"], v["grad_phi_mag_arr"], v["beta_arr"],
+                        v["u_bar_arr"], v["t_bar_arr"], v["psi_D_arr"], v["psi_N_arr"],
+                        v["n_face_arr"],
+                    ] + common,
+                    device=dev,
+                )
+            wp.launch(
+                self.rag_relement_kernel,
+                dim=(e1 - e0) * 8,
+                inputs=[self.qpbuf, self.dN, self.Nv, rag.rstart, rag.ref, base, e0, p0, self.Eb],
+                device=dev,
+            )
+        R = wp.empty(self.n_nodes, dtype=self.vec3o, device=dev)
+        wp.launch(
+            self.rgather_kernel,
+            dim=self.n_nodes,
+            inputs=[self.nstart, self.inc, self.Eb, R],
+            device=dev,
+        )
+        return R
+
+
 class P1ValuesOnlyTangent:
     """Values-only tangent of a plain neo-Hookean field on P1 tetrahedra.
 
@@ -1884,7 +2782,12 @@ def values_only_residual(field):
         return None
     try:
         vor = mc.get("values_only_residual")
-        cls = P1ValuesOnlyResidual if _is_p1(field) else ValuesOnlyResidual
+        if _is_p1(field):
+            cls = P1ValuesOnlyResidual
+        elif is_ragged(field):
+            cls = RaggedValuesOnlyResidual
+        else:
+            cls = ValuesOnlyResidual
         if vor is None or type(vor) is not cls or not vor.matches(field):
             mc["values_only_residual"] = None
             vor = cls(field)

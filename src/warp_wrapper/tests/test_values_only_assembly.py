@@ -469,16 +469,6 @@ class TestFallback:
         assert len(nnz_seen) >= 2
         assert len(set(nnz_seen)) == 1, nnz_seen
 
-    def test_subcell_chunks(self, tmp, octree):
-        from core.fast_assembly import unsupported_reason
-
-        coarse = _sphere_octree(init_depth=3, depth=3, need_hanging=False)
-        mesh = trimesh.creation.icosphere(subdivisions=3, radius=0.5)
-        gf = trimesh_sdf.make_trimesh_geometric_func(mesh, device="cuda")
-        s = _solver(tmp, coarse, geometric_func=gf, quad_refinement_depth=2,
-                    phase_field_epsilon=0.02)
-        assert "sub-cell" in unsupported_reason(s)
-
     def test_other_material(self, tmp):
         from core.fast_assembly import values_only_tangent
         from core.neoHookean import OctreeNeoHookean

@@ -1,11 +1,13 @@
 """Trimesh surface → SDF grid → octree mesh pipeline.
 
-Drop-in replacement for ``pipe.latent2sdf`` that uses
-``trimesh.proximity.signed_distance`` instead of a neural-network decoder.
+Drop-in replacement for ``pipe.latent2sdf`` that uses the mesh's signed
+distance (warp mesh queries, or trimesh on the CPU) instead of a
+neural-network decoder.
 The resulting ``(grid_sdf, anchors)`` tensors feed directly into ``sdf2octree``.
 """
 
 import sys
+import warnings
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
@@ -72,8 +74,9 @@ def make_trimesh_geometric_func(
     """Create a ``geometric_func`` compatible with :func:`hierarchical_extraction`.
 
     By default uses warp's GPU-native mesh queries (no CPU roundtrip).
-    Falls back to CPU-based ``trimesh.proximity.signed_distance`` when
-    ``use_warp=False`` or when warp mesh construction fails.
+    Falls back to CPU trimesh queries (closest point and ray containment, see
+    :func:`_make_cpu_geometric_func`) when ``use_warp=False`` or when warp mesh
+    construction fails.
 
     Parameters
     ----------
@@ -82,8 +85,7 @@ def make_trimesh_geometric_func(
     device : str
         CUDA device string, e.g. ``"cuda"`` or ``"cuda:0"``.
     chunk_size : int
-        Batch size for the CPU ``signed_distance`` calls (only used in
-        fallback mode).
+        Batch size for the CPU trimesh queries (only used in fallback mode).
     use_warp : bool
         If True (default), use warp GPU-native mesh queries.
 
@@ -190,11 +192,29 @@ def _make_cpu_geometric_func(
     device: str = "cuda",
     chunk_size: int = 100_000,
 ) -> Callable:
-    """CPU fallback: trimesh.proximity.signed_distance with GPU↔CPU transfers."""
-    # trimesh signs by containment (positive inside).  Points outside the
-    # bounding box are outside whatever the shape, so they fix the flip.
-    test_sdf = trimesh.proximity.signed_distance(mesh, _outside_probe_points(mesh))
-    negate = int((test_sdf < 0).sum()) * 2 > len(test_sdf)
+    """CPU fallback: trimesh distances with GPU↔CPU transfers.
+
+    Magnitude from trimesh's closest points, sign from ray-parity containment
+    (negative inside, as on the GPU path).  Ray parity does not look at the
+    face normals, so the sign is right whichever way the surface is wound.
+    ``trimesh.proximity.signed_distance`` is not used: it signs a point by the
+    closest face's normal when the point projects into that face and by ray
+    parity otherwise, so on an inward-wound surface the two disagree point by
+    point (the tube centre of an inverted torus comes out outside) and no
+    global flip can repair it.
+
+    On a surface that is not watertight, containment is undefined: a point
+    whose test rays leave through a hole counts as outside, so the interior
+    shrinks near holes and an open sheet gets a positive (unsigned) distance.
+    The GPU path signs by the closest face's normal instead and differs there.
+    """
+    if not mesh.is_watertight:
+        warnings.warn(
+            "[trimesh_sdf] CPU signed distance on a mesh that is not watertight: "
+            "inside/outside comes from ray parity, so points that see through a "
+            "hole count as outside.",
+            stacklevel=3,
+        )
 
     def geometric_func(x: torch.Tensor) -> torch.Tensor:
         points_np = x.squeeze(0).float().cpu().numpy()
@@ -202,11 +222,9 @@ def _make_cpu_geometric_func(
         sdf_all = np.empty(N, dtype=np.float64)
         for start in range(0, N, chunk_size):
             end = min(start + chunk_size, N)
-            sdf_all[start:end] = trimesh.proximity.signed_distance(
-                mesh, points_np[start:end]
-            )
-        if negate:
-            sdf_all = -sdf_all
+            pts = points_np[start:end]
+            _, dist, _ = trimesh.proximity.closest_point(mesh, pts)
+            sdf_all[start:end] = np.where(mesh.contains(pts), -dist, dist)
         sdf_t = torch.tensor(sdf_all, dtype=torch.float32, device=device)
         return sdf_t.unsqueeze(0).unsqueeze(-1)
 
@@ -231,8 +249,9 @@ def trimesh_to_sdf(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute an SDF grid and octree anchors from a trimesh surface.
 
-    This is a drop-in replacement for ``pipe.latent2sdf`` that uses
-    ``trimesh.proximity.signed_distance`` instead of the TripoSG decoder.
+    This is a drop-in replacement for ``pipe.latent2sdf`` that uses the
+    mesh's signed distance (see :func:`make_trimesh_geometric_func`) instead
+    of the TripoSG decoder.
 
     Parameters
     ----------

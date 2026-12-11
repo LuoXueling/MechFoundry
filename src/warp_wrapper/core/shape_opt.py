@@ -899,6 +899,11 @@ class ShapeOpt(NitscheNeoHookean):
     @staticmethod
     def _eikonal_grad_mag(sdf_3d, dx, dy, dz):
         """Mean |∇SDF| via central differences (interior nodes only)."""
+        return float(ShapeOpt._eikonal_grad_mag_t(sdf_3d, dx, dy, dz).item())
+
+    @staticmethod
+    def _eikonal_grad_mag_t(sdf_3d, dx, dy, dz):
+        """``_eikonal_grad_mag`` as a 0-d device tensor (no host sync)."""
         gx = (sdf_3d[2:, :, :] - sdf_3d[:-2, :, :]) / (2 * dx)
         gy = (sdf_3d[:, 2:, :] - sdf_3d[:, :-2, :]) / (2 * dy)
         gz = (sdf_3d[:, :, 2:] - sdf_3d[:, :, :-2]) / (2 * dz)
@@ -907,7 +912,7 @@ class ShapeOpt(NitscheNeoHookean):
         gy = gy[1:-1, :, 1:-1]
         gz = gz[1:-1, 1:-1, :]
         mag = torch.sqrt(gx**2 + gy**2 + gz**2)
-        return float(mag.mean().item())
+        return mag.mean()
 
     def _preprocess_optimized(self, tape=None):
         """Sync SDF from self.e, rebuild all Nitsche state for new geometry."""
@@ -1601,6 +1606,9 @@ class ShapeOptTrimmed(ShapeOpt):
         # builds octrees; the inner gets its mesh handed in, so it is dropped
         # from the inner override below.
         self._octree_cut_request = override_params.get("octree_cut_request", None)
+        # Optional: the MC reinit computes the exact distance only within this
+        # many finest leaves of the surface (None: everywhere).
+        self._sdf_reinit_exact_band = override_params.get("sdf_reinit_exact_band", None)
 
         if (
             self._design_variable == "phase_field"
@@ -2320,18 +2328,60 @@ class ShapeOptTrimmed(ShapeOpt):
                 f"(h_target={float(trimesh_cfg['h_target']):.6g})."
             )
 
-            # build_octree=False: skip sdf2octree — we build from clean SDF below.
-            init = build_initial_octree_from_trimesh(
-                mesh=trimesh_cfg["mesh"],
-                mesh_center=trimesh_cfg["mesh_center"],
-                h_target=trimesh_cfg["h_target"],
-                octree_depth=self._remesh_octree_depth,
-                init_octree_depth=self._remesh_init_octree_depth,
-                device=device,
-                clip_bbox=trimesh_cfg.get("clip_bbox"),
-                build_octree=False,
-                sdf_truncation=self._sdf_truncation,
-            )
+            # Optional on-disk cache of the raw grid, anchors and clean grid
+            # (remeshing.sdf_cache_*); a hit reproduces them bitwise.  Only a
+            # trimesh source is keyed (a warp.Mesh's arrays live on device).
+            cache_dir = override_params.get("sdf_cache_dir")
+            if cache_dir and not isinstance(source, wp.Mesh):
+                from .remeshing import sdf_cache_key, sdf_cache_load
+
+                clip = trimesh_cfg.get("clip_bbox")
+                cache_key = sdf_cache_key(
+                    np.asarray(ref_vertices),
+                    np.asarray(ref_faces),
+                    {
+                        "path": "remeshing_trimesh",
+                        "mesh_center": [float(x) for x in trimesh_cfg["mesh_center"]],
+                        "h_target": float(trimesh_cfg["h_target"]),
+                        "clip_bbox": None if clip is None
+                        else [[float(x) for x in clip[0]], [float(x) for x in clip[1]]],
+                        "sdf_truncation": float(self._sdf_truncation),
+                        "octree_depth": int(self._remesh_octree_depth),
+                        "init_octree_depth": int(self._remesh_init_octree_depth),
+                        "sdf_reinit_exact_band": getattr(self, "_sdf_reinit_exact_band", None),
+                    },
+                    device,
+                )
+                cached = sdf_cache_load(cache_dir, cache_key, device)
+            else:
+                cache_dir, cached = None, None
+
+            if cached is not None:
+                init = {
+                    "bg_grid_sdf": cached["raw_sdf"],
+                    "init_grid_h16": cached["raw_sdf"],
+                    "init_anchors": cached["anchors"],
+                    "axis_scale": cached["axis_scale"],
+                    "geo_min": cached["geo_min"],
+                    "grid_shape": cached["grid_shape"],
+                    "grid_spacing": cached["grid_spacing"],
+                }
+                if cached["clip_bbox"] is not None:
+                    init["clip_bbox"] = tuple(tuple(c) for c in cached["clip_bbox"])
+                self.log(f"ShapeOptTrimmed: SDF cache hit {cache_key[:12]} in {cache_dir}")
+            else:
+                # build_octree=False: skip sdf2octree — we build from clean SDF below.
+                init = build_initial_octree_from_trimesh(
+                    mesh=trimesh_cfg["mesh"],
+                    mesh_center=trimesh_cfg["mesh_center"],
+                    h_target=trimesh_cfg["h_target"],
+                    octree_depth=self._remesh_octree_depth,
+                    init_octree_depth=self._remesh_init_octree_depth,
+                    device=device,
+                    clip_bbox=trimesh_cfg.get("clip_bbox"),
+                    build_octree=False,
+                    sdf_truncation=self._sdf_truncation,
+                )
 
             grid_shape = tuple(init["grid_shape"])
             bg_n = grid_shape[0]
@@ -2350,6 +2400,7 @@ class ShapeOptTrimmed(ShapeOpt):
         else:
             from .octree_hierarchy import hierarchical_extraction as _hierarchical_extraction
 
+            cache_dir, cached = None, None
             geo_func_cfg = override_params.pop("remeshing_geo_func")
             geo_func_init = geo_func_cfg["geo_func"]
             clip_bbox_raw = geo_func_cfg.get("clip_bbox", None)
@@ -2471,7 +2522,33 @@ class ShapeOptTrimmed(ShapeOpt):
             f"axis_scale={[f'{s:.4f}' for s in axis_scale]}, "
             f"bg grid {grid_shape} — running MC reinit..."
         )
-        clean_sdf = self._mc_reinit_bg_grid(raw_sdf)
+        if cached is not None:
+            # The MC surface and its BVH are state of their own (BC selectors,
+            # _mc_geo_func); only the bg-grid query is skipped.
+            self._build_mc_surface_and_bvh(raw_sdf)
+            clean_sdf = cached["clean_sdf"].reshape(grid_shape)
+        else:
+            clean_sdf = self._mc_reinit_bg_grid(raw_sdf)
+            if cache_dir:
+                from .remeshing import sdf_cache_store
+
+                path = sdf_cache_store(
+                    cache_dir,
+                    cache_key,
+                    {"raw_sdf": raw_sdf, "anchors": _init_anchors, "clean_sdf": clean_sdf},
+                    {
+                        "axis_scale": [float(x) for x in axis_scale],
+                        "geo_min": [float(x) for x in geo_min],
+                        "grid_shape": [int(x) for x in grid_shape],
+                        "grid_spacing": [float(x) for x in grid_spacing],
+                        "clip_bbox": None if clip_bbox_raw is None
+                        else [list(map(float, clip_bbox_raw[0])), list(map(float, clip_bbox_raw[1]))],
+                    },
+                )
+                self.log(
+                    f"ShapeOptTrimmed: SDF cache {'stored' if path else 'not writable'} "
+                    f"{cache_key[:12]} in {cache_dir}"
+                )
         self._sussman_grid_sdf = clean_sdf
 
         # Path B only: the decoder output has gradient ~0.1/cell while the
@@ -2781,14 +2858,30 @@ class ShapeOptTrimmed(ShapeOpt):
         if n_drop > 0:
             self.log(f"  MC filter: dropped {n_drop} non-watertight CC face(s)")
             faces = faces[keep]
+        n_faces_mc = int(faces.shape[0])
         verts_norm, faces = _close_open_loops(verts_norm, faces)
+        # The surface is exactly the marching-cubes surface of ``grid_sdf_phys``
+        # (nothing dropped, capped, pinned or stitched).  Marching cubes puts a
+        # node with value >= 0 outside and < 0 inside, and its closed surface
+        # crosses every grid edge between the two classes once, so that
+        # classification is the node's side of the surface:
+        # ``_mc_reinit_bg_grid`` then takes the sign from the grid and queries
+        # only the distance.
+        # A precomputed surface comes from another (unscaled) grid.
+        unmodified = (
+            _precomputed is None
+            and n_drop == 0
+            and int(faces.shape[0]) == n_faces_mc
+        )
 
         # Apply BC fix before building BVH.  Both methods are skipped during
         # _init_remeshing_state (before parent __init__ / _init_bc_graft).
         if self._sdf_bc_fix_method == "graft" and hasattr(self, "_bc_init_wp_mesh"):
             # Snap BC-region vertices to nearest point on initial surface.
             self.log("  BC graft: snapping BC-region vertices to initial surface")
-            verts_norm = self._pin_bc_verts_to_initial_surface(verts_norm)
+            pinned = self._pin_bc_verts_to_initial_surface(verts_norm)
+            unmodified = unmodified and pinned is verts_norm
+            verts_norm = pinned
         elif self._sdf_bc_fix_method == "zip" and hasattr(self, "_bc_zip_patch"):
             # Neighborhood-expansion stitch: for each cached BC patch, select
             # the active base-mesh region by scaled-AABB, validate (expand if
@@ -2797,6 +2890,7 @@ class ShapeOptTrimmed(ShapeOpt):
 
             bc_patches = self._bc_zip_patch.get("components", [])
             if bc_patches:
+                unmodified = False
                 self.log(
                     f"  BC zip: stitching {len(bc_patches)} cached patch(es) "
                     f"into MC surface"
@@ -2840,6 +2934,7 @@ class ShapeOptTrimmed(ShapeOpt):
         self._mc_verts_norm = verts_norm
         self._mc_faces = faces
         self._mc_bbox_diag_phys = bbox_diag
+        self._mc_surface_is_grid_mc = unmodified
         return self._mc_geo_func()
 
     def _mc_reinit_bg_grid(self, grid_sdf_phys):
@@ -2847,9 +2942,16 @@ class ShapeOptTrimmed(ShapeOpt):
 
         Also caches the MC BVH (via ``_build_mc_surface_and_bvh``) so the
         subsequent remesh step can reuse it when ``remeshing_method='marchingcubes'``.
+
+        When the BVH surface is the unmodified marching-cubes surface of
+        ``grid_sdf_phys`` (``_mc_surface_is_grid_mc``), a node's side of it is
+        its marching-cubes class (``>= 0`` outside), so the sign is read from
+        ``grid_sdf_phys`` and only the unsigned distance is queried.  The
+        distance is bitwise the one the winding-number query returns (same BVH
+        traversal).  Otherwise (dropped/capped components, BC graft or zip)
+        the winding number decides the sign, as before.
         """
-        from .analytical_sdf import compute_nodal_sdf
-        from .remeshing import cube_grid_points_normalized
+        from .analytical_sdf import compute_grid_sdf
 
         # Build BVH; consume preseed if available (avoids duplicate MC extraction
         # when sub-branch B already extracted the surface for axis_scale computation).
@@ -2859,37 +2961,51 @@ class ShapeOptTrimmed(ShapeOpt):
         self._build_mc_surface_and_bvh(grid_sdf_phys, _precomputed=_preseed)
 
         n = self._sussman_grid_shape[0]
-        # Query at all bg-grid points in physical space.
-        grid_pts_norm = cube_grid_points_normalized(
-            n, device=self._remesh_device, dtype=torch.float64
+        # Bg-grid node coordinates per axis, physical space: the same float64
+        # map and float32 rounding as for the full (n^3, 3) point array, which
+        # the kernel never needs.
+        lin = torch.linspace(
+            -1.0, 1.0, n, device=self._remesh_device, dtype=torch.float64
         )
-        grid_pts_phys = self._normalized_to_physical(grid_pts_norm).float()
-        cleaned_phys = compute_nodal_sdf(
-            self._mc_wp_mesh,
-            grid_pts_phys,
-            self._mc_wp_negate,
-            max_dist=10.0 * self._mc_bbox_diag_phys,
-            device=self._remesh_device,
+        axes = self._normalized_to_physical(lin.unsqueeze(1).expand(n, 3)).float()
+        bbox_diag = self._mc_bbox_diag_phys
+        raw_sign = bool(getattr(self, "_mc_surface_is_grid_mc", False))
+        # Optional (sdf_reinit_exact_band, in finest leaves): exact distance
+        # only that close to the surface, a bounded interpolant beyond it.
+        band = getattr(self, "_sdf_reinit_exact_band", None)
+        band_dist = (
+            float(band) * float(self._sussman_grid_spacing[0])
+            if band is not None and raw_sign
+            else None
         )
-        # Sentinel handling: for points too far from the surface (|sdf| ≥ 9.9*max_dist),
+        # Sentinel handling: for points too far from the surface (|sdf| >= 9.9*bbox),
         # keep the old sign from the bg grid but cap magnitude.
-        sentinel = cleaned_phys.abs() >= 9.9 * self._mc_bbox_diag_phys
-        if sentinel.any():
-            old_sign = torch.sign(grid_sdf_phys.reshape(-1))
-            old_sign[old_sign == 0] = 1.0
-            cleaned_phys = torch.where(
-                sentinel, old_sign * self._mc_bbox_diag_phys, cleaned_phys
-            )
-        n_sent = int(sentinel.sum().item())
+        cleaned_phys, n_sent = compute_grid_sdf(
+            self._mc_wp_mesh,
+            (axes[:, 0], axes[:, 1], axes[:, 2]),
+            grid_sdf_phys,
+            raw_sign=raw_sign,
+            negate=self._mc_wp_negate,
+            max_dist=10.0 * bbox_diag,
+            sentinel_dist=9.9 * bbox_diag,
+            sentinel_value=bbox_diag,
+            device=self._remesh_device,
+            band_dist=band_dist,
+        )
         cleaned_grid = cleaned_phys.reshape(self._sussman_grid_shape)
         dx, dy, dz = self._sussman_grid_spacing
-        grad_before = ShapeOpt._eikonal_grad_mag(
+        grad_before = ShapeOpt._eikonal_grad_mag_t(
             grid_sdf_phys.reshape(self._sussman_grid_shape),
             dx,
             dy,
             dz,
         )
-        grad_after = ShapeOpt._eikonal_grad_mag(cleaned_grid, dx, dy, dz)
+        grad_after = ShapeOpt._eikonal_grad_mag_t(cleaned_grid, dx, dy, dz)
+        # One device-to-host transfer for the log line.
+        n_sent, grad_before, grad_after = torch.stack(
+            [n_sent.double(), grad_before.double(), grad_after.double()]
+        ).tolist()
+        n_sent = int(n_sent)
         self.log(
             f"  SDF reinit (MC): {n}^3 bg grid, {n_sent} sentinels clamped, "
             f"|∇φ| mean {grad_before:.4f}→{grad_after:.4f}, "

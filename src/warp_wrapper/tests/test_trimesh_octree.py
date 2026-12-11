@@ -13,6 +13,7 @@ C.  FEA analytical match (parametrised over affine gradients)
 D.  Octree vs regular-grid comparison
 E.  Depth convergence
 F.  Hanging-node constraint verification
+G.  On-disk cache of the explicit-surface SDF bootstrap
 """
 
 import importlib.util
@@ -313,6 +314,52 @@ class TestSignOnNonConvexShapes:
         assert sdf[0] == pytest.approx(-self.r, abs=5e-3)
         assert sdf[1] == pytest.approx(self.R - self.r, abs=5e-3)
         assert sdf[2] == pytest.approx(0.9 - self.R - self.r, abs=5e-3)
+
+    @pytest.mark.parametrize("flip", [False, True])
+    @pytest.mark.parametrize("shape", ["torus", "sphere"])
+    def test_cpu_matches_warp(self, shape, flip):
+        """On a closed surface, wound either way, the CPU field equals the
+        warp one: same sign everywhere, same distance."""
+        pytest.importorskip("rtree")
+        m = (self._torus(flip) if shape == "torus"
+             else trimesh.creation.icosphere(subdivisions=4, radius=0.6))
+        if shape == "sphere" and flip:
+            m.invert()
+        pts = torch.tensor(np.random.default_rng(0).uniform(-1, 1, (3000, 3)),
+                           dtype=torch.float32).unsqueeze(0)
+        cpu = trimesh_sdf._make_cpu_geometric_func(m, device="cpu")(pts).flatten().numpy()
+        gpu = trimesh_sdf._make_warp_geometric_func(m, device="cpu")(pts).flatten().numpy()
+        far = np.abs(gpu) > 1e-4
+        assert (cpu < 0).sum() > 50
+        assert np.array_equal(np.sign(cpu[far]), np.sign(gpu[far]))
+        assert np.abs(cpu - gpu).max() < 1e-5
+
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_cpu_open_surface(self, flip):
+        """Not watertight: the CPU path warns, its sign does not depend on the
+        winding, points far from the holes keep their sign, and an open sheet
+        has no inside."""
+        pytest.importorskip("rtree")
+        m = trimesh.creation.icosphere(subdivisions=4, radius=0.6)
+        m.update_faces(m.triangles_center[:, 2] < 0.5)  # cut off the top cap
+        m.remove_unreferenced_vertices()
+        if flip:
+            m.invert()
+        with pytest.warns(UserWarning, match="not watertight"):
+            f = trimesh_sdf._make_cpu_geometric_func(m, device="cpu")
+        pts = torch.tensor([[0.0, 0.0, -0.3],   # inside, below the hole
+                            [0.0, 0.0, -0.9]])  # outside
+        sdf = f(pts.unsqueeze(0)).flatten().numpy()
+        assert sdf[0] == pytest.approx(-0.3, abs=5e-3)
+        assert sdf[1] == pytest.approx(0.3, abs=5e-3)
+
+        sheet = trimesh.Trimesh(vertices=[[-0.8, -0.8, 0], [0.8, -0.8, 0],
+                                          [0.8, 0.8, 0], [-0.8, 0.8, 0]],
+                                faces=[[0, 1, 2], [0, 2, 3]])
+        with pytest.warns(UserWarning, match="not watertight"):
+            f = trimesh_sdf._make_cpu_geometric_func(sheet, device="cpu")
+        sdf = f(torch.tensor([[[0.0, 0.0, 0.2], [0.1, 0.0, -0.3]]])).flatten().numpy()
+        assert sdf == pytest.approx([0.2, 0.3], abs=1e-6)
 
     @pytest.mark.parametrize("flip", [False, True])
     def test_torus_volume(self, flip):
@@ -749,3 +796,94 @@ class TestHangingConstraints:
 
         disp = s.get_displacement()
         _verify_hanging_constraints(disp, octree, tol=1e-8)
+
+
+# ===========================================================================
+# G.  On-disk cache of the explicit-surface SDF bootstrap
+# ===========================================================================
+
+
+def _cache_bootstrap(mesh, cache_dir, depth=6, h=2.0 * 0.75 / 64, center=(0.0, 0.0, 0.0)):
+    """``_init_remeshing_state`` on a bare ShapeOptTrimmed (path A), no solve."""
+    from core.shape_opt import ShapeOptTrimmed
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    s = ShapeOptTrimmed.__new__(ShapeOptTrimmed)
+    logs = []
+    s.log = lambda *a, **k: logs.append(" ".join(map(str, a)))
+    s._design_variable = "sdf"
+    s._sdf_bc_fix_method = "mask"
+    s._remesh_octree_depth = depth
+    s._remesh_init_octree_depth = 4
+    s._octree_cut_request = None
+    params = {
+        "device": device,
+        "sdf_cache_dir": None if cache_dir is None else str(cache_dir),
+        "remeshing_trimesh": {"mesh": mesh, "mesh_center": center, "h_target": h,
+                              "clip_bbox": ((-0.7, -0.7, -0.3), (0.7, 0.7, 0.3))},
+    }
+    s._init_remeshing_state(params)
+    return s, params, logs
+
+
+def _cache_state(s, params):
+    om = params["octree_mesh"]
+    out = {"clean": s._sussman_grid_sdf, "mc_verts": s._mc_verts_norm,
+           "mc_faces": s._mc_faces}
+    out.update({f"oct_{k}": v for k, v in om.items() if torch.is_tensor(v)})
+    out["grid_shape"] = torch.tensor(params["grid_shape"])
+    out["grid_spacing"] = torch.tensor(params["grid_spacing"], dtype=torch.float64)
+    return out
+
+
+def _cache_assert_same(a, b):
+    assert sorted(a) == sorted(b)
+    for k in a:
+        x, y = a[k].cpu(), b[k].cpu()
+        assert x.dtype == y.dtype and x.shape == y.shape, k
+        assert x.numpy().tobytes() == y.numpy().tobytes(), k
+
+
+class TestSdfCache:
+    """The on-disk SDF bootstrap cache (``sdf_cache_dir``): a hit reproduces a
+    miss bitwise, and any change of the mesh or of a setting misses."""
+
+    def test_hit_equals_miss_and_no_cache(self, tmp_path):
+        mesh = trimesh.creation.torus(major_radius=0.5, minor_radius=0.18)
+        ref = _cache_state(*_cache_bootstrap(mesh, None)[:2])
+
+        s, p, logs = _cache_bootstrap(mesh, tmp_path)
+        assert any("SDF cache stored" in m for m in logs)
+        assert len(list(tmp_path.glob("*.npz"))) == 1
+        _cache_assert_same(_cache_state(s, p), ref)
+
+        s, p, logs = _cache_bootstrap(mesh, tmp_path)
+        assert any("SDF cache hit" in m for m in logs)
+        _cache_assert_same(_cache_state(s, p), ref)
+        # The hit also rebuilt the MC BVH state the solver keeps.
+        assert s._mc_wp_mesh is not None and s._mc_surface_is_grid_mc
+
+    def test_changes_miss(self, tmp_path):
+        mesh = trimesh.creation.torus(major_radius=0.5, minor_radius=0.18)
+        _cache_bootstrap(mesh, tmp_path)
+        moved = mesh.copy()
+        moved.vertices[0, 0] += 1e-7
+        changes = (
+            ({}, moved),
+            ({"center": (0.0, 0.0, 0.0234375)}, mesh),
+            ({"depth": 5, "h": 2.0 * 0.75 / 32}, mesh),
+        )
+        for kwargs, m in changes:
+            _, _, logs = _cache_bootstrap(m, tmp_path, **kwargs)
+            assert not any("SDF cache hit" in x for x in logs)
+        assert len(list(tmp_path.glob("*.npz"))) == 4
+
+    def test_damaged_entry_is_a_miss(self, tmp_path):
+        mesh = trimesh.creation.capsule(height=0.6, radius=0.25)
+        s, p, _ = _cache_bootstrap(mesh, tmp_path)
+        ref = _cache_state(s, p)
+        (entry,) = tmp_path.glob("*.npz")
+        entry.write_bytes(entry.read_bytes()[:1000])
+        s, p, logs = _cache_bootstrap(mesh, tmp_path)
+        assert not any("SDF cache hit" in x for x in logs)
+        _cache_assert_same(_cache_state(s, p), ref)

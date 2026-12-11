@@ -15,6 +15,13 @@ points in the SAME normalized cube space, so we never have to coordinate
 transform inside the geometric callback.
 """
 
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+
+import numpy as np
 import torch
 
 from .octree_cut import octree_frame_dict, sdf2octree
@@ -1063,6 +1070,124 @@ def build_initial_octree_from_trimesh(
 
 
 # ---------------------------------------------------------------------------
+# On-disk cache of the explicit-surface SDF bootstrap (``sdf_cache_dir``)
+# ---------------------------------------------------------------------------
+#
+# ``ShapeOptTrimmed._init_remeshing_state`` spends most of its time on two
+# queries of a surface mesh: ``hierarchical_extraction`` against the input
+# mesh (raw bg-grid SDF + refinement anchors) and the marching-cubes reinit of
+# the whole bg grid (clean SDF).  Both are deterministic functions of the mesh
+# and a handful of settings, so a cache entry stores their outputs and a hit
+# reproduces the same arrays bitwise.
+#
+# The key hashes the mesh's vertex and face arrays (dtype, shape and bytes),
+# every argument of the bootstrap that affects the output, and a fingerprint of
+# the code and numerics that produce it: the source of the modules on the path,
+# the Warp and torch versions and the device name.  Any change there misses.
+#
+# Entries are single ``.npz`` files written atomically; a damaged or foreign
+# entry is treated as a miss.  Nothing is evicted: the caller owns the folder.
+
+# Bump when the stored layout changes.
+SDF_CACHE_FORMAT = 1
+
+# Modules whose code determines the cached arrays.
+_SDF_CACHE_SOURCES = (
+    "analytical_sdf.py",
+    "octree_hierarchy.py",
+    "octree_cut.py",
+    "remeshing.py",
+    "shape_opt.py",
+)
+_sdf_cache_fingerprint_value = None
+
+
+def _sdf_cache_fingerprint():
+    global _sdf_cache_fingerprint_value
+    if _sdf_cache_fingerprint_value is None:
+        import warp as wp
+
+        h = hashlib.blake2b(digest_size=16)
+        here = Path(__file__).resolve().parent
+        for name in _SDF_CACHE_SOURCES:
+            h.update(name.encode())
+            h.update((here / name).read_bytes())
+        h.update(f"warp {wp.__version__} torch {torch.__version__}".encode())
+        _sdf_cache_fingerprint_value = h.hexdigest()
+    return _sdf_cache_fingerprint_value
+
+
+def _sdf_cache_device_name(device):
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        return torch.cuda.get_device_name(dev)
+    return dev.type
+
+
+def _sdf_cache_hash_array(h, a):
+    a = np.ascontiguousarray(a)
+    h.update(f"{a.dtype.str}{a.shape}".encode())
+    h.update(memoryview(a).cast("B"))
+
+
+def sdf_cache_key(vertices, faces, settings, device):
+    """Hex key of one bootstrap: mesh arrays + ``settings`` (a JSON-able dict
+    of every argument that affects the output) + code fingerprint + device."""
+    h = hashlib.blake2b(digest_size=20)
+    h.update(
+        f"format {SDF_CACHE_FORMAT} code {_sdf_cache_fingerprint()} "
+        f"device {_sdf_cache_device_name(device)}".encode()
+    )
+    h.update(json.dumps(settings, sort_keys=True, default=repr).encode())
+    _sdf_cache_hash_array(h, np.asarray(vertices))
+    _sdf_cache_hash_array(h, np.asarray(faces))
+    return h.hexdigest()
+
+
+def sdf_cache_load(cache_dir, key, device):
+    """The stored entry as ``{name: tensor | value}`` or ``None`` on a miss."""
+    path = Path(cache_dir) / f"{key}.npz"
+    if not path.is_file():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            meta = json.loads(str(z["meta"]))
+            if meta.get("key") != key:
+                return None
+            out = {k: torch.from_numpy(z[k]).to(device) for k in meta["tensors"]}
+        out.update(meta["values"])
+        return out
+    except Exception:  # noqa: BLE001  (a damaged entry is a miss)
+        return None
+
+
+def sdf_cache_store(cache_dir, key, tensors, values):
+    """Write one entry atomically.  ``tensors``: name → tensor; ``values``:
+    JSON-able extras.  Returns the path, or ``None`` if it could not be written."""
+    cache_dir = Path(cache_dir)
+    tmp = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "key": key,
+            "format": SDF_CACHE_FORMAT,
+            "tensors": sorted(tensors),
+            "values": values,
+        }
+        arrays = {k: v.detach().cpu().numpy() for k, v in tensors.items()}
+        fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=".tmp-", suffix=".npz")
+        with os.fdopen(fd, "wb") as fh:
+            np.savez(fh, meta=np.array(json.dumps(meta)), **arrays)
+        final = cache_dir / f"{key}.npz"
+        os.replace(tmp, final)
+        return final
+    except OSError:
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # BC graft helpers (used by both LatentShapeOpt and ShapeOptTrimmed)
 # ---------------------------------------------------------------------------
 
@@ -1325,29 +1450,75 @@ def count_non_manifold_edges(faces_t):
     return int((counts != 2).sum().item())
 
 
+def _face_component_labels(faces_t):
+    """Connected-component label per face (faces sharing a vertex connect).
+
+    Labels are vertex roots from hook-and-compress union-find on the faces'
+    vertex graph, all tensor ops on ``faces_t``'s device: every edge hooks the
+    larger of its two roots onto the smaller, then pointer jumping flattens
+    the forest; this repeats until no edge joins two roots.  The label of a
+    component is the smallest vertex index in it.
+    """
+    f = faces_t.to(torch.int64)
+    V = int(f.max().item()) + 1
+    u = torch.cat([f[:, 0], f[:, 1]])
+    v = torch.cat([f[:, 1], f[:, 2]])
+    parent = torch.arange(V, dtype=torch.int64, device=f.device)
+    while True:
+        pu, pv = parent[u], parent[v]
+        lo, hi = torch.minimum(pu, pv), torch.maximum(pu, pv)
+        diff = lo != hi
+        if not bool(diff.any()):
+            break
+        parent.scatter_reduce_(0, hi[diff], lo[diff], reduce="amin")
+        while True:
+            grand = parent[parent]
+            if torch.equal(grand, parent):
+                break
+            parent = grand
+    return parent[f[:, 0]]
+
+
 def filter_non_watertight_components(faces_t, keep_largest=True):
     """Drop connected components whose edges aren't all shared by exactly
     two faces.  The largest CC (typically the body) is kept unconditionally
     when ``keep_largest=True`` to avoid catastrophic loss when MC produces
     a near-watertight body surface with a few sliver-edge defects.
 
+    Components connect faces through shared vertices
+    (``_connected_components_tri_faces``); of equally large ones the one
+    holding the lowest face index counts as the largest.  Components share no
+    vertex, so an edge's face count is the same within its component as in
+    the whole surface.
+
     Returns a face-index tensor (LongTensor) selecting the surviving faces.
     """
-    if faces_t.shape[0] == 0:
-        return torch.zeros(0, dtype=torch.long, device=faces_t.device)
-    ccs = _connected_components_tri_faces(faces_t)
-    if not ccs:
-        return torch.zeros(0, dtype=torch.long, device=faces_t.device)
-    biggest = max(ccs, key=len) if keep_largest else None
-    keep_ids = []
-    for cc in ccs:
-        if cc is biggest:
-            keep_ids.extend(cc)
-            continue
-        sub = faces_t[torch.tensor(cc, dtype=torch.long, device=faces_t.device)]
-        if count_non_manifold_edges(sub) == 0:
-            keep_ids.extend(cc)
-    return torch.tensor(sorted(keep_ids), dtype=torch.long, device=faces_t.device)
+    device = faces_t.device
+    F = int(faces_t.shape[0])
+    if F == 0:
+        return torch.zeros(0, dtype=torch.long, device=device)
+    f = faces_t.to(torch.int64)
+    label = _face_component_labels(f)
+    # Faces of components with an edge not shared by exactly two faces.
+    directed = torch.cat([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], dim=0)
+    undirected, _ = directed.sort(dim=1)
+    V = int(f.max().item()) + 1
+    keys = undirected[:, 0] * V + undirected[:, 1]
+    _, inv, counts = torch.unique(keys, return_inverse=True, return_counts=True)
+    face_of_edge = torch.arange(F, device=device).repeat(3)
+    bad_edge = counts[inv] != 2
+    bad = torch.zeros(V, dtype=torch.bool, device=device)
+    bad[label[face_of_edge[bad_edge]]] = True
+    keep = ~bad[label]
+    if keep_largest:
+        size = torch.bincount(label, minlength=V)
+        first = torch.full((V,), F, dtype=torch.int64, device=device)
+        first.scatter_reduce_(0, label, torch.arange(F, device=device), reduce="amin")
+        # Largest by face count, ties to the component seen first.
+        is_max = size == size.max()
+        biggest = torch.where(is_max, first, torch.full_like(first, F)).argmin()
+        keep |= label == biggest
+    return torch.nonzero(keep).squeeze(1)
 
 
 def _check_no_nested_loops(verts, loops):
