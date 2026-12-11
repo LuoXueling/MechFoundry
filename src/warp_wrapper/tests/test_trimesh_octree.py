@@ -315,6 +315,52 @@ class TestSignOnNonConvexShapes:
         assert sdf[2] == pytest.approx(0.9 - self.R - self.r, abs=5e-3)
 
     @pytest.mark.parametrize("flip", [False, True])
+    @pytest.mark.parametrize("shape", ["torus", "sphere"])
+    def test_cpu_matches_warp(self, shape, flip):
+        """On a closed surface, wound either way, the CPU field equals the
+        warp one: same sign everywhere, same distance."""
+        pytest.importorskip("rtree")
+        m = (self._torus(flip) if shape == "torus"
+             else trimesh.creation.icosphere(subdivisions=4, radius=0.6))
+        if shape == "sphere" and flip:
+            m.invert()
+        pts = torch.tensor(np.random.default_rng(0).uniform(-1, 1, (3000, 3)),
+                           dtype=torch.float32).unsqueeze(0)
+        cpu = trimesh_sdf._make_cpu_geometric_func(m, device="cpu")(pts).flatten().numpy()
+        gpu = trimesh_sdf._make_warp_geometric_func(m, device="cpu")(pts).flatten().numpy()
+        far = np.abs(gpu) > 1e-4
+        assert (cpu < 0).sum() > 50
+        assert np.array_equal(np.sign(cpu[far]), np.sign(gpu[far]))
+        assert np.abs(cpu - gpu).max() < 1e-5
+
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_cpu_open_surface(self, flip):
+        """Not watertight: the CPU path warns, its sign does not depend on the
+        winding, points far from the holes keep their sign, and an open sheet
+        has no inside."""
+        pytest.importorskip("rtree")
+        m = trimesh.creation.icosphere(subdivisions=4, radius=0.6)
+        m.update_faces(m.triangles_center[:, 2] < 0.5)  # cut off the top cap
+        m.remove_unreferenced_vertices()
+        if flip:
+            m.invert()
+        with pytest.warns(UserWarning, match="not watertight"):
+            f = trimesh_sdf._make_cpu_geometric_func(m, device="cpu")
+        pts = torch.tensor([[0.0, 0.0, -0.3],   # inside, below the hole
+                            [0.0, 0.0, -0.9]])  # outside
+        sdf = f(pts.unsqueeze(0)).flatten().numpy()
+        assert sdf[0] == pytest.approx(-0.3, abs=5e-3)
+        assert sdf[1] == pytest.approx(0.3, abs=5e-3)
+
+        sheet = trimesh.Trimesh(vertices=[[-0.8, -0.8, 0], [0.8, -0.8, 0],
+                                          [0.8, 0.8, 0], [-0.8, 0.8, 0]],
+                                faces=[[0, 1, 2], [0, 2, 3]])
+        with pytest.warns(UserWarning, match="not watertight"):
+            f = trimesh_sdf._make_cpu_geometric_func(sheet, device="cpu")
+        sdf = f(torch.tensor([[[0.0, 0.0, 0.2], [0.1, 0.0, -0.3]]])).flatten().numpy()
+        assert sdf == pytest.approx([0.2, 0.3], abs=1e-6)
+
+    @pytest.mark.parametrize("flip", [False, True])
     def test_torus_volume(self, flip):
         d = 6
         out = trimesh_sdf.trimesh_to_octree(
