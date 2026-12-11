@@ -138,6 +138,28 @@ class NeoHookean(AbstractField):
 
         return tangent
 
+    def _tangent_accumulate_dtype(self):
+        """K's scalar type: float64 for the body-fitted P1 field, else float32.
+
+        On a degree-1 ``fem.Tetmesh`` in the float64 solve
+        (``use_mixed_precision``) K is float64 unless ``tangent_f64`` is set to
+        ``False``: the values-only P1 tangent (``fast_assembly``) then keeps
+        every element block and their sum in float64, and the float64 AMGX
+        solve sees K as assembled, with no float32 rounding.  On the paper's
+        depth-8 meshes this took 1 or 2 fewer Newton iterations in half the
+        entries and was never slower (solves 0.62-1.00x as long), at 10-20 %
+        more GPU memory (K's values and the f64 copies of them;
+        baselines/bodyfitted2).  An explicit ``tangent_f64=True`` also applies
+        to P2 tets and float32 solves.  Every other geometry keeps float32;
+        ``NitscheNeoHookean`` has its own rule.
+        """
+        if not isinstance(self.geo, fem.Tetmesh):
+            return wp.float32
+        requested = self.params.get("tangent_f64", None)
+        if requested is None:
+            requested = self.use_mixed_precision and int(self.params.get("elem_order", 1)) == 1
+        return wp.float64 if requested else wp.float32
+
     def _strain_energy_density(self, gradients=None, material_values=None):
         """Return nodal strain-energy density for the current configuration.
         GPU-accelerated via batched torch linalg.

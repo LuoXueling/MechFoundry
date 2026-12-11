@@ -6,7 +6,8 @@ Nitsche hex field.  These tests pin them to ``fem.integrate``, which stays
 the fallback:
 
 * R and K against ``fem.integrate`` at a generic u, in mixed precision (R
-  float64, K float32), with a float64 K, and in single precision;
+  float64, K float64 by default or float32 with ``tangent_f64=False``), and in
+  single precision;
 * K is exactly symmetric, has ``fem.integrate``'s pattern, and is dR/du (a
   central difference of R);
 * the values-only projection is bit-identical to ``fem.project_system_matrix``;
@@ -54,8 +55,9 @@ DEVICES = [
 # Agreement with fem.integrate (relative L2 over all entries).  R is float64 in
 # mixed precision; the paths differ only in the order of the per-point sums and
 # in the volume (|det J| / 6 against the rule's weights times |det J|).  K is
-# float32 by default (AbstractField._tangent_accumulate_dtype): fem.integrate
-# accumulates in float32, the values-only path in float64 with one rounding.
+# float64 by default in mixed precision (NeoHookean._tangent_accumulate_dtype);
+# with a float32 K fem.integrate accumulates in float32, the values-only path in
+# float64 with one rounding.
 TOL_F64 = 1e-13
 TOL_F32 = 2e-6
 
@@ -201,7 +203,6 @@ def make_field(tmp, device, n=(4, 3, 3), hi=(1.0, 1.0, 1.0), mixed=True, cls=Tet
         "load_steps": 1,
         "output_per_step": 0,
         "use_mixed_precision": mixed,
-        "tangent_f64": False,
     }
     params.update(extra)
     if traction is not None:
@@ -296,12 +297,10 @@ def tmp(tmp_path):
     return tmp_path
 
 
-class F64Tangent(TetField):
-    """K in float64 (the hook a subclass may override; the Nitsche field's
-    ``tangent_f64``)."""
-
-    def _tangent_accumulate_dtype(self):
-        return wp.float64
+# K's type (NeoHookean._tangent_accumulate_dtype on a Tetmesh): float64 by
+# default in the float64 solve; ``tangent_f64=False`` keeps float32.
+K32 = {"tangent_f64": False}
+K64 = {"tangent_f64": True}
 
 
 # ---------------------------------------------------------------------------
@@ -321,12 +320,14 @@ class TestParity:
 
     @pytest.mark.parametrize("device", DEVICES)
     @pytest.mark.parametrize(
-        "mixed, cls, tol",
-        [(True, TetField, TOL_F32), (True, F64Tangent, TOL_F64), (False, TetField, TOL_F32)],
-        ids=["mixed-K32", "mixed-K64", "f32"],
+        "mixed, extra, tol",
+        [(True, K32, TOL_F32), (True, {}, TOL_F64), (False, {}, TOL_F32), (False, K64, TOL_F32)],
+        ids=["mixed-K32", "mixed-default-K64", "f32", "f32-K64"],
     )
-    def test_tangent(self, tmp, device, mixed, cls, tol):
-        s = make_field(tmp, device, mixed=mixed, cls=cls)
+    def test_tangent(self, tmp, device, mixed, extra, tol):
+        s = make_field(tmp, device, mixed=mixed, **extra)
+        expected = wp.float64 if (mixed and extra != K32) or extra == K64 else wp.float32
+        assert s._tangent_accumulate_dtype() == expected
         set_smooth_u(s)
         K = values_only_K(s)
         K_ref = reference_tangent(s)
@@ -335,7 +336,7 @@ class TestParity:
         keys_ref, vals_ref = block_keys_values(K_ref)
         assert np.array_equal(keys, keys_ref)  # same pattern, no pruned block
         r = rel(vals, vals_ref)
-        print(f"[{device} {cls.__name__} mixed={mixed}] K rel {r:.2e}")
+        print(f"[{device} {extra} mixed={mixed}] K rel {r:.2e}")
         assert r <= tol
         # Exactly symmetric: block (r, c) is the transpose of (c, r).
         n = K.ncol
@@ -345,7 +346,7 @@ class TestParity:
 
     @pytest.mark.parametrize("device", DEVICES)
     def test_tangent_is_residual_derivative(self, tmp, device):
-        s = make_field(tmp, device, cls=F64Tangent)
+        s = make_field(tmp, device)  # float64 K by default
         set_smooth_u(s)
         K = values_only_K(s)
         u0 = wp.to_torch(s.u.dof_values).clone()
@@ -470,7 +471,7 @@ def test_cantilever_same_newton_and_answer(tmp, device, monkeypatch):
     # the same discrete solution to round-off rather than anywhere inside the
     # Newton tolerance (the native CG on a float32 K floors near 1e-7).
     kw = dict(n=(16, 4, 4), hi=(L, H, H), relative_tol=1e-11, absolute_tol=1e-30,
-              ew_enabled=True, cls=F64Tangent, traction=(lambda c: c[:, 0] > L - 1e-9, t))
+              ew_enabled=True, traction=(lambda c: c[:, 0] > L - 1e-9, t))
     calls = _count_paths(monkeypatch)
     vo = make_field(tmp / "vo", device, **kw)
     vo.forward()
@@ -494,13 +495,7 @@ def test_cantilever_same_newton_and_answer(tmp, device, monkeypatch):
     assert 0.5 * eb < tip < 1.1 * eb
 
 
-@pytest.mark.parametrize("device", DEVICES)
-def test_experiment_tet_neohookean(tmp, device, monkeypatch):
-    """The body-fitted experiment's own ``TetNeoHookean``: clamp mask, side
-    traction table, body force, two load steps, order-2 quadrature, float64
-    kinematics, float32 K and the workflow config, at the experiment's Newton
-    tolerance (rel 1e-6).  Values-only and fem.integrate: same Newton count;
-    u agrees to well inside that tolerance (K differs at float32 round-off)."""
+def _experiment():
     exp = REPO_ROOT / "experiments" / "bodyfitted_vs_nitsche"
     try:
         sys.path.insert(0, str(exp))
@@ -510,6 +505,19 @@ def test_experiment_tet_neohookean(tmp, device, monkeypatch):
     finally:
         if str(exp) in sys.path:
             sys.path.remove(str(exp))
+    return cbn
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("k64", [False, True], ids=["K32-explicit", "K64-default"])
+def test_experiment_tet_neohookean(tmp, device, monkeypatch, k64):
+    """The body-fitted experiment's own ``TetNeoHookean``: clamp mask, side
+    traction table, body force, two load steps, order-2 quadrature, float64
+    kinematics, float64 K by default (float32 with ``tangent_f64=False``) and
+    the workflow config, at the experiment's Newton tolerance (rel 1e-6).
+    Values-only and fem.integrate: same Newton count; u agrees to well inside
+    that tolerance (K differs at float64, or float32, round-off)."""
+    cbn = _experiment()
     from core.fast_assembly import p1_unsupported_reason
 
     X, T = box_tets((12, 3, 3), hi=(3.0, 1.0, 1.0))
@@ -524,7 +532,7 @@ def test_experiment_tet_neohookean(tmp, device, monkeypatch):
             "linear_solver": "cg", "ew_enabled": False, "cg_backend_assembled": "native",
             "use_mixed_precision": True, "relative_tol": 1e-6, "absolute_tol": 1e-30,
             "max_iter": 30, "E": 2.0e3, "nu": 0.35, "B": (0.0, -0.5, 0.0),
-            "tet_side_traction": None,
+            "tet_side_traction": None, **({} if k64 else {"tangent_f64": False}),
         }
         probe = cbn.TetNeoHookean("src.agents_wrapper.fem_workflow.config", override_params=params)
         params["tet_side_traction"] = side_table(probe.geo, lambda c: c[:, 0] > 3.0 - 1e-9,
@@ -537,6 +545,7 @@ def test_experiment_tet_neohookean(tmp, device, monkeypatch):
     assert p1_unsupported_reason(vo) is None
     vo.forward()
     _assert_values_only(calls)
+    assert vo._mesh_cache["K"].scalar_type == (wp.float64 if k64 else wp.float32)
     with monkeypatch.context() as m:
         _fem_integrate_only(m)
         ref = build(tmp / "ref")
@@ -546,6 +555,17 @@ def test_experiment_tet_neohookean(tmp, device, monkeypatch):
           f"u rel Linf {r:.2e}")
     assert vo.newton_iterations == ref.newton_iterations
     assert r <= 1e-7
+
+
+def test_only_p1_tets_default_to_float64_k(tmp):
+    """The float64 default is the P1 tet field's: P2 tets and float32 solves keep
+    float32 unless asked, and an explicit tangent_f64=False wins."""
+    assert make_field(tmp / "a", "cpu", n=(2, 2, 2))._tangent_accumulate_dtype() == wp.float64
+    assert make_field(tmp / "b", "cpu", n=(2, 2, 2), **K32)._tangent_accumulate_dtype() == wp.float32
+    assert make_field(tmp / "c", "cpu", n=(2, 2, 2), mixed=False)._tangent_accumulate_dtype() == wp.float32
+    assert make_field(tmp / "d", "cpu", n=(2, 2, 2), elem_order=2)._tangent_accumulate_dtype() == wp.float32
+    assert make_field(tmp / "e", "cpu", n=(2, 2, 2), elem_order=2,
+                      **K64)._tangent_accumulate_dtype() == wp.float64
 
 
 # ---------------------------------------------------------------------------
