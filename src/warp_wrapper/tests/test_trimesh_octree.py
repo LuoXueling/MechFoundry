@@ -13,6 +13,7 @@ C.  FEA analytical match (parametrised over affine gradients)
 D.  Octree vs regular-grid comparison
 E.  Depth convergence
 F.  Hanging-node constraint verification
+G.  On-disk cache of the explicit-surface SDF bootstrap
 """
 
 import importlib.util
@@ -795,3 +796,94 @@ class TestHangingConstraints:
 
         disp = s.get_displacement()
         _verify_hanging_constraints(disp, octree, tol=1e-8)
+
+
+# ===========================================================================
+# G.  On-disk cache of the explicit-surface SDF bootstrap
+# ===========================================================================
+
+
+def _cache_bootstrap(mesh, cache_dir, depth=6, h=2.0 * 0.75 / 64, center=(0.0, 0.0, 0.0)):
+    """``_init_remeshing_state`` on a bare ShapeOptTrimmed (path A), no solve."""
+    from core.shape_opt import ShapeOptTrimmed
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    s = ShapeOptTrimmed.__new__(ShapeOptTrimmed)
+    logs = []
+    s.log = lambda *a, **k: logs.append(" ".join(map(str, a)))
+    s._design_variable = "sdf"
+    s._sdf_bc_fix_method = "mask"
+    s._remesh_octree_depth = depth
+    s._remesh_init_octree_depth = 4
+    s._octree_cut_request = None
+    params = {
+        "device": device,
+        "sdf_cache_dir": None if cache_dir is None else str(cache_dir),
+        "remeshing_trimesh": {"mesh": mesh, "mesh_center": center, "h_target": h,
+                              "clip_bbox": ((-0.7, -0.7, -0.3), (0.7, 0.7, 0.3))},
+    }
+    s._init_remeshing_state(params)
+    return s, params, logs
+
+
+def _cache_state(s, params):
+    om = params["octree_mesh"]
+    out = {"clean": s._sussman_grid_sdf, "mc_verts": s._mc_verts_norm,
+           "mc_faces": s._mc_faces}
+    out.update({f"oct_{k}": v for k, v in om.items() if torch.is_tensor(v)})
+    out["grid_shape"] = torch.tensor(params["grid_shape"])
+    out["grid_spacing"] = torch.tensor(params["grid_spacing"], dtype=torch.float64)
+    return out
+
+
+def _cache_assert_same(a, b):
+    assert sorted(a) == sorted(b)
+    for k in a:
+        x, y = a[k].cpu(), b[k].cpu()
+        assert x.dtype == y.dtype and x.shape == y.shape, k
+        assert x.numpy().tobytes() == y.numpy().tobytes(), k
+
+
+class TestSdfCache:
+    """The on-disk SDF bootstrap cache (``sdf_cache_dir``): a hit reproduces a
+    miss bitwise, and any change of the mesh or of a setting misses."""
+
+    def test_hit_equals_miss_and_no_cache(self, tmp_path):
+        mesh = trimesh.creation.torus(major_radius=0.5, minor_radius=0.18)
+        ref = _cache_state(*_cache_bootstrap(mesh, None)[:2])
+
+        s, p, logs = _cache_bootstrap(mesh, tmp_path)
+        assert any("SDF cache stored" in m for m in logs)
+        assert len(list(tmp_path.glob("*.npz"))) == 1
+        _cache_assert_same(_cache_state(s, p), ref)
+
+        s, p, logs = _cache_bootstrap(mesh, tmp_path)
+        assert any("SDF cache hit" in m for m in logs)
+        _cache_assert_same(_cache_state(s, p), ref)
+        # The hit also rebuilt the MC BVH state the solver keeps.
+        assert s._mc_wp_mesh is not None and s._mc_surface_is_grid_mc
+
+    def test_changes_miss(self, tmp_path):
+        mesh = trimesh.creation.torus(major_radius=0.5, minor_radius=0.18)
+        _cache_bootstrap(mesh, tmp_path)
+        moved = mesh.copy()
+        moved.vertices[0, 0] += 1e-7
+        changes = (
+            ({}, moved),
+            ({"center": (0.0, 0.0, 0.0234375)}, mesh),
+            ({"depth": 5, "h": 2.0 * 0.75 / 32}, mesh),
+        )
+        for kwargs, m in changes:
+            _, _, logs = _cache_bootstrap(m, tmp_path, **kwargs)
+            assert not any("SDF cache hit" in x for x in logs)
+        assert len(list(tmp_path.glob("*.npz"))) == 4
+
+    def test_damaged_entry_is_a_miss(self, tmp_path):
+        mesh = trimesh.creation.capsule(height=0.6, radius=0.25)
+        s, p, _ = _cache_bootstrap(mesh, tmp_path)
+        ref = _cache_state(s, p)
+        (entry,) = tmp_path.glob("*.npz")
+        entry.write_bytes(entry.read_bytes()[:1000])
+        s, p, logs = _cache_bootstrap(mesh, tmp_path)
+        assert not any("SDF cache hit" in x for x in logs)
+        _cache_assert_same(_cache_state(s, p), ref)

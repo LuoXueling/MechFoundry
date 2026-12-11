@@ -2325,18 +2325,59 @@ class ShapeOptTrimmed(ShapeOpt):
                 f"(h_target={float(trimesh_cfg['h_target']):.6g})."
             )
 
-            # build_octree=False: skip sdf2octree — we build from clean SDF below.
-            init = build_initial_octree_from_trimesh(
-                mesh=trimesh_cfg["mesh"],
-                mesh_center=trimesh_cfg["mesh_center"],
-                h_target=trimesh_cfg["h_target"],
-                octree_depth=self._remesh_octree_depth,
-                init_octree_depth=self._remesh_init_octree_depth,
-                device=device,
-                clip_bbox=trimesh_cfg.get("clip_bbox"),
-                build_octree=False,
-                sdf_truncation=self._sdf_truncation,
-            )
+            # Optional on-disk cache of the raw grid, anchors and clean grid
+            # (remeshing.sdf_cache_*); a hit reproduces them bitwise.  Only a
+            # trimesh source is keyed (a warp.Mesh's arrays live on device).
+            cache_dir = override_params.get("sdf_cache_dir")
+            if cache_dir and not isinstance(source, wp.Mesh):
+                from .remeshing import sdf_cache_key, sdf_cache_load
+
+                clip = trimesh_cfg.get("clip_bbox")
+                cache_key = sdf_cache_key(
+                    np.asarray(ref_vertices),
+                    np.asarray(ref_faces),
+                    {
+                        "path": "remeshing_trimesh",
+                        "mesh_center": [float(x) for x in trimesh_cfg["mesh_center"]],
+                        "h_target": float(trimesh_cfg["h_target"]),
+                        "clip_bbox": None if clip is None
+                        else [[float(x) for x in clip[0]], [float(x) for x in clip[1]]],
+                        "sdf_truncation": float(self._sdf_truncation),
+                        "octree_depth": int(self._remesh_octree_depth),
+                        "init_octree_depth": int(self._remesh_init_octree_depth),
+                    },
+                    device,
+                )
+                cached = sdf_cache_load(cache_dir, cache_key, device)
+            else:
+                cache_dir, cached = None, None
+
+            if cached is not None:
+                init = {
+                    "bg_grid_sdf": cached["raw_sdf"],
+                    "init_grid_h16": cached["raw_sdf"],
+                    "init_anchors": cached["anchors"],
+                    "axis_scale": cached["axis_scale"],
+                    "geo_min": cached["geo_min"],
+                    "grid_shape": cached["grid_shape"],
+                    "grid_spacing": cached["grid_spacing"],
+                }
+                if cached["clip_bbox"] is not None:
+                    init["clip_bbox"] = tuple(tuple(c) for c in cached["clip_bbox"])
+                self.log(f"ShapeOptTrimmed: SDF cache hit {cache_key[:12]} in {cache_dir}")
+            else:
+                # build_octree=False: skip sdf2octree — we build from clean SDF below.
+                init = build_initial_octree_from_trimesh(
+                    mesh=trimesh_cfg["mesh"],
+                    mesh_center=trimesh_cfg["mesh_center"],
+                    h_target=trimesh_cfg["h_target"],
+                    octree_depth=self._remesh_octree_depth,
+                    init_octree_depth=self._remesh_init_octree_depth,
+                    device=device,
+                    clip_bbox=trimesh_cfg.get("clip_bbox"),
+                    build_octree=False,
+                    sdf_truncation=self._sdf_truncation,
+                )
 
             grid_shape = tuple(init["grid_shape"])
             bg_n = grid_shape[0]
@@ -2355,6 +2396,7 @@ class ShapeOptTrimmed(ShapeOpt):
         else:
             from .octree_hierarchy import hierarchical_extraction as _hierarchical_extraction
 
+            cache_dir, cached = None, None
             geo_func_cfg = override_params.pop("remeshing_geo_func")
             geo_func_init = geo_func_cfg["geo_func"]
             clip_bbox_raw = geo_func_cfg.get("clip_bbox", None)
@@ -2476,7 +2518,33 @@ class ShapeOptTrimmed(ShapeOpt):
             f"axis_scale={[f'{s:.4f}' for s in axis_scale]}, "
             f"bg grid {grid_shape} — running MC reinit..."
         )
-        clean_sdf = self._mc_reinit_bg_grid(raw_sdf)
+        if cached is not None:
+            # The MC surface and its BVH are state of their own (BC selectors,
+            # _mc_geo_func); only the bg-grid query is skipped.
+            self._build_mc_surface_and_bvh(raw_sdf)
+            clean_sdf = cached["clean_sdf"].reshape(grid_shape)
+        else:
+            clean_sdf = self._mc_reinit_bg_grid(raw_sdf)
+            if cache_dir:
+                from .remeshing import sdf_cache_store
+
+                path = sdf_cache_store(
+                    cache_dir,
+                    cache_key,
+                    {"raw_sdf": raw_sdf, "anchors": _init_anchors, "clean_sdf": clean_sdf},
+                    {
+                        "axis_scale": [float(x) for x in axis_scale],
+                        "geo_min": [float(x) for x in geo_min],
+                        "grid_shape": [int(x) for x in grid_shape],
+                        "grid_spacing": [float(x) for x in grid_spacing],
+                        "clip_bbox": None if clip_bbox_raw is None
+                        else [list(map(float, clip_bbox_raw[0])), list(map(float, clip_bbox_raw[1]))],
+                    },
+                )
+                self.log(
+                    f"ShapeOptTrimmed: SDF cache {'stored' if path else 'not writable'} "
+                    f"{cache_key[:12]} in {cache_dir}"
+                )
         self._sussman_grid_sdf = clean_sdf
 
         # Path B only: the decoder output has gradient ~0.1/cell while the

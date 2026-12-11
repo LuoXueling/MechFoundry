@@ -15,6 +15,13 @@ points in the SAME normalized cube space, so we never have to coordinate
 transform inside the geometric callback.
 """
 
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+
+import numpy as np
 import torch
 
 from .octree_cut import octree_frame_dict, sdf2octree
@@ -1060,6 +1067,124 @@ def build_initial_octree_from_trimesh(
 
     result["octree_mesh"] = octree_mesh
     return result
+
+
+# ---------------------------------------------------------------------------
+# On-disk cache of the explicit-surface SDF bootstrap (``sdf_cache_dir``)
+# ---------------------------------------------------------------------------
+#
+# ``ShapeOptTrimmed._init_remeshing_state`` spends most of its time on two
+# queries of a surface mesh: ``hierarchical_extraction`` against the input
+# mesh (raw bg-grid SDF + refinement anchors) and the marching-cubes reinit of
+# the whole bg grid (clean SDF).  Both are deterministic functions of the mesh
+# and a handful of settings, so a cache entry stores their outputs and a hit
+# reproduces the same arrays bitwise.
+#
+# The key hashes the mesh's vertex and face arrays (dtype, shape and bytes),
+# every argument of the bootstrap that affects the output, and a fingerprint of
+# the code and numerics that produce it: the source of the modules on the path,
+# the Warp and torch versions and the device name.  Any change there misses.
+#
+# Entries are single ``.npz`` files written atomically; a damaged or foreign
+# entry is treated as a miss.  Nothing is evicted: the caller owns the folder.
+
+# Bump when the stored layout changes.
+SDF_CACHE_FORMAT = 1
+
+# Modules whose code determines the cached arrays.
+_SDF_CACHE_SOURCES = (
+    "analytical_sdf.py",
+    "octree_hierarchy.py",
+    "octree_cut.py",
+    "remeshing.py",
+    "shape_opt.py",
+)
+_sdf_cache_fingerprint_value = None
+
+
+def _sdf_cache_fingerprint():
+    global _sdf_cache_fingerprint_value
+    if _sdf_cache_fingerprint_value is None:
+        import warp as wp
+
+        h = hashlib.blake2b(digest_size=16)
+        here = Path(__file__).resolve().parent
+        for name in _SDF_CACHE_SOURCES:
+            h.update(name.encode())
+            h.update((here / name).read_bytes())
+        h.update(f"warp {wp.__version__} torch {torch.__version__}".encode())
+        _sdf_cache_fingerprint_value = h.hexdigest()
+    return _sdf_cache_fingerprint_value
+
+
+def _sdf_cache_device_name(device):
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        return torch.cuda.get_device_name(dev)
+    return dev.type
+
+
+def _sdf_cache_hash_array(h, a):
+    a = np.ascontiguousarray(a)
+    h.update(f"{a.dtype.str}{a.shape}".encode())
+    h.update(memoryview(a).cast("B"))
+
+
+def sdf_cache_key(vertices, faces, settings, device):
+    """Hex key of one bootstrap: mesh arrays + ``settings`` (a JSON-able dict
+    of every argument that affects the output) + code fingerprint + device."""
+    h = hashlib.blake2b(digest_size=20)
+    h.update(
+        f"format {SDF_CACHE_FORMAT} code {_sdf_cache_fingerprint()} "
+        f"device {_sdf_cache_device_name(device)}".encode()
+    )
+    h.update(json.dumps(settings, sort_keys=True, default=repr).encode())
+    _sdf_cache_hash_array(h, np.asarray(vertices))
+    _sdf_cache_hash_array(h, np.asarray(faces))
+    return h.hexdigest()
+
+
+def sdf_cache_load(cache_dir, key, device):
+    """The stored entry as ``{name: tensor | value}`` or ``None`` on a miss."""
+    path = Path(cache_dir) / f"{key}.npz"
+    if not path.is_file():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            meta = json.loads(str(z["meta"]))
+            if meta.get("key") != key:
+                return None
+            out = {k: torch.from_numpy(z[k]).to(device) for k in meta["tensors"]}
+        out.update(meta["values"])
+        return out
+    except Exception:  # noqa: BLE001  (a damaged entry is a miss)
+        return None
+
+
+def sdf_cache_store(cache_dir, key, tensors, values):
+    """Write one entry atomically.  ``tensors``: name → tensor; ``values``:
+    JSON-able extras.  Returns the path, or ``None`` if it could not be written."""
+    cache_dir = Path(cache_dir)
+    tmp = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "key": key,
+            "format": SDF_CACHE_FORMAT,
+            "tensors": sorted(tensors),
+            "values": values,
+        }
+        arrays = {k: v.detach().cpu().numpy() for k, v in tensors.items()}
+        fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=".tmp-", suffix=".npz")
+        with os.fdopen(fd, "wb") as fh:
+            np.savez(fh, meta=np.array(json.dumps(meta)), **arrays)
+        final = cache_dir / f"{key}.npz"
+        os.replace(tmp, final)
+        return final
+    except OSError:
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)
+        return None
 
 
 # ---------------------------------------------------------------------------
