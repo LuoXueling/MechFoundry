@@ -65,6 +65,124 @@ def _unsigned_dist_kernel(
 
 
 @wp.kernel
+def _grid_sdf_kernel(
+    mesh_id: wp.uint64,
+    xs: wp.array(dtype=wp.float32),
+    ys: wp.array(dtype=wp.float32),
+    zs: wp.array(dtype=wp.float32),
+    level_set: wp.array(dtype=wp.float32),
+    raw_sign: int,
+    negate: int,
+    max_dist: float,
+    sentinel_dist: float,
+    sentinel_value: float,
+    sdf_out: wp.array(dtype=wp.float32),
+    n_sentinel: wp.array(dtype=wp.int32),
+):
+    """Signed distance at the nodes of an ``ij``-ordered structured grid.
+
+    Node ``(i, j, k)`` sits at ``(xs[i], ys[j], zs[k])``; ``tid`` follows
+    ``ij`` order (``z`` fastest).  With ``raw_sign`` the sign is the side of
+    ``level_set`` (the grid the surface was extracted from) that marching
+    cubes put the node on, ``level_set >= 0`` outside, and only the unsigned
+    distance is queried; otherwise the winding-number query decides it (and
+    ``negate`` flips it).  A node with no triangle within ``max_dist``, or at
+    ``sentinel_dist`` or farther, gets ``sentinel_value`` on its
+    ``level_set`` side (``0`` counts as outside); ``n_sentinel[0]`` counts them.
+    """
+    tid = wp.tid()
+    nz = zs.shape[0]
+    ny = ys.shape[0]
+    k = tid % nz
+    j = (tid / nz) % ny
+    i = tid / (nz * ny)
+    p = wp.vec3(xs[i], ys[j], zs[k])
+    d = max_dist
+    if raw_sign != 0:
+        q = wp.mesh_query_point_no_sign(mesh_id, p, max_dist)
+        if q.result:
+            cp = wp.mesh_eval_position(mesh_id, q.face, q.u, q.v)
+            d = wp.length(cp - p)
+        if level_set[tid] < 0.0:
+            d = -d
+    else:
+        q = wp.mesh_query_point_sign_winding_number(mesh_id, p, max_dist)
+        if q.result:
+            cp = wp.mesh_eval_position(mesh_id, q.face, q.u, q.v)
+            d = wp.length(cp - p) * q.sign
+        if negate != 0:
+            d = -d
+    if wp.abs(d) >= sentinel_dist:
+        wp.atomic_add(n_sentinel, 0, 1)
+        if level_set[tid] < 0.0:
+            d = -sentinel_value
+        else:
+            d = sentinel_value
+    sdf_out[tid] = d
+
+
+def compute_grid_sdf(
+    wp_mesh,
+    axis_coords,
+    level_set: torch.Tensor,
+    raw_sign: bool,
+    negate: bool,
+    max_dist: float,
+    sentinel_dist: float,
+    sentinel_value: float,
+    device: str = "cuda",
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Signed distance from every node of a structured grid to ``wp_mesh``.
+
+    ``axis_coords`` are the three float32 node-coordinate vectors (in the
+    mesh's coordinate system); the grid is their ``ij`` tensor product, the
+    order of ``level_set.reshape(-1)``.  The points are formed in the kernel,
+    so no ``(N, 3)`` point array is materialised.  See ``_grid_sdf_kernel``
+    for ``raw_sign``, ``negate`` and the sentinel rule.  Returns the
+    ``(M,)`` float32 values and the number of sentinel nodes (a 0-d device
+    tensor, so the caller decides when to synchronise).
+
+    With ``raw_sign=False`` the value at a node is bitwise the one of
+    ``compute_nodal_sdf`` at the same float32 point followed by the sentinel
+    replacement ``where(|v| >= sentinel_dist, s * sentinel_value, v)`` with
+    ``s = +1`` where ``level_set >= 0`` and ``-1`` elsewhere.  Both queries
+    traverse the BVH identically, so with ``raw_sign=True`` only the sign can
+    differ, and only where the winding number disagrees with the side
+    marching cubes assigned.
+    """
+    xs, ys, zs = (
+        c.detach().to(device=device, dtype=torch.float32).contiguous()
+        for c in axis_coords
+    )
+    ls = level_set.detach().to(device=device, dtype=torch.float32).reshape(-1).contiguous()
+    M = int(ls.shape[0])
+    if M != xs.shape[0] * ys.shape[0] * zs.shape[0]:
+        raise ValueError("level_set size does not match the axis coordinates")
+    out = torch.empty(M, dtype=torch.float32, device=device)
+    n_sentinel = torch.zeros(1, dtype=torch.int32, device=device)
+    wp.launch(
+        _grid_sdf_kernel,
+        dim=M,
+        inputs=[
+            wp_mesh.id,
+            wp.from_torch(xs, dtype=wp.float32),
+            wp.from_torch(ys, dtype=wp.float32),
+            wp.from_torch(zs, dtype=wp.float32),
+            wp.from_torch(ls, dtype=wp.float32),
+            int(bool(raw_sign)),
+            int(bool(negate)),
+            float(max_dist),
+            float(sentinel_dist),
+            float(sentinel_value),
+            wp.from_torch(out, dtype=wp.float32),
+            wp.from_torch(n_sentinel, dtype=wp.int32),
+        ],
+        device=device,
+    )
+    return out, n_sentinel[0]
+
+
+@wp.kernel
 def _closest_point_kernel(
     mesh_id: wp.uint64,
     points: wp.array(dtype=wp.vec3),

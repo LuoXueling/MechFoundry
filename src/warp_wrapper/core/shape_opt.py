@@ -899,6 +899,11 @@ class ShapeOpt(NitscheNeoHookean):
     @staticmethod
     def _eikonal_grad_mag(sdf_3d, dx, dy, dz):
         """Mean |∇SDF| via central differences (interior nodes only)."""
+        return float(ShapeOpt._eikonal_grad_mag_t(sdf_3d, dx, dy, dz).item())
+
+    @staticmethod
+    def _eikonal_grad_mag_t(sdf_3d, dx, dy, dz):
+        """``_eikonal_grad_mag`` as a 0-d device tensor (no host sync)."""
         gx = (sdf_3d[2:, :, :] - sdf_3d[:-2, :, :]) / (2 * dx)
         gy = (sdf_3d[:, 2:, :] - sdf_3d[:, :-2, :]) / (2 * dy)
         gz = (sdf_3d[:, :, 2:] - sdf_3d[:, :, :-2]) / (2 * dz)
@@ -907,7 +912,7 @@ class ShapeOpt(NitscheNeoHookean):
         gy = gy[1:-1, :, 1:-1]
         gz = gz[1:-1, 1:-1, :]
         mag = torch.sqrt(gx**2 + gy**2 + gz**2)
-        return float(mag.mean().item())
+        return mag.mean()
 
     def _preprocess_optimized(self, tape=None):
         """Sync SDF from self.e, rebuild all Nitsche state for new geometry."""
@@ -2781,14 +2786,30 @@ class ShapeOptTrimmed(ShapeOpt):
         if n_drop > 0:
             self.log(f"  MC filter: dropped {n_drop} non-watertight CC face(s)")
             faces = faces[keep]
+        n_faces_mc = int(faces.shape[0])
         verts_norm, faces = _close_open_loops(verts_norm, faces)
+        # The surface is exactly the marching-cubes surface of ``grid_sdf_phys``
+        # (nothing dropped, capped, pinned or stitched).  Marching cubes puts a
+        # node with value >= 0 outside and < 0 inside, and its closed surface
+        # crosses every grid edge between the two classes once, so that
+        # classification is the node's side of the surface:
+        # ``_mc_reinit_bg_grid`` then takes the sign from the grid and queries
+        # only the distance.
+        # A precomputed surface comes from another (unscaled) grid.
+        unmodified = (
+            _precomputed is None
+            and n_drop == 0
+            and int(faces.shape[0]) == n_faces_mc
+        )
 
         # Apply BC fix before building BVH.  Both methods are skipped during
         # _init_remeshing_state (before parent __init__ / _init_bc_graft).
         if self._sdf_bc_fix_method == "graft" and hasattr(self, "_bc_init_wp_mesh"):
             # Snap BC-region vertices to nearest point on initial surface.
             self.log("  BC graft: snapping BC-region vertices to initial surface")
-            verts_norm = self._pin_bc_verts_to_initial_surface(verts_norm)
+            pinned = self._pin_bc_verts_to_initial_surface(verts_norm)
+            unmodified = unmodified and pinned is verts_norm
+            verts_norm = pinned
         elif self._sdf_bc_fix_method == "zip" and hasattr(self, "_bc_zip_patch"):
             # Neighborhood-expansion stitch: for each cached BC patch, select
             # the active base-mesh region by scaled-AABB, validate (expand if
@@ -2797,6 +2818,7 @@ class ShapeOptTrimmed(ShapeOpt):
 
             bc_patches = self._bc_zip_patch.get("components", [])
             if bc_patches:
+                unmodified = False
                 self.log(
                     f"  BC zip: stitching {len(bc_patches)} cached patch(es) "
                     f"into MC surface"
@@ -2840,6 +2862,7 @@ class ShapeOptTrimmed(ShapeOpt):
         self._mc_verts_norm = verts_norm
         self._mc_faces = faces
         self._mc_bbox_diag_phys = bbox_diag
+        self._mc_surface_is_grid_mc = unmodified
         return self._mc_geo_func()
 
     def _mc_reinit_bg_grid(self, grid_sdf_phys):
@@ -2847,9 +2870,16 @@ class ShapeOptTrimmed(ShapeOpt):
 
         Also caches the MC BVH (via ``_build_mc_surface_and_bvh``) so the
         subsequent remesh step can reuse it when ``remeshing_method='marchingcubes'``.
+
+        When the BVH surface is the unmodified marching-cubes surface of
+        ``grid_sdf_phys`` (``_mc_surface_is_grid_mc``), a node's side of it is
+        its marching-cubes class (``>= 0`` outside), so the sign is read from
+        ``grid_sdf_phys`` and only the unsigned distance is queried.  The
+        distance is bitwise the one the winding-number query returns (same BVH
+        traversal).  Otherwise (dropped/capped components, BC graft or zip)
+        the winding number decides the sign, as before.
         """
-        from .analytical_sdf import compute_nodal_sdf
-        from .remeshing import cube_grid_points_normalized
+        from .analytical_sdf import compute_grid_sdf
 
         # Build BVH; consume preseed if available (avoids duplicate MC extraction
         # when sub-branch B already extracted the surface for axis_scale computation).
@@ -2859,37 +2889,41 @@ class ShapeOptTrimmed(ShapeOpt):
         self._build_mc_surface_and_bvh(grid_sdf_phys, _precomputed=_preseed)
 
         n = self._sussman_grid_shape[0]
-        # Query at all bg-grid points in physical space.
-        grid_pts_norm = cube_grid_points_normalized(
-            n, device=self._remesh_device, dtype=torch.float64
+        # Bg-grid node coordinates per axis, physical space: the same float64
+        # map and float32 rounding as for the full (n^3, 3) point array, which
+        # the kernel never needs.
+        lin = torch.linspace(
+            -1.0, 1.0, n, device=self._remesh_device, dtype=torch.float64
         )
-        grid_pts_phys = self._normalized_to_physical(grid_pts_norm).float()
-        cleaned_phys = compute_nodal_sdf(
+        axes = self._normalized_to_physical(lin.unsqueeze(1).expand(n, 3)).float()
+        bbox_diag = self._mc_bbox_diag_phys
+        # Sentinel handling: for points too far from the surface (|sdf| >= 9.9*bbox),
+        # keep the old sign from the bg grid but cap magnitude.
+        cleaned_phys, n_sent = compute_grid_sdf(
             self._mc_wp_mesh,
-            grid_pts_phys,
-            self._mc_wp_negate,
-            max_dist=10.0 * self._mc_bbox_diag_phys,
+            (axes[:, 0], axes[:, 1], axes[:, 2]),
+            grid_sdf_phys,
+            raw_sign=bool(getattr(self, "_mc_surface_is_grid_mc", False)),
+            negate=self._mc_wp_negate,
+            max_dist=10.0 * bbox_diag,
+            sentinel_dist=9.9 * bbox_diag,
+            sentinel_value=bbox_diag,
             device=self._remesh_device,
         )
-        # Sentinel handling: for points too far from the surface (|sdf| ≥ 9.9*max_dist),
-        # keep the old sign from the bg grid but cap magnitude.
-        sentinel = cleaned_phys.abs() >= 9.9 * self._mc_bbox_diag_phys
-        if sentinel.any():
-            old_sign = torch.sign(grid_sdf_phys.reshape(-1))
-            old_sign[old_sign == 0] = 1.0
-            cleaned_phys = torch.where(
-                sentinel, old_sign * self._mc_bbox_diag_phys, cleaned_phys
-            )
-        n_sent = int(sentinel.sum().item())
         cleaned_grid = cleaned_phys.reshape(self._sussman_grid_shape)
         dx, dy, dz = self._sussman_grid_spacing
-        grad_before = ShapeOpt._eikonal_grad_mag(
+        grad_before = ShapeOpt._eikonal_grad_mag_t(
             grid_sdf_phys.reshape(self._sussman_grid_shape),
             dx,
             dy,
             dz,
         )
-        grad_after = ShapeOpt._eikonal_grad_mag(cleaned_grid, dx, dy, dz)
+        grad_after = ShapeOpt._eikonal_grad_mag_t(cleaned_grid, dx, dy, dz)
+        # One device-to-host transfer for the log line.
+        n_sent, grad_before, grad_after = torch.stack(
+            [n_sent.double(), grad_before.double(), grad_after.double()]
+        ).tolist()
+        n_sent = int(n_sent)
         self.log(
             f"  SDF reinit (MC): {n}^3 bg grid, {n_sent} sentinels clamped, "
             f"|∇φ| mean {grad_before:.4f}→{grad_after:.4f}, "
