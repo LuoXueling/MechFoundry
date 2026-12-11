@@ -33,7 +33,7 @@ the final trajectory or figure.
 | Task | Example | Production reference | Additional evidence |
 |---|---|---|---|
 | Image/text/scribble decoding | `geometry/image_to_octree`, `geometry/text_scribble_to_surface` | `src/triposg_wrapper/triposg_pipeline_wrapper.py` | vendored TripoSG inference scripts |
-| Surface/latent conversion | `geometry/mesh_to_latent_octree` | `src/triposg_wrapper/utils.py` | `src/warp_wrapper/tests/test_latent_shape_opt.py` |
+| Surface/latent conversion | `geometry/mesh_to_latent_octree` | `src/triposg_wrapper/utils.py`, `src/warp_wrapper/core/octree_cut.py` | `src/warp_wrapper/tests/test_latent_shape_opt.py` |
 | Surface mesh to octree | `geometry/surface_mesh_to_octree` | `src/triposg_wrapper/trimesh_sdf.py` | `illustrations/sdfoctree/prep_octree_sdf.py` |
 | Nitsche forward solve | `analysis/nitsche_comparison`, `analysis/bunny_nitsche` | `src/warp_wrapper/core/nitsche_field.py` | Nitsche tests and `illustrations/nitsche/` |
 | Surface selectors | `boundary_conditions/manual_bunny_regions`, `automatic_bunny_ears` | `src/warp_wrapper/core/bc_surface_selectors.py` | selector tests and `illustrations/bcregion/` |

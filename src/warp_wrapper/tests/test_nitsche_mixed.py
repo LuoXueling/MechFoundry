@@ -10,7 +10,6 @@ Run with:
 """
 
 import sys
-import types
 from pathlib import Path
 
 import numpy as np
@@ -43,43 +42,14 @@ def _contract_vec3d(
 PROJECT_SRC = ROOT_DIR.parent.parent / "src"
 
 
-def _load_source_module(name: str, path: Path, strip_relative: bool = False):
-    source = path.read_text()
-    if strip_relative:
-        lines = source.split("\n")
-        clean = []
-        for line in lines:
-            if line.strip().startswith("from ."):
-                clean.append("pass  # skipped relative import")
-            else:
-                clean.append(line)
-        source = "\n".join(clean)
-    mod = types.ModuleType(name)
-    mod.__file__ = str(path)
-    exec(compile(source, str(path), "exec"), mod.__dict__)
-    return mod
-
-
 def _import_project_modules():
-    he_mod = _load_source_module(
-        "_proj_he", PROJECT_SRC / "triposg_wrapper" / "hierarchical_extraction.py"
-    )
-    utils_mod = _load_source_module(
-        "_proj_utils", PROJECT_SRC / "triposg_wrapper" / "utils.py", strip_relative=True
-    )
-    ts_path = PROJECT_SRC / "triposg_wrapper" / "trimesh_sdf.py"
-    ts_source = ts_path.read_text()
-    lines = ts_source.split("\n")
-    clean = [
-        "pass  # skipped relative import" if line.strip().startswith("from .") else line
-        for line in lines
-    ]
-    ts_mod = types.ModuleType("_proj_trimesh_sdf")
-    ts_mod.__file__ = str(ts_path)
-    ts_mod.__dict__["hierarchical_extraction"] = he_mod.hierarchical_extraction
-    ts_mod.__dict__["_sdf2octree_fn"] = utils_mod.sdf2octree
-    exec(compile("\n".join(clean), str(ts_path), "exec"), ts_mod.__dict__)
-    return ts_mod, utils_mod.sdf2octree
+    """``trimesh_sdf`` (trimesh -> SDF -> octree) and the solver's ``sdf2octree``."""
+    if str(PROJECT_SRC.parent) not in sys.path:
+        sys.path.append(str(PROJECT_SRC.parent))
+    from src.triposg_wrapper import trimesh_sdf
+    from core.octree_cut import sdf2octree
+
+    return trimesh_sdf, sdf2octree
 
 
 try:
@@ -331,6 +301,10 @@ class TestMixedPrecision:
 
         # SDF boundary path: the only recorded operation is body-load
         # assembly because u=0 makes the neo-Hookean internal residual zero.
+        # A plain NitscheNeoHookean keeps e = 1; the tape pass reads e as the
+        # SDF, so copy the SDF in first (as ShapeOpt holds it).
+        e = wp.to_torch(s.e.dof_values)
+        e.copy_(s._sdf_nodal.to(e.dtype).reshape(e.shape))
         s.e.dof_values.requires_grad = True
         tape_sdf = wp.Tape()
         s._current_preprocessed_e = s._preprocess_optimized(tape=tape_sdf)
@@ -404,8 +378,11 @@ class TestMixedPrecision:
         torch.testing.assert_close(
             wp.to_torch(residual_sdf_uncached), residual_sdf_t, rtol=1e-11, atol=1e-12
         )
+        # The SDF VJP sums float32 QP gradients with atomics, whose order
+        # varies on the GPU (bit-identical on the CPU): float32 tolerance.
         torch.testing.assert_close(
-            wp.to_torch(s.e.dof_values.grad), g_sdf, rtol=1e-10, atol=1e-12
+            wp.to_torch(s.e.dof_values.grad), g_sdf, rtol=1e-5,
+            atol=1e-6 * g_sdf.abs().max().item(),
         )
 
         # Hidden-phi interior path: use the same Nitsche instance with a unit

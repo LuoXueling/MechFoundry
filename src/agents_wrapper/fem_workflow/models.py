@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import tempfile
 from enum import Enum
 from pathlib import Path
@@ -547,8 +548,10 @@ class MaterialParameters(BaseModel):
 BC_FIX_METHODS: tuple[str, ...] = ("zip", "mask")
 # The settings card's linear-solver choices, first the default, and the label
 # each is shown with.  run_forward maps them to the solver's cg_backend_assembled.
-LINEAR_SOLVERS: tuple[str, ...] = ("jaxamg", "pyamgx")
-LINEAR_SOLVER_LABELS: dict[str, str] = {"jaxamg": "JAX-AMG (default)", "pyamgx": "pyamgx"}
+LINEAR_SOLVERS: tuple[str, ...] = ("gmg", "jaxamg", "pyamgx")
+LINEAR_SOLVER_LABELS: dict[str, str] = {
+    "gmg": "Geometric multigrid (default)", "jaxamg": "JAX-AMG", "pyamgx": "pyamgx",
+}
 
 
 # The marker optimization_failure_advice() puts in a message, so a caller that
@@ -688,13 +691,24 @@ class ShapeOptSettings(BaseModel):
     # elements otherwise drive beta thousands of times above E, and the condition
     # number follows.  None leaves it uncapped.
     beta_max_over_e: float | None = Field(default=None, gt=0)
-    # The assembled system's AMG backend.  "jaxamg" is the solve this workflow
-    # has always run (cg_backend_assembled="amgx": JAX-AMG, or pyamgx only when
-    # JAX-AMG cannot be imported), so settings stored without the key keep it.
-    # "pyamgx" runs the same AMGX AMG but keeps its last iterate whatever AMGX
-    # reports, so Newton's residual check is what validates the solve; it helps
-    # an ill-conditioned case where JAX-AMG raises at Newton iteration 0.
-    linear_solver: Literal["jaxamg", "pyamgx"] = "jaxamg"
+    # The assembled system's backend.  "gmg" (the default since stage C5c) is
+    # the octree geometric multigrid; it falls back to JAX-AMG on its own if a
+    # solve fails, and settings stored without the key run it.  "jaxamg" is
+    # the AMGX solve this workflow ran before (cg_backend_assembled="amgx":
+    # JAX-AMG, or pyamgx only when JAX-AMG cannot be imported).  "pyamgx" runs
+    # the same AMGX AMG but keeps its last iterate whatever AMGX reports, so
+    # Newton's residual check is what validates the solve; it helps an
+    # ill-conditioned case where JAX-AMG raises at Newton iteration 0.
+    linear_solver: Literal["gmg", "jaxamg", "pyamgx"] = "gmg"
+    # Assemble the tangent in float64 (both precisions above assemble it in float32).
+    # A recovery step only, never a default: a nearly singular float32 tangent that
+    # GMG finds indefinite converged on GMG in float64 in 3 Newton iterations, but a
+    # tangent indefinite in float64 too ran 29 % slower (known_issues.md #10).  So it
+    # is accepted only with ``tangent_f64_evidence``, the log line of a failed solve
+    # in which GMG found the float32 tangent indefinite, which the operator runner
+    # copies there itself (``tangent_f64_problem``; run_forward refuses it otherwise).
+    tangent_f64: bool = False
+    tangent_f64_evidence: str | None = None
     # How BC patches survive a design update.  "mask" freezes the SDF on the
     # BC region; "zip" (the exact iteration-0 patch stitched back every remesh)
     # is the alternative.  The solver core's "graft" (snap BC vertices to the
@@ -787,6 +801,37 @@ class ShapeOptSettings(BaseModel):
         if self.remesh_init_octree_depth > self.remesh_octree_depth:
             raise ValueError("initial octree depth cannot exceed final octree depth")
         return self
+
+
+# The solver log lines in which GMG declares a tangent indefinite (core/gmg.py and the
+# RuntimeErrors of core/gmg.py it quotes): a search direction or the preconditioner with p·Kp or
+# r·z at or below zero, or a level that is not positive (semi-)definite.  GMG then hands the
+# solve to its fallback; with a float32 tangent this is the evidence for ``tangent_f64``.
+GMG_INDEFINITE = re.compile(
+    r"\[GMG\] (?:solve failed|disabled on this mesh) \(.*?"
+    r"(?:not positive (?:semi-)?definite|non-positive diagonal)")
+
+
+def tangent_f64_problem(settings: ShapeOptSettings) -> str | None:
+    """Why these settings may not assemble the tangent in float64, or None.
+
+    ``tangent_f64`` is a recovery step: a forward solve on GMG, after a failed solve whose log
+    showed GMG finding the float32 tangent indefinite (``tangent_f64_evidence``).  Shape
+    optimization is excluded: it re-solves every design with the costlier assembly, keeps the
+    float64 K through each adjoint, and the evidence was one design's."""
+    if not settings.tangent_f64:
+        return None
+    head = "tangent_f64 (a float64 tangent) is a recovery step only"
+    if settings.run_mode != "forward":
+        return f"{head}, for forward solves: not with run_mode {settings.run_mode!r}"
+    if settings.linear_solver != "gmg":
+        return (f"{head}, for GMG's indefinite float32 tangent: not with linear_solver "
+                f"{settings.linear_solver!r}")
+    if not GMG_INDEFINITE.search(settings.tangent_f64_evidence or ""):
+        return (f"{head}: it needs tangent_f64_evidence, the log line of a failed solve in which "
+                "GMG found the float32 tangent indefinite ('[GMG] solve failed (... not positive "
+                "definite ...)'); the operator runner offers it after such a solve")
+    return None
 
 
 class GeometryGenerationSettings(BaseModel):

@@ -4024,6 +4024,42 @@ def test_shape_opt_settings_are_validated():
     assert migrated.preset_version == 2
 
 
+def test_a_float64_tangent_is_accepted_only_as_the_gmg_recovery_step():
+    import inspect
+
+    from src.agents_wrapper.fem_workflow.models import tangent_f64_problem
+
+    evidence = ("[GMG] solve failed (RuntimeError: K is not positive definite on the search "
+                "direction (p·Kp = -9.054e-03)); using 'amgx'")
+    # the schema takes it (stored settings load), off by default
+    assert ShapeOptSettings().tangent_f64 is False
+    assert tangent_f64_problem(ShapeOptSettings()) is None
+    assert tangent_f64_problem(ShapeOptSettings(tangent_f64=True, tangent_f64_evidence=evidence)) is None
+    for line in ("[GMG] disabled on this mesh (RuntimeError: GMG coarse matrix (level 2) is not "
+                 "positive semi-definite); solving with 'amgx'",
+                 "[GMG] solve failed (RuntimeError: GMG preconditioner is not positive definite "
+                 "(r·z = -8.269e-08)); using 'amgx'"):
+        assert tangent_f64_problem(ShapeOptSettings(tangent_f64=True, tangent_f64_evidence=line)) is None
+    # refused without the evidence, with other evidence, off GMG, or for shape optimization
+    refused = [
+        ShapeOptSettings(tangent_f64=True),
+        ShapeOptSettings(tangent_f64=True, tangent_f64_evidence="[GMG] not converged in 200 iterations"),
+        ShapeOptSettings(tangent_f64=True, tangent_f64_evidence=evidence, linear_solver="pyamgx"),
+        ShapeOptSettings(tangent_f64=True, tangent_f64_evidence=evidence, linear_solver="jaxamg"),
+        ShapeOptSettings(tangent_f64=True, tangent_f64_evidence=evidence, run_mode="shape_optimization"),
+    ]
+    for settings in refused:
+        assert "recovery step" in tangent_f64_problem(settings)
+        with pytest.raises(ValueError, match="recovery step"):
+            workflow_tool._require_tangent_f64_allowed(settings)
+    # evidence alone turns nothing on
+    assert tangent_f64_problem(ShapeOptSettings(tangent_f64_evidence=evidence)) is None
+    # run_forward and build_case check it, and the solver gets the setting, not a constant
+    assert "_require_tangent_f64_allowed(settings)" in inspect.getsource(workflow_tool.run_forward)
+    assert "_require_tangent_f64_allowed(settings)" in inspect.getsource(workflow_tool.build_case)
+    assert '"tangent_f64": settings.tangent_f64,' in inspect.getsource(workflow_tool.run_forward)
+
+
 def test_build_case_carries_shape_opt_settings(tmp_path):
     import numpy as np
 
@@ -5900,11 +5936,11 @@ def test_a_path_too_long_for_its_line_loses_its_beginning():
 def _idle_generate_surface(monkeypatch):
     """Import the generator script without the GPU stack it normally needs.
 
-    The script imports torch and the TripoSG wrapper at module scope, neither of
-    which is installed in the environment the tests run in -- but the part under
-    test here is its socket loop, which touches none of it.  Stubs for the four
-    names it imports are enough to reach that loop, and loading the file by path
-    keeps this copy out of the way of anything else that imports it.
+    The script imports torch, the TripoSG wrapper and the solver's octree code at
+    module scope, none of which is installed in the environment the tests run in --
+    but the part under test here is its socket loop, which touches none of it.
+    Stubs for the names it imports are enough to reach that loop, and loading the
+    file by path keeps this copy out of the way of anything else that imports it.
     """
     import importlib.util
     import sys
@@ -5916,9 +5952,10 @@ def _idle_generate_surface(monkeypatch):
         "src.triposg_wrapper.triposg_pipeline_wrapper": {
             "TripoSGPipelineWrapper": object()
         },
-        "src.triposg_wrapper.utils": {
+        "src.triposg_wrapper.utils": {"sdf2surfacemesh": lambda *a, **k: None},
+        "core": {},
+        "core.octree_hierarchy": {
             "filter_largest_interior_component": lambda *a, **k: None,
-            "sdf2surfacemesh": lambda *a, **k: None,
         },
     }
     for name, attributes in stubs.items():
@@ -8784,26 +8821,28 @@ def test_the_solver_panel_shows_no_error_box_for_a_failed_solve(tmp_path):
     assert "solver_failure_notes(failure)" in ast.get_source_segment(app, panel)
 
 
-def test_the_linear_solver_setting_defaults_to_jaxamg_and_offers_pyamgx():
+def test_the_linear_solver_setting_defaults_to_gmg_and_offers_amgx():
     from pydantic import ValidationError
 
     from src.agents_wrapper.fem_workflow.models import (
         LINEAR_SOLVER_LABELS, LINEAR_SOLVERS, ShapeOptSettings, WorkflowState,
     )
 
-    assert ShapeOptSettings().linear_solver == "jaxamg"
-    assert LINEAR_SOLVERS == ("jaxamg", "pyamgx")
-    assert LINEAR_SOLVER_LABELS == {"jaxamg": "JAX-AMG (default)", "pyamgx": "pyamgx"}
+    assert ShapeOptSettings().linear_solver == "gmg"
+    assert LINEAR_SOLVERS == ("gmg", "jaxamg", "pyamgx")
+    assert LINEAR_SOLVER_LABELS == {
+        "gmg": "Geometric multigrid (default)", "jaxamg": "JAX-AMG", "pyamgx": "pyamgx"}
+    assert ShapeOptSettings(linear_solver="jaxamg").linear_solver == "jaxamg"
     assert ShapeOptSettings(linear_solver="pyamgx").linear_solver == "pyamgx"
     for other in ("amgx", "native", "PyAMGX", ""):
         with pytest.raises(ValidationError):
             ShapeOptSettings(linear_solver=other)
-    # A session (or a case.json) stored before the setting existed runs JAX-AMG.
+    # A session (or a case.json) stored without the setting runs the default.
     old = WorkflowState(session_id="s", session_dir="/tmp/s").model_dump(mode="json")
     old["shape_opt"].pop("linear_solver")
-    assert WorkflowState.model_validate(old).shape_opt.linear_solver == "jaxamg"
+    assert WorkflowState.model_validate(old).shape_opt.linear_solver == "gmg"
     assert ShapeOptSettings.model_validate(
-        {"relative_tol": 1e-6, "absolute_tol": 1e-8}).linear_solver == "jaxamg"
+        {"relative_tol": 1e-6, "absolute_tol": 1e-8}).linear_solver == "gmg"
 
     # The settings card offers the two, labelled, and sends the choice.
     app = (Path(__file__).parents[2] / "ui" / "app.py").read_text(encoding="utf-8")
@@ -8904,6 +8943,7 @@ def test_run_forward_hands_the_solver_the_chosen_linear_backend(tmp_path, monkey
 
     from src.agents_wrapper.fem_workflow.scripts import workflow_tool
 
+    assert workflow_tool.assembled_backend("gmg") == "gmg"
     assert workflow_tool.assembled_backend("jaxamg") == "amgx"
     assert workflow_tool.assembled_backend("pyamgx") == "pyamgx"
     built = []
@@ -8911,7 +8951,7 @@ def test_run_forward_hands_the_solver_the_chosen_linear_backend(tmp_path, monkey
     for name in workflow_tool._JAXAMG_NATIVE:
         monkeypatch.delitem(sys.modules, name, raising=False)
     assert "jaxamg._amgx" in workflow_tool._JAXAMG_NATIVE
-    for choice, backend in ((None, "amgx"), ("jaxamg", "amgx"), ("pyamgx", "pyamgx")):
+    for choice, backend in ((None, "gmg"), ("gmg", "gmg"), ("jaxamg", "amgx"), ("pyamgx", "pyamgx")):
         case = _stub_case(tmp_path, **({"linear_solver": choice} if choice else {}))
         with pytest.raises(StopIteration):
             workflow_tool.run_forward(argparse.Namespace(case=case))

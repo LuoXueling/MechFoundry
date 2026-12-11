@@ -93,8 +93,10 @@ def test_a_stalled_solve_says_so_and_names_what_to_turn_on():
     assert "in float32" in stalled
     # Every knob that is still off, in the order worth trying them.
     assert stalled.index("scale_system_to_unit_diagonal=True") < stalled.index(
-        "beta_max_over_e"
-    ) < stalled.index("use_mixed_precision=True")
+        "use_mixed_precision=True"
+    )
+    # No beta cap: it made PCG diverge (Probe D).
+    assert "beta_max_over_e" not in stalled
     assert "max_iters" not in stalled, "more iterations cannot reach past a floor"
 
     # What is already on is not offered again.
@@ -102,7 +104,7 @@ def test_a_stalled_solve_says_so_and_names_what_to_turn_on():
     assert "scale_system_to_unit_diagonal" not in done
     assert "use_mixed_precision" not in done
     assert "in float32" not in done
-    assert "beta_max_over_e" in done
+    assert "beta_max_over_e" not in done and " -- try" not in done
 
     short = message(tolerance * 8.0, max_iters)
     assert "ran out of iterations" in short and "max_iters" in short

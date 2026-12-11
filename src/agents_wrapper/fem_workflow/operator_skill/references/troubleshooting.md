@@ -66,11 +66,11 @@ reported a problem. The newest tool's stderr is `tool_receipts/<key>.stderr.log`
 
 | Symptom in `solve_error` / the log | Cause | Fix (one change per attempt) |
 |---|---|---|
-| `Newton solver did not converge in 20 iterations`, rel flat from iteration 1, `strain_estimate` below `strain_floor` | strain below the float32 floor | `use_mixed_precision: true` (the default) |
+| `Newton solver did not converge in 20 iterations`, rel flat from iteration 1, `strain_estimate` below `strain_floor`; or log `WARNING: Newton stalled at the precision floor` (accepted: rel flat under 3.5e-4 in f32, 1.5e-8 in f64) | strain, or `relative_tol`, below the float32 floor | `use_mixed_precision: true` (the default) |
 | same, rel growing | divergence: a large load, or missing supports | check the supports and load; `load_steps: 5`, `line_search_enabled: true` |
 | `NaN residual at iteration k` | an inverted element: an absurd load or material | check units and magnitudes; `load_steps` |
 | `the solve failed: its field is zero everywhere` | a failed solve, never "below resolution" | check the loads and holds reached the regions; solve again, else "could not be run" |
-| `Linear solver failed …: JAX-AMG … stalled … ill-conditioned`, ‖b − Kx‖/‖b‖ under 1 | an ill-conditioned system: penalty-dominated, thin members, or a part contrast | the runner runs `solve-backend --backend pyamgx` itself; a converged Newton is the result. Else its `next` names the one change: first the setting the message names (`beta_max_over_e: 500`, a uniform material only; a free retry), else a triage cause (below), kept only if ‖b − Kx‖/‖b‖ drops. The scaling: last rung only (solver_settings.md §2) |
+| `Linear solver failed …: JAX-AMG … stalled … ill-conditioned`, ‖b − Kx‖/‖b‖ under 1 | ill-conditioned (penalty-dominated, thin members, a part contrast) or nearly singular (known_issues.md #10), after GMG's fallback | the runner runs `solve-backend --backend pyamgx` itself (after the `tangent_f64` rung, when `next` offers it); a converged Newton is the result. Else the one change its `next` names (solver_settings.md §2) |
 | `… it was still converging and ran out of iterations …` | a slow linear solve | the runner runs `solve-backend --backend jaxamg --max-iters 4000` itself; then `judge` and `python3 -u src/agents_wrapper/fem_workflow/operator_skill/scripts/drive.py finish SID` |
 | the same for every setting, ‖b − Kx‖/‖b‖ around 1e-2 to 1e-3 | members a few leaves thick (known_issues.md #1) | a deeper depth if VRAM allows, or `python3 -u src/agents_wrapper/fem_workflow/operator_skill/scripts/drive.py solve-backend SID --backend pyamgx`; report thin members as under-resolved |
 | the same with ‖b − Kx‖/‖b‖ of 1 or more, unscaled | a singular or nearly singular system (no fallback runs at 10 or more) | Supports, components and parts, below: one change, never a solver setting |
@@ -81,6 +81,9 @@ reported a problem. The newest tool's stderr is `tool_receipts/<key>.stderr.log`
 | `Did not converge in N iterations` (optimization) | informational | judge the trajectory |
 | the run takes far longer than expected | a cold start (Warp JIT, model load), GPU contention, or depth 8 | `python3 -u src/agents_wrapper/fem_workflow/operator_skill/scripts/drive.py status SID`; `python3 -u src/agents_wrapper/fem_workflow/operator_skill/scripts/drive.py gpu` |
 | `Newton solver did not converge` during optimization only | the design thinned badly | lower `gd_lr` (or `gd_lr_auto`); raise `target_volume_fraction` |
+| log `[GMG] disabled on this mesh`, `[GMG] solve failed`, `[GMG] not converged` | GMG failed; JAX-AMG redid it | none |
+| log `exact tangent rejected (…); redoing it with the Gauss-Newton tangent` | Gauss–Newton starts each load step; a failed exact step is redone | none |
+| `e does not hold this field's SDF`; log `Deprecated option 'update_beta_per_newton'` | a workflow fault; a retired option | report it; none |
 
 ### Supports, components and parts
 

@@ -43,43 +43,14 @@ PROJECT_SRC = ROOT_DIR.parent.parent / "src"
 TESTS_DIR = Path(__file__).resolve().parent
 
 
-def _load_source_module(name: str, path: Path, strip_relative: bool = False):
-    source = path.read_text()
-    if strip_relative:
-        lines = source.split("\n")
-        clean = []
-        for line in lines:
-            if line.strip().startswith("from ."):
-                clean.append("pass  # skipped relative import")
-            else:
-                clean.append(line)
-        source = "\n".join(clean)
-    mod = types.ModuleType(name)
-    mod.__file__ = str(path)
-    exec(compile(source, str(path), "exec"), mod.__dict__)
-    return mod
-
-
 def _import_project_modules():
-    he_mod = _load_source_module(
-        "_proj_he", PROJECT_SRC / "triposg_wrapper" / "hierarchical_extraction.py"
-    )
-    utils_mod = _load_source_module(
-        "_proj_utils", PROJECT_SRC / "triposg_wrapper" / "utils.py", strip_relative=True
-    )
-    ts_path = PROJECT_SRC / "triposg_wrapper" / "trimesh_sdf.py"
-    ts_source = ts_path.read_text()
-    lines = ts_source.split("\n")
-    clean = [
-        "pass  # skipped relative import" if line.strip().startswith("from .") else line
-        for line in lines
-    ]
-    ts_mod = types.ModuleType("_proj_trimesh_sdf")
-    ts_mod.__file__ = str(ts_path)
-    ts_mod.__dict__["hierarchical_extraction"] = he_mod.hierarchical_extraction
-    ts_mod.__dict__["_sdf2octree_fn"] = utils_mod.sdf2octree
-    exec(compile("\n".join(clean), str(ts_path), "exec"), ts_mod.__dict__)
-    return ts_mod, utils_mod.sdf2octree
+    """``trimesh_sdf`` (trimesh -> SDF -> octree) and the solver's ``sdf2octree``."""
+    if str(PROJECT_SRC.parent) not in sys.path:
+        sys.path.append(str(PROJECT_SRC.parent))
+    from src.triposg_wrapper import trimesh_sdf
+    from core.octree_cut import sdf2octree
+
+    return trimesh_sdf, sdf2octree
 
 
 try:
@@ -297,23 +268,22 @@ class TestBetaSanity:
             assert (beta[boundary] > 0.0).any()
 
     def test_beta_eigensolve_uses_float32(self, monkeypatch):
-        """The native-f32 path must not silently assemble beta matrices in f64."""
+        """The native-f32 path must not silently compute beta in f64."""
         from core.nitsche_field import NitscheNeoHookean
 
         dtypes = []
-        original = NitscheNeoHookean._eigenvalue_beta_batch
+        original = NitscheNeoHookean._eigenvalue_beta_kernel
 
-        def capture_dtype(self, *args, **kwargs):
-            # compute_dtype is the penultimate positional argument.
-            dtypes.append(args[-2])
-            return original(self, *args, **kwargs)
+        def capture_dtype(self, scalar, *args, **kwargs):
+            dtypes.append(scalar)
+            return original(self, scalar, *args, **kwargs)
 
         monkeypatch.setattr(
-            NitscheNeoHookean, "_eigenvalue_beta_batch", capture_dtype
+            NitscheNeoHookean, "_eigenvalue_beta_kernel", capture_dtype
         )
         self._make_solver()
         assert dtypes
-        assert set(dtypes) == {torch.float32}
+        assert set(dtypes) == {wp.float32}
 
 
 class TestBetaSanityTrimmed:

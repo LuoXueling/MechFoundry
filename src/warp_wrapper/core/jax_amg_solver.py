@@ -15,6 +15,8 @@ from copy import deepcopy
 import warp as wp
 from warp.sparse import BsrMatrix
 
+from . import diagnostics as _prof
+
 
 # A reused hierarchy that needs this many Krylov iterations has drifted too far
 # from the current tangent.  Rebuild before the following solve.
@@ -198,10 +200,8 @@ def _solve_failure_message(info, config, *, use_mixed_precision: bool,
             "costs almost nothing (the tolerance then applies to the scaled "
             "residual)"
         )
-    remedies.append(
-        "beta_max_over_e, to cap a Nitsche penalty that sliver boundary "
-        "elements drive far above E"
-    )
+    # No beta cap (beta_max_over_e): caps of 200 and 500 E made PCG diverge on
+    # the bunny at depth 8 and 1000 E did not help (Probe D).
     if not use_mixed_precision:
         remedies.append("use_mixed_precision=True, to assemble in float64")
     return (
@@ -209,7 +209,8 @@ def _solve_failure_message(info, config, *, use_mixed_precision: bool,
         f"{tolerance:.1e} tolerance, which is the rounding floor of an "
         f"ill-conditioned system"
         + (" in float32" if not use_mixed_precision else "")
-        + ", not a tolerance set too tight -- try " + ", then ".join(remedies)
+        + ", not a tolerance set too tight"
+        + (" -- try " + ", then ".join(remedies) if remedies else "")
     )
 
 
@@ -304,11 +305,11 @@ def resolve_amgx_backend(requested: str) -> str:
     if backend == "amgx":
         available, _ = jaxamg_availability()
         return "jaxamg" if available else "pyamgx"
-    if backend in {"native", "jaxamg", "pyamgx"}:
+    if backend in {"native", "jaxamg", "pyamgx", "gmg"}:
         return backend
     raise ValueError(
         f"unknown assembled CG backend {backend!r} "
-        "(expected 'native', 'amgx', 'jaxamg', or 'pyamgx')"
+        "(expected 'native', 'amgx', 'jaxamg', 'pyamgx', or 'gmg')"
     )
 
 
@@ -461,8 +462,16 @@ def solve_jaxamg(
     rebuild_every_iter: bool = False,
     scale_to_unit_diagonal: bool = False,
     max_iters: int | None = None,
+    x0=None,
 ):
-    """Solve a Warp BSR system through JAX-AMG and return a Warp array."""
+    """Solve a Warp BSR system through JAX-AMG and return a Warp array.
+
+    *x0* is an optional initial guess (a Warp array like *b*), passed to
+    ``jaxamg.solve``.  The configuration's ``RELATIVE_INI`` convergence then
+    measures the residual against ``||b - K x0||``, so a good guess buys a
+    more accurate solution rather than fewer iterations; the configuration
+    itself is not changed.
+    """
     require_jaxamg()
     import jax
     import jax.experimental.sparse as jsp
@@ -475,8 +484,10 @@ def solve_jaxamg(
     work_cache = cache if cache is not None else {}
     wp_device = wp.get_device(device)
 
+    _ptok = _prof.start("jaxamg_prepare")
     offsets, columns, values = _prepare_csr(K, scalar_type, work_cache, wp_device)
     rhs = _cast_rhs(b, block_dim, scalar_type, work_cache, wp_device)
+    _prof.stop(_ptok)
     values_jax = wp.to_jax(values)
     columns_jax = wp.to_jax(columns)
     offsets_jax = wp.to_jax(offsets)
@@ -506,6 +517,22 @@ def solve_jaxamg(
         values_jax, rhs_jax, scale = _scale_to_unit_diagonal(
             values_jax, columns_jax, rhs_jax, rows
         )
+    x0_jax = None
+    if x0 is not None:
+        # Same scalar layout as the right-hand side; in the scaled system the
+        # unknown is S^-1 u.
+        x0_cast = _cast_rhs(x0, block_dim, scalar_type, {}, wp_device)
+        x0_jax = wp.to_jax(
+            wp.array(
+                ptr=x0_cast.ptr,
+                dtype=scalar_type,
+                shape=(len(x0_cast) * block_dim,),
+                device=x0_cast.device,
+                copy=False,
+            )
+        )
+        if scale is not None:
+            x0_jax = x0_jax / scale
     matrix = jsp.BCSR(
         (values_jax, columns_jax, offsets_jax),
         shape=(K.nrow * block_dim, K.ncol * block_dim),
@@ -530,14 +557,20 @@ def solve_jaxamg(
     # What AMGX iterates against: the base config, or -- for a load that
     # leaves some components at noise -- one that judges the whole residual.
     iterated = config_for_load(config, rhs_jax, amgx_block_dim)
+    # jaxamg.solve does set-up and solve in one native call, so the timer can
+    # only split calls that re-run the AMG set-up from calls that reuse it; the
+    # set-up cost is the difference of the per-call means.
+    _ptok = _prof.start("jaxamg_solve_reuse" if reuse_setup else "jaxamg_solve_setup")
     solution, info = jaxamg.solve(
         matrix,
         rhs_jax,
+        x0=x0_jax,
         config=iterated,
         block_dim=amgx_block_dim,
         reuse_setup=reuse_setup,
     )
     solution.block_until_ready()
+    _prof.stop(_ptok)
     # Keep the hierarchy across Newton iterations and load/time steps whenever
     # the mesh pattern is unchanged.  Iteration count alone is a poor rebuild
     # signal near an f32 residual floor and previously caused the last solve of
@@ -556,14 +589,17 @@ def solve_jaxamg(
     if info["status"] != jaxamg.AMGXStatus.SUCCESS:
         relative = _relative_residual(matrix, solution, rhs_jax)
     if relative is not None and relative > tolerance and reuse_setup:
+        _ptok = _prof.start("jaxamg_solve_retry_setup")
         solution, info = jaxamg.solve(
             matrix,
             rhs_jax,
+            x0=x0_jax,
             config=iterated,
             block_dim=amgx_block_dim,
             reuse_setup=False,
         )
         solution.block_until_ready()
+        _prof.stop(_ptok)
         relative = (
             None if info["status"] == jaxamg.AMGXStatus.SUCCESS
             else _relative_residual(matrix, solution, rhs_jax)

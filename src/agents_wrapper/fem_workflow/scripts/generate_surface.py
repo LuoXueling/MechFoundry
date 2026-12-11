@@ -23,9 +23,11 @@ REPO_ROOT = PACKAGE_DIR.parents[2]
 TRIPOSG_ROOT = REPO_ROOT / "src/dependency/TripoSG"
 sys.path.insert(0, os.fspath(REPO_ROOT))
 sys.path.insert(0, os.fspath(TRIPOSG_ROOT))
+sys.path.insert(0, os.fspath(REPO_ROOT / "src/warp_wrapper"))
 
+from core.octree_hierarchy import filter_largest_interior_component
 from src.triposg_wrapper.triposg_pipeline_wrapper import TripoSGPipelineWrapper
-from src.triposg_wrapper.utils import filter_largest_interior_component, sdf2surfacemesh
+from src.triposg_wrapper.utils import sdf2surfacemesh
 
 BOUNDS = (-1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
 
@@ -52,6 +54,7 @@ REQUEST_TIMEOUT = 30.0
 SOURCES = (
     Path(__file__).resolve(),
     Path(__file__).resolve().parents[3] / "triposg_wrapper" / "utils.py",
+    Path(__file__).resolve().parents[3] / "warp_wrapper" / "core" / "octree_hierarchy.py",
     Path(__file__).resolve().parents[3] / "triposg_wrapper" / "triposg_pipeline_wrapper.py",
 )
 

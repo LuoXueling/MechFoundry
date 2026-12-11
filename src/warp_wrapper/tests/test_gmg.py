@@ -1,0 +1,465 @@
+"""Stage C5a: geometric multigrid core on boxes (core/gmg.py).
+
+Linear elasticity (E = 1, ν = 0.3) on uniform and graded octree boxes with
+hanging nodes, fixed on one face.  Checks:
+
+* the parity prolongation equals the coarse trilinear basis evaluated at the
+  fine nodes (dense reference through ``locate``), reproduces affine fields
+  (rigid motions included) exactly and satisfies the hanging constraints;
+* ``A_c`` equals the dense ``Pᵀ A P`` (plus identity on fixed components),
+  and on full-cube cuts equals the matrix re-assembled on the clamped cut;
+* the V-cycle is symmetric (10⁻¹⁰ in double) and PCG needs ≤ 20 iterations
+  to 10⁻⁸;
+* weak levels of a strongly graded cut are skipped.
+
+CPU only by default.  The depth sweep 5–8 runs on the GPU and is skipped
+unless ``MF_RUN_GPU=1`` (start it through the GPU gate):
+
+    conda activate mechfoundry-warp117
+    cd src/warp_wrapper
+    CUDA_VISIBLE_DEVICES="" python -m pytest tests/test_gmg.py -q
+    MF_RUN_GPU=1 python -m pytest tests/test_gmg.py -q -k depth_sweep
+"""
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+import warp as wp
+from warp.sparse import bsr_mv
+
+TESTS_DIR = Path(__file__).resolve().parent
+ROOT_DIR = TESTS_DIR.parent
+for p in (str(ROOT_DIR), str(TESTS_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+wp.config.log_level = wp.LOG_WARNING
+
+from core.gmg import (  # noqa: E402
+    GMGHierarchy,
+    GMGOptions,
+    _bsr_dense,
+    coarsen_families,
+    family_prolongation_triplets,
+    parity_prolongation_triplets,
+    slave_expansion,
+    solve_gmg,
+)
+from core.octree_cut import check_cut_invariants, clamp_cut, locate  # noqa: E402
+from gmg_box_problem import box_cut, box_system  # noqa: E402
+
+DEV = "cpu"
+
+CASES = {
+    "uniform_d4": dict(depth=4),
+    "beam_d5": dict(depth=5, extent=(1.0, 0.25, 0.25)),
+    "face_d5": dict(depth=5, base_level=2, toward="face", width=2.0),
+    "edge_d5": dict(depth=5, base_level=2, toward="edge", width=2.0),
+    "corner_d6": dict(depth=6, base_level=2, toward="corner", width=2.0),
+    "corner_weak_d6": dict(depth=6, base_level=4, toward="corner", width=4.0),
+}
+
+
+@pytest.fixture(scope="module")
+def cuts():
+    return {k: box_cut(device=DEV, **v) for k, v in CASES.items()}
+
+
+def _hierarchy(sysd, **opts):
+    o = dict(coarse_max_dofs=200)
+    o.update(opts)
+    h = GMGHierarchy(GMGOptions(**o), device=DEV)
+    h.setup_topology(sysd["cut"], sysd["free"])
+    h.update_values(sysd["K"])
+    return h
+
+
+def _dense_basis_prolongation(fine, coarse):
+    """Coarse conforming basis evaluated at fine nodes (brute force)."""
+    u = fine.node_ijk.to(torch.float64)
+    elem, ref = locate(coarse, u, coords="lattice")
+    miss = elem < 0
+    if bool(miss.any()):
+        # nodes on the upper boundary of a compacted cut: nudge inwards
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                for sz in (-1, 1):
+                    if not bool(miss.any()):
+                        break
+                    du = 1e-7 * torch.tensor([sx, sy, sz], dtype=torch.float64)
+                    e2, r2 = locate(coarse, u[miss] + du, coords="lattice")
+                    idx = torch.nonzero(miss).squeeze(1)
+                    ok = e2 >= 0
+                    elem[idx[ok]] = e2[ok]
+                    ref[idx[ok]] = r2[ok]
+                    miss = elem < 0
+    assert not bool(miss.any())
+    # exact local coordinates of the (un-nudged) nodes in the found cells
+    ref = (u - coarse.elem_anchor[elem].to(torch.float64)) / coarse.elem_scale[elem].to(torch.float64).unsqueeze(1)
+    c = torch.tensor(
+        [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], dtype=torch.float64
+    )
+    t = ref.clamp(0, 1).unsqueeze(1)  # [nF, 1, 3]
+    w = (c * t + (1 - c) * (1 - t)).prod(dim=2)  # [nF, 8]
+    corners = coarse.elements[elem]  # [nF, 8]
+    Pg = torch.zeros(fine.n_nodes, coarse.n_nodes, dtype=torch.float64)
+    Pg.index_put_((torch.arange(fine.n_nodes).unsqueeze(1).expand(-1, 8), corners), w, accumulate=True)
+    _, er, ec, ew = slave_expansion(coarse)
+    C = torch.zeros(coarse.n_nodes, coarse.n_nodes, dtype=torch.float64)
+    C.index_put_((er, ec), ew, accumulate=True)
+    return Pg @ C
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_parity_prolongation_equals_basis_evaluation(cuts, name):
+    cut = cuts[name]
+    lmax = int(cut.elem_level.max())
+    fine = cut
+    for L in range(lmax - 1, max(lmax - 4, -1), -1):
+        coarse = clamp_cut(cut, L)
+        r, c, w = parity_prolongation_triplets(fine, coarse, L + 1)
+        P = torch.zeros(fine.n_nodes, coarse.n_nodes, dtype=torch.float64)
+        P[r, c] = w
+        Pref = _dense_basis_prolongation(fine, coarse)
+        # rows of fine slaves are not used (zeroed by the free mask)
+        is_slave_f, _, _, _ = slave_expansion(fine)
+        diff = (P - Pref)[~is_slave_f].abs().max().item()
+        assert diff < 1e-14, (name, L, diff)
+        fine = coarse
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_family_coarsening_balance_and_prolongation(cuts, name):
+    """Family merges keep vertex balance, and their interpolation equals the
+    coarse basis evaluated at the fine nodes.  On uniform cuts a family step
+    is a clamp step."""
+    fine = cuts[name]
+    for _ in range(3):
+        coarse, parents = coarsen_families(fine)
+        if coarse is None:
+            break
+        rep = check_cut_invariants(coarse, require_coverage=False)
+        assert rep.ok and rep.balance_violations == 0, rep.summary()
+        if int(fine.elem_level.min()) == int(fine.elem_level.max()):
+            ref = clamp_cut(fine, int(fine.elem_level.max()) - 1)
+            assert torch.equal(ref.node_keys, coarse.node_keys)
+        r, c, w = family_prolongation_triplets(fine, coarse, parents)
+        P = torch.zeros(fine.n_nodes, coarse.n_nodes, dtype=torch.float64)
+        P[r, c] = w
+        Pref = _dense_basis_prolongation(fine, coarse)
+        is_slave_f, _, _, _ = slave_expansion(fine)
+        diff = (P - Pref)[~is_slave_f].abs().max().item()
+        assert diff < 1e-14, (name, diff)
+        fine = coarse
+
+
+@pytest.mark.parametrize("name", list(CASES))
+@pytest.mark.parametrize("skip", [None, 0.6])
+@pytest.mark.parametrize("coarsening", ["clamp", "family"])
+def test_prolongation_reproduces_affine_fields(cuts, name, skip, coarsening):
+    """Every transfer (composed ones too) maps a coarse affine field, incl.
+    rotations, to the same affine field on fine masters, and the hanging
+    constraints then give it on fine slaves as well."""
+    cut = cuts[name]
+    s = box_system(cut, device=DEV, fixed_face=None)
+    h = GMGHierarchy(GMGOptions(coarse_max_dofs=200, skip_weak_ratio=skip, coarsening=coarsening), device=DEV)
+    h.setup_topology(cut, s["free"]).build_transfers("f64")
+    g = torch.Generator().manual_seed(7)
+    for i in range(len(h.levels) - 1):
+        f, c = h.levels[i], h.levels[i + 1]
+        for mode in range(7):
+            a = torch.zeros(3, dtype=torch.float64)
+            B = torch.zeros(3, 3, dtype=torch.float64)
+            if mode < 3:
+                a[mode] = 1.0  # translations
+            elif mode < 6:
+                k = mode - 3  # rotations about axis k
+                i1, i2 = (k + 1) % 3, (k + 2) % 3
+                B[i1, i2], B[i2, i1] = -1.0, 1.0
+            else:
+                a = torch.randn(3, generator=g, dtype=torch.float64)
+                B = torch.randn(3, 3, generator=g, dtype=torch.float64)
+            xc = c.cut.node_ijk.to(torch.float64) / (1 << cut.depth)
+            xf = f.cut.node_ijk.to(torch.float64) / (1 << cut.depth)
+            uc = (xc @ B.T + a) * c.free
+            ucw = wp.from_torch(uc.contiguous(), dtype=wp.vec3d)
+            ufw = wp.zeros(f.n, dtype=wp.vec3d, device=DEV)
+            bsr_mv(f.P, ucw, ufw, alpha=1.0, beta=0.0)
+            uf = wp.to_torch(ufw)
+            exact = xf @ B.T + a
+            assert (uf - exact)[f.free].abs().max().item() < 1e-13
+            # hanging constraints: expand fine masters to slaves
+            is_slave, er, ec, ew = slave_expansion(f.cut)
+            full = torch.zeros_like(uf).index_add_(0, er, uf[ec] * ew.unsqueeze(1))
+            if bool(is_slave.any()):
+                assert (full - exact)[is_slave].abs().max().item() < 1e-13
+
+
+@pytest.mark.parametrize("name", ["uniform_d4", "face_d5", "corner_d6", "beam_d5", "corner_weak_d6"])
+@pytest.mark.parametrize("skip,coarsening", [(None, "clamp"), (0.6, "clamp"), (None, "family")])
+def test_rap_equals_dense_reference(cuts, name, skip, coarsening):
+    s = box_system(cuts[name], device=DEV, fixed_face="x1")
+    h = _hierarchy(s, skip_weak_ratio=skip, coarsening=coarsening)
+    for i in range(len(h.levels) - 1):
+        f, c = h.levels[i], h.levels[i + 1]
+        A = _bsr_dense(f.A)
+        P = _bsr_dense(f.P)
+        ref = P.T @ A @ P + torch.diag((~c.free).reshape(-1).to(torch.float64))
+        Ac = _bsr_dense(c.A)
+        err = (Ac - ref).abs().max().item() / ref.abs().max().item()
+        assert err < 1e-13, (name, i, err)
+        assert (Ac - Ac.T).abs().max().item() == 0.0
+        # identity rows (and only identity) on fixed coarse components
+        fixed = (~c.free).reshape(-1)
+        assert torch.equal(Ac[fixed], torch.eye(Ac.shape[0], dtype=torch.float64)[fixed])
+
+
+@pytest.mark.parametrize("name", ["uniform_d4", "face_d5", "edge_d5", "corner_weak_d6"])
+@pytest.mark.parametrize("coarsening", ["clamp", "family"])
+def test_galerkin_equals_rediscretization(cuts, name, coarsening):
+    """On full-cube cuts the nested spaces make R A P the stiffness matrix of
+    the coarse cut (fixed face and hanging nodes included)."""
+    cut = cuts[name]
+    s = box_system(cut, device=DEV, fixed_face="x0")
+    h = _hierarchy(s, skip_weak_ratio=None, coarsening=coarsening)
+    for i in range(1, len(h.levels)):
+        c = h.levels[i]
+        sc = box_system(c.cut, device=DEV, fixed_face="x0")
+        assert torch.equal(sc["free"], c.free)
+        ref = _bsr_dense(sc["K"])
+        err = (_bsr_dense(c.A) - ref).abs().max().item() / ref.abs().max().item()
+        assert err < 1e-13, (name, i, err)
+
+
+def _apply_v(h, u):
+    out = wp.zeros_like(u)
+    h.vcycle(u, out)
+    return wp.to_torch(out).to(torch.float64)
+
+
+@pytest.mark.parametrize("name", ["uniform_d4", "face_d5", "corner_d6"])
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_vcycle_symmetric_and_positive(cuts, name, prec):
+    s = box_system(cuts[name], device=DEV, precision=prec, fixed_face="x1")
+    h = _hierarchy(s)
+    g = torch.Generator().manual_seed(3)
+    tdt = torch.float64 if prec == "f64" else torch.float32
+    vec = wp.vec3d if prec == "f64" else wp.vec3f
+    free = s["free"].to(torch.float64)
+    worst = 0.0
+    for _ in range(3):
+        u = torch.randn(h.levels[0].n, 3, generator=g, dtype=torch.float64) * free
+        v = torch.randn(h.levels[0].n, 3, generator=g, dtype=torch.float64) * free
+        Vu = _apply_v(h, wp.from_torch(u.to(tdt).contiguous(), dtype=vec))
+        Vv = _apply_v(h, wp.from_torch(v.to(tdt).contiguous(), dtype=vec))
+        a, b = (Vu * v).sum().item(), (u * Vv).sum().item()
+        worst = max(worst, abs(a - b) / (Vu.norm() * v.norm()).item())
+        assert (u * Vu).sum().item() > 0
+    assert worst < (1e-10 if prec == "f64" else 1e-5), worst
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_pcg_iterations_double(cuts, name):
+    s = box_system(cuts[name], device=DEV, fixed_face="x0" if "face" not in name else "x1")
+    h = _hierarchy(s)
+    x, its, res = solve_gmg(s["K"], s["b"], h, tol=1e-8, maxiter=100)
+    assert res < 2e-8 and its <= 20, (name, its, res)
+
+
+def test_pcg_single_precision_and_fcg(cuts):
+    s = box_system(cuts["face_d5"], device=DEV, precision="f32", fixed_face="x1")
+    h = _hierarchy(s)
+    for krylov in ("cg", "fcg"):
+        x, its, res = solve_gmg(s["K"], s["b"], h, tol=1e-5, maxiter=100, krylov=krylov)
+        assert res < 2e-5 and its <= 15, (krylov, its, res)
+
+
+def test_f32_hierarchy_under_f64_krylov(cuts):
+    s = box_system(cuts["uniform_d4"], device=DEV, precision="f64")
+    h = _hierarchy(s, precision="f32")
+    x, its, res = solve_gmg(s["K"], s["b"], h, tol=1e-8, maxiter=100, krylov="fcg")
+    assert res < 2e-8 and its <= 25, (its, res)
+
+
+def test_warp_cg_with_preconditioner(cuts):
+    from warp.optim.linear import aslinearoperator, cg
+
+    s = box_system(cuts["face_d5"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s)
+    x = wp.zeros_like(s["b"])
+    its, res, atol = cg(
+        aslinearoperator(s["K"]), s["b"], x, tol=1e-8, maxiter=100, M=h.as_preconditioner(), use_cuda_graph=False
+    )
+    assert int(its) <= 20
+
+
+def test_weak_coarsening_and_its_fixes(cuts):
+    """Clamping a corner-graded cut removes few unknowns per level (the
+    methodology's weak coarsening): ratios above 0.9 and a high operator
+    complexity.  Fix 1 (skip weak levels) and fix 2 (family merges) both
+    bring the complexity down; family merges keep strong per-level ratios."""
+    s = box_system(cuts["corner_weak_d6"], device=DEV, fixed_face="x1")
+    h_all = _hierarchy(s, skip_weak_ratio=None, coarsening="clamp", coarse_max_dofs=1000)
+    h_skip = _hierarchy(s, skip_weak_ratio=0.6, coarsening="clamp", coarse_max_dofs=1000)
+    h_fam = _hierarchy(s, skip_weak_ratio=None, coarsening="family", coarse_max_dofs=1000)
+    st_all, st_skip, st_fam = h_all.stats(), h_skip.stats(), h_fam.stats()
+    assert min(st_all["free_ratios"][:2]) > 0.9  # levels above the base level
+    assert st_all["operator_complexity"] > 2.5
+    assert max(st_skip["free_ratios"][:-1] or [0]) <= 0.6
+    assert max(st_fam["free_ratios"]) < 0.35
+    assert st_skip["operator_complexity"] < 1.3 and st_fam["operator_complexity"] < 1.3
+    its = {}
+    for key, h in (("all", h_all), ("skip", h_skip), ("family", h_fam)):
+        _, its[key], res = solve_gmg(s["K"], s["b"], h, tol=1e-8)
+        assert its[key] <= 20 and res < 2e-8
+    assert its["family"] <= its["all"] + 1
+
+
+def test_update_values_reuses_symbolic(cuts):
+    s = box_system(cuts["face_d5"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s)
+    Ac1 = _bsr_dense(h.levels[1].A).clone()
+    # scale K: coarse operators scale, patterns are reused
+    from warp.sparse import bsr_scale
+
+    bsr_scale(s["K"], 2.0)
+    key = h._symbolic_key
+    h.update_values(s["K"])
+    assert h._symbolic_key == key
+    c = h.levels[1]
+    fixed = (~c.free).reshape(-1)
+    Ac2 = _bsr_dense(c.A)
+    expect = 2.0 * Ac1
+    expect[fixed, fixed] = 1.0
+    assert (Ac2 - expect).abs().max().item() < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# GPU depth sweep (acceptance: <= 20 iterations, <= 15% growth from d5 to d8)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU sweep: set MF_RUN_GPU=1 and use the GPU gate")
+def test_depth_sweep_uniform_beam_gpu():
+    dev = "cuda:0"
+    its = {}
+    for depth in (5, 6, 7, 8):
+        cut = box_cut(depth=depth, extent=(1.0, 0.25, 0.25), device="cuda:0")
+        s = box_system(cut, device=dev)
+        h = GMGHierarchy(GMGOptions(), device=dev)
+        h.setup_topology(cut, s["free"])
+        h.update_values(s["K"])
+        _, it, res = solve_gmg(s["K"], s["b"], h, tol=1e-8)
+        assert res < 2e-8
+        its[depth] = it
+        del s, h
+    assert max(its.values()) <= 20, its
+    assert its[8] <= 1.15 * its[5], its
+
+
+# ---------------------------------------------------------------------------
+# Stage C5b: trimmed cuts, fixed rows, Lanczos warm start
+# ---------------------------------------------------------------------------
+
+
+def _trimmed_cut(depth=5, base_level=2):
+    """A graded box trimmed to a ball, like ``trim_exterior``: only the leaves
+    whose centre lies inside the ball are meshed (the cut does not cover the
+    cube, so clamped levels carry ``keep_elem`` and get compacted)."""
+    from core.octree_cut import LatticeFrame, leaves_to_mesh
+    from core.octree_cut import morton_decode
+    from gmg_box_problem import box_leaves
+
+    codes, levels = box_leaves(depth, base_level=base_level, toward="face", width=2.0, device=DEV)
+    scale = torch.ones_like(levels) << (depth - levels)
+    ctr = (morton_decode(codes) * scale.unsqueeze(1)).to(torch.float64) + 0.5 * scale.unsqueeze(1)
+    ctr = ctr / (1 << depth) - torch.tensor([0.5, 0.5, 0.5], dtype=torch.float64)
+    keep = ctr.norm(dim=1) < 0.45
+    return leaves_to_mesh(codes[keep], levels[keep], depth, LatticeFrame.centered_cube(1.0, depth))
+
+
+@pytest.mark.parametrize("coarsening", ["clamp", "family"])
+def test_trimmed_cut_levels_and_pcg(coarsening):
+    cut = _trimmed_cut()
+    s = box_system(cut, device=DEV, fixed_face="xmin")
+    h = _hierarchy(s, coarsening=coarsening, coarse_max_dofs=150)
+    assert len(h.levels) >= 3
+    for lev in h.levels[1:]:
+        rep = check_cut_invariants(lev.cut, require_coverage=False)
+        assert rep.ok and not rep.balance_violations, rep.summary()
+        # compacted: every coarse element is active
+        assert lev.cut.keep_elem is None or bool(lev.cut.keep_elem.all())
+    # affine fields on every compacted level map to the same affine field
+    for i in range(len(h.levels) - 1):
+        f, c = h.levels[i], h.levels[i + 1]
+        B = torch.randn(3, 3, generator=torch.Generator().manual_seed(i), dtype=torch.float64)
+        xc = c.cut.node_ijk.to(torch.float64) / (1 << cut.depth)
+        xf = f.cut.node_ijk.to(torch.float64) / (1 << cut.depth)
+        ufw = wp.zeros(f.n, dtype=wp.vec3d, device=DEV)
+        bsr_mv(f.P, wp.from_torch(((xc @ B.T) * c.free).contiguous(), dtype=wp.vec3d), ufw, alpha=1.0, beta=0.0)
+        uf = wp.to_torch(ufw)
+        # fine free nodes whose coarse interpolation nodes are all free
+        ok = f.free & (wp.to_torch(_rowsum_free(f.P, c.free)) > 1 - 1e-12)
+        assert (uf - xf @ B.T)[ok].abs().max().item() < 1e-12
+    x, its, res = solve_gmg(s["K"], s["b"], h, tol=1e-8, maxiter=100)
+    assert res < 2e-8 and its <= 25, (its, res)
+
+
+def _rowsum_free(P, free_c):
+    out = wp.zeros(P.nrow, dtype=wp.vec3d, device=DEV)
+    bsr_mv(P, wp.from_torch(free_c.to(torch.float64).contiguous(), dtype=wp.vec3d), out, alpha=1.0, beta=0.0)
+    return out
+
+
+def test_fixed_rows_get_identity_preconditioner(cuts):
+    """A right-hand side on fixed (identity) rows, as the adjoint gives on
+    hanging slaves, is solved exactly there instead of stalling PCG."""
+    s = box_system(cuts["face_d5"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s)
+    bt = wp.to_torch(s["b"]).clone()
+    fixed = ~s["free"]
+    bt[fixed] = 1.0
+    b = wp.from_torch(bt.contiguous(), dtype=wp.vec3d)
+    x, its, res = solve_gmg(s["K"], b, h, tol=1e-8, maxiter=100)
+    assert res < 2e-8 and its <= 20, (its, res)
+    assert torch.allclose(wp.to_torch(x)[fixed], bt[fixed])
+
+
+def test_lanczos_warm_start(cuts):
+    """Later updates start Lanczos from the previous Ritz vector: fewer steps,
+    same λmax (to a few percent) and the same PCG iterations."""
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s, lanczos_warm_steps=3)
+    lam_cold = [lev.lam for lev in h.levels[:-1]]
+    _, its_cold, _ = solve_gmg(s["K"], s["b"], h, tol=1e-8)
+    assert all(lev.ritz is not None for lev in h.levels[:-1])
+    h.update_values(s["K"])
+    lam_warm = [lev.lam for lev in h.levels[:-1]]
+    for a, b in zip(lam_cold, lam_warm):
+        assert abs(a - b) / a < 0.03, (lam_cold, lam_warm)
+    _, its_warm, res = solve_gmg(s["K"], s["b"], h, tol=1e-8)
+    assert res < 2e-8 and abs(its_warm - its_cold) <= 1
+
+
+def test_light_update_keeps_lambda_and_coarse_factor(cuts):
+    """C5c: a light update recomputes the Galerkin operators and block inverses
+    but keeps λmax and the coarse factor; on a slightly changed K, PCG still
+    converges in about the same number of iterations."""
+    from warp.sparse import bsr_scale
+
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s)
+    _, its0, _ = solve_gmg(s["K"], s["b"], h, tol=1e-8)
+    lam = [lev.lam for lev in h.levels[:-1]]
+    L = h.levels[-1].minv
+    bsr_scale(s["K"], 1.1)
+    h.update_values(s["K"], light=True)
+    assert h._timings["light"]
+    assert [lev.lam for lev in h.levels[:-1]] == lam and h.levels[-1].minv is L
+    _, its1, res = solve_gmg(s["K"], s["b"], h, tol=1e-8)
+    assert res < 2e-8 and its1 <= its0 + 2, (its0, its1)
+    h.update_values(s["K"])  # full
+    assert not h._timings["light"] and h.levels[-1].minv is not L

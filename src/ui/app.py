@@ -5783,7 +5783,7 @@ with conversation_panel:
                                     "when the strain itself is below float32 resolution."
                                 ),
                             )
-                            stored_solver = defaults.get("linear_solver", "jaxamg")
+                            stored_solver = defaults.get("linear_solver", "gmg")
                             linear_solver = solver_flags[1].selectbox(
                                 "Linear solver",
                                 LINEAR_SOLVERS,

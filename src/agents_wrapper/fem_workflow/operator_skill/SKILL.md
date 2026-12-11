@@ -137,7 +137,8 @@ Anything the plan does not cover (a what-if, another load case, a shape optimiza
 `python3 -u src/agents_wrapper/fem_workflow/operator_skill/scripts/drive.py answer` and `python3 -u src/agents_wrapper/fem_workflow/operator_skill/scripts/drive.py rewind` (references/cli_protocol/cards.md, recovery.md), with the same looks
 and limits; a shape optimization reads solver_settings.md §4 first, and visual_checks.md §4 and
 judging_results.md §7 at its solve stop. A linear solve that "ran out of iterations" or "stalled":
-the runner takes the fallback it names, as an ordinary solve stop; settings (troubleshooting.md)
+the runner takes the fallback it names, as an ordinary solve stop (unless `next` offers
+`tangent_f64` first); settings (troubleshooting.md)
 only once no backend converged. A `solve-backend` result is closed by `judge --finish` or
 `python3 -u src/agents_wrapper/fem_workflow/operator_skill/scripts/drive.py finish SID`, never `run`.
 

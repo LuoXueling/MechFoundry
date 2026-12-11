@@ -15,7 +15,9 @@ import warp as wp
 import warp.fem as fem
 from warp.fem import Coords
 import torch
+from . import nitsche_rules as _nf
 from .abstract_field import OctreeField
+from . import diagnostics as _prof
 from .neoHookean import NeoHookean
 from .utils import (
     identify_boundary_nodes,
@@ -154,7 +156,6 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
                           'edge_hanging', 'face_hanging' — finer mesh for quadrature
         quad_sdf: tensor — SDF values at quad_octree_mesh nodes
         phase_field_epsilon: float — phase field scale parameter
-        update_beta_per_newton: bool (default False) — recompute beta each Newton iter
     """
 
     @staticmethod
@@ -395,8 +396,12 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
         The d²P/dF² Hessian block is controlled at runtime via the
         ``skip_d2P_flag`` integrand parameter (wp.int32, passed through
-        values dict): 0 = compute d²P (exact Newton), 1 = skip (approximate,
-        ~38% faster tangent with identical accuracy/convergence).
+        values dict): 0 = compute d²P (the exact Hessian of the Nitsche
+        energy), 1 = skip it (Gauss-Newton: off by 2-16% at a generic state,
+        so Newton converges only linearly).  step() switches it per Newton
+        iteration (hybrid rule, C9).  The block is evaluated only at
+        Dirichlet-active points and costs 1-4% of the Nitsche tangent
+        (the energy section of the nitsche_rules docstring).
         """
         _neg_two_thirds = scalar_dtype(-2.0 / 3.0)
         _one_third = scalar_dtype(1.0 / 3.0)
@@ -616,23 +621,16 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         return hidden_phi_body_force
 
     @staticmethod
-    def _trim_exterior_elements(octree_mesh, epsilon, device, phi_threshold=1e-3):
-        """Remove elements fully outside the geometry and compact node arrays.
+    def _trim_keep_mask(
+        octree_mesh, epsilon, device, phi_threshold=1e-3, sampled_inside=False, log=None
+    ):
+        """The element keep-mask of ``_trim_exterior_elements`` (no mutation).
 
-        Modifies *octree_mesh* dict in-place: removes exterior elements,
-        filters hanging-node constraints whose masters disappear, removes
-        orphaned nodes, and remaps all node indices so the trimmed mesh is
-        fully self-contained with no gaps.
-
-        All operations are GPU-parallel (no Python loops over elements/nodes).
-
-        Args:
-            octree_mesh: dict with keys ``nodes``, ``elements``, ``sdf``/``node_sdf``,
-                ``edge_hanging``, ``face_hanging``.
-            epsilon: phase-field epsilon for computing phi from SDF.
-            device: torch device string.
-            phi_threshold: elements where **max** nodal phi < this are removed
-                (all nodes have negligible phase-field value).
+        Returns ``(keep_mask, sdf, elements)``: the (n_elems,) bool mask, the
+        float32 nodal SDF and the int32 element array on *device*.  The trimmed
+        mesh (elements, surviving constraints, compacted nodes) is a function
+        of the untrimmed mesh and this mask alone, which is what
+        ``ShapeOptTrimmed``'s same-topology test relies on.
         """
         sdf_key = "sdf" if "sdf" in octree_mesh else "node_sdf"
         sdf_raw = octree_mesh[sdf_key]
@@ -645,15 +643,75 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             octree_mesh["elements"], dtype=torch.int32, device=device
         )
         elem_phi = phi[elements_t.long()]  # (n_elems, 8)
-        max_phi = elem_phi.max(dim=1).values  # (n_elems,)
-        keep_mask = max_phi >= phi_threshold  # (n_elems,) bool
+        elem_sdf = sdf[elements_t.long()]  # (n_elems, 8)
+        margin_e = None
+        if sampled_inside and elements_t.shape[0] > 0:
+            nodes_all = torch.as_tensor(
+                octree_mesh["nodes"], dtype=torch.float32, device=device
+            )
+            _, _, diag_e, _ = _nf.element_sizes(nodes_all, elements_t)
+            band = _nf.detect_boundary(elem_phi, elem_sdf)
+            l_hat = _nf.sdf_lipschitz_estimate(nodes_all, sdf, elements_t[band])
+            lip = _nf.lipschitz_constant(l_hat)
+            if lip > 1.0 and log is not None:
+                log(
+                    f"SDF is not a distance function: steepest band-edge slope "
+                    f"L_hat = {l_hat:.4f}; trimming margins use L = {lip:.4f}"
+                )
+            margin_e = _nf.element_margin(diag_e, lip)
+        keep_mask = _nf.trim_keep_mask(
+            elem_phi, elem_sdf, phi_threshold, margin_e=margin_e, eps=epsilon
+        )  # (n_elems,) bool
+
+        return keep_mask, sdf, elements_t
+
+    @staticmethod
+    @_prof.timed("trim")
+    def _trim_exterior_elements(
+        octree_mesh, epsilon, device, phi_threshold=1e-3, sampled_inside=False, log=None
+    ):
+        """Remove elements fully outside the geometry and compact node arrays.
+
+        Modifies *octree_mesh* dict in-place: removes exterior elements,
+        recomputes the hanging-node constraints of the trimmed mesh (a row
+        whose coarse element was trimmed disappears), removes orphaned nodes,
+        and remaps all node indices so the trimmed mesh is fully
+        self-contained with no gaps.
+
+        All operations are GPU-parallel (no Python loops over elements/nodes).
+
+        Args:
+            octree_mesh: dict with keys ``nodes``, ``elements``, ``sdf``/``node_sdf``,
+                ``edge_hanging``, ``face_hanging``.
+            epsilon: phase-field epsilon for computing phi from SDF.
+            device: torch device string.
+            phi_threshold: elements where **max** nodal phi < this are removed
+                (all nodes have negligible phase-field value).
+            sampled_inside: True when ``geometric_func`` samples the SDF inside
+                elements (sub-cell quadrature).  Elements whose smallest corner
+                SDF is below ``T + m_e`` are then kept as well, with the margin
+                ``m_e = L diag_e / 2`` (``nitsche_rules.trim_keep_mask``).
+            log: optional logger for the Lipschitz estimate.
+        """
+        sdf_key = "sdf" if "sdf" in octree_mesh else "node_sdf"
+        keep_mask, sdf, elements_t = NitscheNeoHookean._trim_keep_mask(
+            octree_mesh, epsilon, device, phi_threshold, sampled_inside, log
+        )
 
         n_before = elements_t.shape[0]
         elements_t = elements_t[keep_mask]
         n_after = elements_t.shape[0]
 
-        # --- Filter hanging-node constraints (before node compaction) ---
+        # --- Hanging-node constraints of the trimmed mesh (before node compaction) ---
+        # Recomputed from the kept elements (octree_cut.trimmed_hanging_rows):
+        # a node stays a slave only while a kept coarser element makes it hang,
+        # so a row whose coarse element was trimmed is gone, and no row refers
+        # to a node outside the kept elements (a phantom slave would add a zero
+        # row/col to K_std).  Rows come back in the untrimmed numbering.
         n_nodes_old = sdf.shape[0]
+        from .octree_cut import trimmed_hanging_rows
+
+        new_rows = trimmed_hanging_rows(octree_mesh, keep_mask, device)
         active = torch.zeros(n_nodes_old, dtype=torch.bool, device=device)
         active[elements_t.long().reshape(-1)] = True
 
@@ -661,15 +719,13 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             h = octree_mesh.get(key, None)
             if h is None or (hasattr(h, "__len__") and len(h) == 0):
                 continue
+            if new_rows is not None:
+                octree_mesh[key] = new_rows[key]
+                continue
+            # Not a lattice octree mesh: keep the rows whose nodes all survive.
             h_t = torch.as_tensor(h, dtype=torch.int32, device=device)
             slave_ids = h_t[:, 0].long()
             master_ids = h_t[:, 1 : 1 + n_masters].long()
-            # Drop constraints where the slave itself is not in any active element.
-            # A phantom slave (fine element trimmed but constraint kept) reintroduces
-            # a disconnected DOF into the inner mesh, creating a zero row/col in K_std.
-            # The zero row causes dynamic BSR insertion at the tape Newton step
-            # (SDF-dependent quadrature weights activate a previously-zero contribution),
-            # staling scatter_mapping and making K_ext asymmetric.
             keep_rows = active[slave_ids] & active[master_ids].all(dim=1)
             octree_mesh[key] = h_t[keep_rows]
 
@@ -710,9 +766,17 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         octree_mesh[sdf_key] = sdf[active_indices]
         # Store mapping: new_idx → old_idx (for ShapeOptTrimmed gradient expansion)
         octree_mesh["trim_active_indices"] = active_indices
+        # The mask the mesh was trimmed with (same-topology test, C6b).
+        octree_mesh["trim_keep_mask"] = keep_mask
+        # Keyed arrays of a cut dictionary (octree_cut.KEYED_ENTRIES)
+        if any(k in octree_mesh for k in ("node_keys", "elem_level", "elem_code", "octree_cut")):
+            from .octree_cut import compact_keyed_entries
+
+            compact_keyed_entries(octree_mesh, octree_mesh, keep_mask, active_indices)
 
         return n_before, n_after
 
+    @_prof.timed("nitsche_mesh_state")
     def _build_mesh_state(self):
         """Build mesh state with Nitsche-specific extensions.
 
@@ -746,6 +810,8 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
                 epsilon,
                 self.device,
                 phi_threshold=_phi_thresh,
+                sampled_inside=self._subcell_quadrature_on(),
+                log=self.log,
             )
             self.log(
                 f"Trimmed exterior elements: {n_before} -> {n_after} "
@@ -836,38 +902,63 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         _sharp_vol = bool(self.params.get("sharp_volumetric", False))
         _npt = float(self.params.get("nitsche_phi_threshold", _pf))
         _B = tuple(self.params.get("B", (0.0,) * self.dim))
-        self._boundary_stress_integrand = self._make_nitsche_stress(
-            self.dim,
-            _B,
-            scalar_dtype=_sd,
-            phi_floor=_pf,
-            correction=False,
-            symmetry_sign=_sym_sign,
-            sharp_volumetric=_sharp_vol,
-            nitsche_phi_threshold=_npt,
-            spatial_material=self._has_spatial_material,
-            acceleration=tuple(self.params.get("material_acceleration", (0.0,) * self.dim)),
-        )
-        self._boundary_tangent_integrand = self._make_nitsche_tangent(
-            self.dim,
-            scalar_dtype=_sd,
-            phi_floor=_pf,
-            correction=False,
-            symmetry_sign=_sym_sign,
-            sharp_volumetric=_sharp_vol,
-            nitsche_phi_threshold=_npt,
-            spatial_material=self._has_spatial_material,
-        )
-        self._hidden_phi_body_force_integrand = (
-            self._make_hidden_phi_body_force_integrand(
+        self._nitsche_stress_B = _B  # baked into the integrand; read by fast_assembly
+        # The integrands depend only on these options, not on the mesh.  They
+        # are kept across mesh rebuilds: a new integrand object has an empty
+        # kernel cache, and Warp re-hashes every kernel generated from it
+        # (about 0.2-0.3 s per rebuild, measured on AdaptiveBody re-cuts, I4)
+        # even when the compiled module is found on disk.
+        _acc = tuple(self.params.get("material_acceleration", (0.0,) * self.dim))
+        _ikey = (self.dim, _B, _sd, _pf, _sym_sign, _sharp_vol, _npt,
+                 bool(self._has_spatial_material), _acc)
+        _icache = getattr(self, "_nitsche_integrand_cache", None)
+        if _icache is not None and _icache[0] == _ikey:
+            (
+                self._boundary_stress_integrand,
+                self._boundary_tangent_integrand,
+                self._hidden_phi_body_force_integrand,
+            ) = _icache[1]
+        else:
+            self._boundary_stress_integrand = self._make_nitsche_stress(
                 self.dim,
                 _B,
                 scalar_dtype=_sd,
                 phi_floor=_pf,
+                correction=False,
+                symmetry_sign=_sym_sign,
+                sharp_volumetric=_sharp_vol,
+                nitsche_phi_threshold=_npt,
                 spatial_material=self._has_spatial_material,
                 acceleration=tuple(self.params.get("material_acceleration", (0.0,) * self.dim)),
             )
-        )
+            self._boundary_tangent_integrand = self._make_nitsche_tangent(
+                self.dim,
+                scalar_dtype=_sd,
+                phi_floor=_pf,
+                correction=False,
+                symmetry_sign=_sym_sign,
+                sharp_volumetric=_sharp_vol,
+                nitsche_phi_threshold=_npt,
+                spatial_material=self._has_spatial_material,
+            )
+            self._hidden_phi_body_force_integrand = (
+                self._make_hidden_phi_body_force_integrand(
+                    self.dim,
+                    _B,
+                    scalar_dtype=_sd,
+                    phi_floor=_pf,
+                    spatial_material=self._has_spatial_material,
+                    acceleration=tuple(self.params.get("material_acceleration", (0.0,) * self.dim)),
+                )
+            )
+            self._nitsche_integrand_cache = (
+                _ikey,
+                (
+                    self._boundary_stress_integrand,
+                    self._boundary_tangent_integrand,
+                    self._hidden_phi_body_force_integrand,
+                ),
+            )
         # --- Build standard quadrature ---
         self._build_standard_quadrature()
         # --- Pre-compute QP fields ---
@@ -883,7 +974,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
         # --- Compute stabilization parameter beta ---
         if not _skip_asm:
-            self._compute_stabilization_beta(use_current_u=False)
+            self._compute_stabilization_beta()
         # --- Build correction Subdomain + ExplicitQuadrature for the split ---
         if not _skip_asm:
             self._build_correction_domain()
@@ -904,6 +995,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             self._nitsche_body_state_ready = True
             self._refresh_body_force_cache()
 
+    @_prof.timed("nitsche_state_rebuild")
     def _rebuild_nitsche_state(self):
         """Rebuild all SDF-dependent Nitsche state for optimization iterations.
 
@@ -929,7 +1021,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         self._build_standard_quadrature()
         self._precompute_qp_fields()
         self._build_nitsche_bc_masks()
-        self._compute_stabilization_beta(use_current_u=False)
+        self._compute_stabilization_beta()
         self._build_correction_domain()
         self._rescale_neumann_tractions()
         self._nitsche_body_state_ready = True
@@ -942,14 +1034,16 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
     def _get_or_build_mc_surface_physical(self):
         """Return (verts_phys (V,3), faces (F,3)) for SurfaceSelector resolution.
 
-        Base-class implementation: scatter nodal SDF onto a regular grid
-        inferred from ``_prev_octree_npa`` and ``_domain_lo``/``_domain_span``,
-        then run marching cubes.
+        Base-class implementation: marching cubes on the filled, padded
+        lattice inferred from ``_prev_octree_npa`` and ``_domain_lo``/
+        ``_domain_span`` (fill rule of stage C4a), over surface cells only
+        (stage C4b).  The dense lattice is built only if a selector reads the
+        SDF grid (shape-diameter segmentation).
 
         ``ShapeOptTrimmed`` overrides this to reuse the already-cached
         ``_mc_verts_norm`` / ``_mc_faces`` at zero extra cost.
         """
-        from .analytical_sdf import extract_surface, build_warp_mesh
+        from .analytical_sdf import build_warp_mesh
 
         nodes = self._prev_octree_nodes          # (V, 3) float32
         sdf = self._sdf_nodal                    # (V,) float32
@@ -958,40 +1052,15 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         lo = self._domain_lo.to(dtype=torch.float32, device=sdf.device)
         span = self._domain_span.to(dtype=torch.float32, device=sdf.device)
 
-        # Per-axis grid spacing for the inferred full regular grid
-        npa_t = torch.tensor(list(npa), dtype=torch.float32, device=sdf.device)
-        h = span / (npa_t - 1).clamp(min=1)
-
-        # Scatter each node onto its grid cell; min SDF wins conflicts
-        idx = ((nodes - lo.unsqueeze(0)) / h.unsqueeze(0).clamp(min=1e-10)).round().long()
-        idx_max = (npa_t - 1).long()
-        idx = torch.max(torch.zeros_like(idx), torch.min(idx, idx_max.unsqueeze(0)))
-        flat_idx = idx[:, 0] * (npa[1] * npa[2]) + idx[:, 1] * npa[2] + idx[:, 2]
-
-        grid_flat = torch.full(
-            (npa[0] * npa[1] * npa[2],),
-            float(span.max()),
-            dtype=torch.float32,
-            device=sdf.device,
+        # One value per lattice point (nodes, else the containing leaf's
+        # trilinear value, else "outside"), padded by one outside layer, so
+        # the surface is closed; the hole check is logged.  The lattice
+        # stands in for ``SignedDistanceGrid`` and fills itself when read.
+        from .octree_surface import filled_lattice_surface
+        lattice, verts_phys, faces, probe_phys, _ = filled_lattice_surface(
+            nodes, sdf, self._prev_octree_elements, npa, lo, span, log=self.log,
         )
-        grid_flat.scatter_reduce_(0, flat_idx, sdf, reduce="amin", include_self=True)
-        grid_sdf = grid_flat.reshape(npa[0], npa[1], npa[2])
-        from .bc_surface_segmentation import SignedDistanceGrid
-        self._bc_sdf_grid_context = SignedDistanceGrid(
-            values=grid_sdf, origin=lo, spacing=h,
-        )
-
-        # MC in a cubic domain of side = max span (centers output at [-L/2, L/2])
-        domain_len = float(span.max())
-        verts_norm, faces, probe_norm = extract_surface(
-            grid_sdf, domain_length=domain_len, device=device
-        )
-
-        # Map [-L/2, L/2]^3 → physical coords with per-axis scaling
-        center = (lo + span / 2.0).float()
-        axis_scale = (span / domain_len).float()
-        verts_phys = verts_norm * axis_scale.unsqueeze(0) + center.unsqueeze(0)
-        probe_phys = probe_norm * axis_scale + center
+        self._bc_sdf_grid_context = lattice
 
         bbox_diag = float(
             torch.linalg.norm(verts_phys.amax(0) - verts_phys.amin(0))
@@ -1033,6 +1102,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         )
         return self._bc_sdf_grid_context
 
+    @_prof.timed("selectors")
     def _resolve_surface_selector_bcs(self):
         """Resolve any SurfaceSelector BC keys to BVH distance predicates.
 
@@ -1073,6 +1143,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
                      f"lo=({lo[0]:.4f}, {lo[1]:.4f}, {lo[2]:.4f})  "
                      f"hi=({hi[0]:.4f}, {hi[1]:.4f}, {hi[2]:.4f})")
 
+    @_prof.timed("adaptive_quadrature")
     def _build_adaptive_quadrature(self):
         """Build ExplicitQuadrature with refined QPs in diffused boundary.
 
@@ -1096,9 +1167,19 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
         # Identify boundary elements: elements with at least one node in the
         # phase-field transition zone (phi neither ~0 nor ~1).
-        _phi_lo, _phi_hi = 1e-3, 1.0 - 1e-3
+        # Where geometric_func samples the SDF inside elements (sub-cells), the
+        # corner values no longer bound the integrand, so detection adds the
+        # margin m_e = L diag_e / 2 (see nitsche_rules.detect_boundary).
         elem_node_phi = phi_nodal[elements_t.long()]  # (n_elems, 8)
-        is_boundary = ((elem_node_phi > _phi_lo) & (elem_node_phi < _phi_hi)).any(dim=1)
+        elem_node_sdf = self._sdf_nodal[elements_t.long()]  # (n_elems, 8)
+        margin_e = None
+        if geometric_func is not None:
+            margin_e = self._element_margins(nodes_t, elements_t, elem_node_phi, elem_node_sdf)
+            if not self._subcell_quadrature_on():
+                margin_e = None
+        is_boundary = _nf.detect_boundary(
+            elem_node_phi, elem_node_sdf, margin_e=margin_e, eps=self._epsilon
+        )
         self._boundary_elem_mask = is_boundary  # (n_coarse_elems,) bool
         boundary_elem_indices = torch.where(is_boundary)[0].to(dtype=torch.int32)
         self._boundary_elem_indices = boundary_elem_indices
@@ -1107,12 +1188,17 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             _STD_GAUSS_PTS, dtype=torch.float32, device=self.device
         )
         std_gauss_w = _STD_GAUSS_W
+        # Exact points for the plain Gauss quadratures below, which are stored
+        # in the quadrature's own precision (float64 under mixed precision).
+        exact_gauss_pts = torch.tensor(
+            _STD_GAUSS_PTS, dtype=torch.float64, device=self.device
+        )
 
         if geometric_func is None:
             # No refinement: use standard quadrature for all elements
             qp_per_cell = 8
             points_t = (
-                std_gauss_pts.unsqueeze(0).expand(n_coarse_elems, -1, -1).contiguous()
+                exact_gauss_pts.unsqueeze(0).expand(n_coarse_elems, -1, -1).contiguous()
             )
             weights_t = torch.full(
                 (n_coarse_elems, qp_per_cell),
@@ -1130,39 +1216,32 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             self._qp_uses_child = False
             return
 
-        # --- Determine refinement depth ---
+        # --- Per-element refinement depth ---
+        # r_e = floor(log2(h_e / eps)) + 1 gives every element leaves of edge
+        # (eps/2, eps], whatever its level.  The old rule took one depth from
+        # the largest surface element, so a single coarse element raised the
+        # depth, and the sub-cell count, of every element (Probe C: depth 3 for
+        # all at eps = h/2 on the bunny at depth 7 because of 5 185 level-6
+        # elements).  quad_refinement_depth, when set, still forces one depth.
         eps = self._epsilon
-        boundary_idx_tmp = torch.where(is_boundary)[0]
-        if boundary_idx_tmp.numel() > 0:
-            bc = nodes_t[elements_t[boundary_idx_tmp].long()]
-            h = (bc.max(dim=1).values - bc.min(dim=1).values).max().item()
-        else:
-            h = self._min_element_size
-
-        if (
-            "quad_refinement_depth" in self.params
-            and self.params["quad_refinement_depth"] is not None
-        ):
-            ref_depth_bc = int(self.params["quad_refinement_depth"])
-        else:
-            ref_depth_bc = max(1, int(math.floor(math.log2(max(h / eps, 1.0)))) + 1)
-
-        ref_depth_interior = int(
-            self.params.get("quad_refinement_depth_interior", ref_depth_bc)
-        )
-
-        # --- Per-element refinement depth (BC elements get ref_depth_bc,
-        #     other boundary elements get ref_depth_interior) ---
         n_boundary = int(is_boundary.sum().item())
         boundary_idx = torch.where(is_boundary)[0]
-        per_elem_ref_depth = torch.full(
-            (n_boundary,), ref_depth_interior, dtype=torch.long, device=self.device
-        )
+        bnd_h = self._elem_h[boundary_idx]
+        _forced = self.params.get("quad_refinement_depth", None)
+        if _forced is not None:
+            depth_bc = torch.full(
+                (n_boundary,), int(_forced), dtype=torch.long, device=self.device
+            )
+        else:
+            depth_bc = _nf.subcell_depth(bnd_h, eps).to(self.device)
 
-        if ref_depth_bc != ref_depth_interior and n_boundary > 0:
-            # Classify boundary elements as BC-adjacent or interior
+        # Boundary elements away from any BC region may take a different depth
+        # (quad_refinement_depth_interior); BC elements keep depth_bc.
+        _interior = self.params.get("quad_refinement_depth_interior", None)
+        per_elem_ref_depth = depth_bc.clone()
+        if _interior is not None and n_boundary > 0:
             is_bc_elem = self._classify_bc_elements(nodes_t, elements_t, boundary_idx)
-            per_elem_ref_depth[is_bc_elem] = ref_depth_bc
+            per_elem_ref_depth[~is_bc_elem] = int(_interior)
 
         max_ref_depth = int(per_elem_ref_depth.max().item()) if n_boundary > 0 else 0
 
@@ -1170,7 +1249,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             # No subdivision: standard 8-pt Gauss on all elements
             qp_per_cell = 8
             points_t = (
-                std_gauss_pts.unsqueeze(0).expand(n_coarse_elems, -1, -1).contiguous()
+                exact_gauss_pts.unsqueeze(0).expand(n_coarse_elems, -1, -1).contiguous()
             )
             weights_t = torch.full(
                 (n_coarse_elems, qp_per_cell),
@@ -1200,6 +1279,46 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             per_elem_ref_depth,
             max_ref_depth,
         )
+
+    def _subcell_quadrature_on(self):
+        """True when geometric_func samples the SDF inside elements (sub-cells).
+
+        ``quad_refinement_depth=0`` with a geometric_func keeps plain Gauss
+        quadrature on corner-interpolated SDF, where the margins are not needed.
+        """
+        if self.params.get("geometric_func", None) is None:
+            return False
+        d_bc = self.params.get("quad_refinement_depth", None)
+        d_in = self.params.get("quad_refinement_depth_interior", None)
+        if d_bc is None or int(d_bc) > 0:
+            return True
+        return d_in is not None and int(d_in) > 0
+
+    def _element_margins(self, nodes_t, elements_t, elem_phi, elem_sdf):
+        """Per-element margin ``m_e = L diag_e / 2`` for the sub-cell path.
+
+        ``L`` comes from ``L_hat``, the steepest SDF slope over the edges of the
+        band elements (Gauss-path rule), computed once per mesh.  A true distance
+        gives ``L = 1``; otherwise the run logs it and uses ``L = 1.2 L_hat``.
+        Also stores the per-element level/edge for the other sub-cell rules.
+        """
+        level_e, h_e, diag_e, _ = _nf.element_sizes(
+            nodes_t, elements_t, h_fine=self._min_element_size
+        )
+        band = _nf.detect_boundary(elem_phi, elem_sdf)
+        l_hat = _nf.sdf_lipschitz_estimate(
+            nodes_t, self._sdf_nodal, elements_t[band]
+        )
+        lip = _nf.lipschitz_constant(l_hat)
+        if lip > 1.0:
+            self.log(
+                f"SDF is not a distance function: steepest band-edge slope "
+                f"L_hat = {l_hat:.4f}; sub-cell margins use L = {lip:.4f}"
+            )
+        self._sdf_lipschitz = lip
+        self._elem_level = level_e
+        self._elem_h = h_e
+        return _nf.element_margin(diag_e, lip)
 
     def _classify_bc_elements(self, nodes_t, elements_t, boundary_idx):
         """Classify boundary elements as BC-adjacent or interior.
@@ -1312,14 +1431,18 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         boundary_idx = torch.where(is_boundary)[0]  # (n_boundary,) long
         device = self.device
         eps = self._epsilon
-        band = 0.5 * eps
 
         # --- Element-level refinement criteria ---
         elem_sdf = self._sdf_nodal[elements_t[boundary_idx].long()]  # (n_boundary, 8)
-        has_band_node = (elem_sdf.abs() < band).any(dim=1)
-        has_mixed_sign = (elem_sdf > 0).any(dim=1) & (elem_sdf < 0).any(dim=1)
         has_nonzero_depth = per_elem_ref_depth > 0
-        needs_refinement = (has_band_node | has_mixed_sign) & has_nonzero_depth
+        lip = float(getattr(self, "_sdf_lipschitz", 1.0))
+        # Edge of each boundary element (snapped to the octree ladder).
+        bnd_h = self._elem_h[boundary_idx].to(device)  # (n_boundary,) float64
+        _half_diag_unit = 0.5 * math.sqrt(3.0)
+        needs_refinement = (
+            _nf.subcell_needs_split(elem_sdf, eps, _half_diag_unit * bnd_h, lip)
+            & has_nonzero_depth
+        )
 
         refined_bidx = torch.where(needs_refinement)[0]  # boundary-local
         n_refined = refined_bidx.shape[0]
@@ -1332,202 +1455,60 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
         # Per-refined-element max depth (compact indexing)
         refined_max_depth = per_elem_ref_depth[refined_bidx]  # (n_refined,)
+        refined_h = bnd_h[refined_bidx]  # (n_refined,) element edge
 
-        # Hex corner offsets (warp ordering)
-        hex_off = torch.tensor(
-            [
-                [0, 0, 0],
-                [1, 0, 0],
-                [1, 1, 0],
-                [0, 1, 0],
-                [0, 0, 1],
-                [1, 0, 1],
-                [1, 1, 1],
-                [0, 1, 1],
-            ],
-            dtype=torch.long,
-            device=device,
+        # --- Sub-cells, with sub-node SDF values shared by lattice key ---
+        # nitsche_rules.build_subcells replaces the dense (2^R+1)^3 cache per
+        # element (n_refined x 35 937 floats at R = 5) and processes elements
+        # in bounded batches; the cells, their order within each element and
+        # the per-element sub-nodes are the same as the old loop produced.
+        from .octree_cut import cast_query_points
+
+        def _query(phys_pts):
+            with torch.no_grad():
+                out = geometric_func(cast_query_points(phys_pts.unsqueeze(0)))
+            return out.squeeze(0).squeeze(-1).to(torch.float32)
+
+        refined_global = boundary_idx[refined_bidx]
+        sub = _nf.build_subcells(
+            nodes_t,
+            elements_t,
+            refined_global,
+            elem_sdf[refined_bidx],
+            refined_max_depth,
+            self._elem_level[refined_global].to(device),
+            refined_h,
+            self._min_element_size,
+            eps,
+            lip,
+            _query,
         )
-
-        max_grid = 2**max_ref_depth  # finest grid spacing = 1/max_grid
-        gs = max_grid + 1  # nodes per dimension at finest level
-
-        # --- SDF cache: dense tensor per refined element ---
-        # sdf_cache[compact_idx, ix, iy, iz] stores SDF at ref coord
-        # (ix/max_grid, iy/max_grid, iz/max_grid).  NaN = not yet evaluated.
-        sdf_cache = torch.full(
-            (max(n_refined, 1), gs, gs, gs),
-            float("nan"),
-            dtype=torch.float32,
-            device=device,
-        )
-
-        # Initialize with coarse mesh corner SDF (at grid positions {0, max_grid}^3)
-        if n_refined > 0:
-            for ci in range(8):
-                gx, gy, gz = (hex_off[ci] * max_grid).tolist()
-                sdf_cache[:n_refined, gx, gy, gz] = elem_sdf[refined_bidx, ci]
-
-        # --- Recursive refinement loop ---
-        current_lo = torch.zeros(n_refined, 3, dtype=torch.long, device=device)
-        current_parent = torch.arange(n_refined, dtype=torch.long, device=device)
-
-        final_lo_list = []
-        final_span_list = []
-        final_parent_list = []
-
-        for depth in range(max_ref_depth):
-            n_cells = current_lo.shape[0]
-            if n_cells == 0:
-                break
-            span = max_grid >> depth  # cell edge in finest-grid units
-            half_span = span >> 1
-
-            # Corner positions in finest-grid integer coords
-            corner_pos = (
-                current_lo.unsqueeze(1) + hex_off.unsqueeze(0) * span
-            )  # (n_cells, 8, 3)
-            corner_sdf = sdf_cache[
-                current_parent.unsqueeze(1).expand(-1, 8),
-                corner_pos[:, :, 0],
-                corner_pos[:, :, 1],
-                corner_pos[:, :, 2],
-            ]  # (n_cells, 8)
-
-            # Refinement criteria: (band OR mixed signs) AND depth < element's max
-            has_band_c = (corner_sdf.abs() < band).any(dim=1)
-            has_mixed_c = (corner_sdf > 0).any(dim=1) & (corner_sdf < 0).any(dim=1)
-            depth_ok = refined_max_depth[current_parent] > depth
-            refine_mask = (has_band_c | has_mixed_c) & depth_ok
-
-            keep_idx = torch.where(~refine_mask)[0]
-            split_idx = torch.where(refine_mask)[0]
-
-            # Save kept cells as final leaves
-            if keep_idx.numel() > 0:
-                final_lo_list.append(current_lo[keep_idx])
-                final_span_list.append(
-                    torch.full(
-                        (keep_idx.shape[0],), span, dtype=torch.long, device=device
-                    )
-                )
-                final_parent_list.append(current_parent[keep_idx])
-
-            n_split = split_idx.shape[0]
-            if n_split == 0:
-                current_lo = current_lo[:0]  # empty — prevent double-count
-                break
-
-            # Generate 8 children per split cell
-            split_lo = current_lo[split_idx]
-            split_parent = current_parent[split_idx]
-            child_offsets = hex_off * half_span  # (8, 3)
-            children_lo = (split_lo.unsqueeze(1) + child_offsets.unsqueeze(0)).reshape(
-                -1, 3
-            )
-            children_parent = split_parent.repeat_interleave(8)
-
-            # Evaluate SDF at new child corners not yet in the cache
-            child_corners = children_lo.unsqueeze(1) + hex_off.unsqueeze(0) * half_span
-            flat_p = children_parent.unsqueeze(1).expand(-1, 8).reshape(-1)
-            flat_x = child_corners[:, :, 0].reshape(-1)
-            flat_y = child_corners[:, :, 1].reshape(-1)
-            flat_z = child_corners[:, :, 2].reshape(-1)
-
-            cached_vals = sdf_cache[flat_p, flat_x, flat_y, flat_z]
-            needs_eval = torch.isnan(cached_vals)
-
-            if needs_eval.any():
-                eval_keys = torch.stack(
-                    [
-                        flat_p[needs_eval],
-                        flat_x[needs_eval],
-                        flat_y[needs_eval],
-                        flat_z[needs_eval],
-                    ],
-                    dim=1,
-                )
-                unique_eval, _ = torch.unique(eval_keys, dim=0, return_inverse=True)
-
-                # ref coords → physical coords via trilinear interpolation
-                ref_pts = unique_eval[:, 1:4].float() / max_grid
-                p_global = boundary_idx[refined_bidx[unique_eval[:, 0]]]
-                p_nodes = nodes_t[elements_t[p_global].long()]
-                phys_pts = self._trilinear_interp_batch(p_nodes, ref_pts)
-
-                with torch.no_grad():
-                    sdf_out = geometric_func(phys_pts.unsqueeze(0).to(torch.float16))
-                    sdf_new = sdf_out.squeeze(0).squeeze(-1).to(torch.float32)
-
-                sdf_cache[
-                    unique_eval[:, 0],
-                    unique_eval[:, 1],
-                    unique_eval[:, 2],
-                    unique_eval[:, 3],
-                ] = sdf_new
-
-            current_lo = children_lo
-            current_parent = children_parent
-
-        # Remaining cells (reached max depth) are final leaves
-        if current_lo.shape[0] > 0:
-            # Compute per-cell final span from parent element's max depth
-            cell_max_depth = refined_max_depth[current_parent]
-            cell_final_span = max_grid >> cell_max_depth.clamp(max=max_ref_depth)
-            # Cells that already reached their element's max depth get span
-            # equal to the grid size at that depth
-            final_lo_list.append(current_lo)
-            final_span_list.append(cell_final_span)
-            final_parent_list.append(current_parent)
-
-        # --- Assemble final leaf cells ---
-        if final_lo_list:
-            leaf_lo = torch.cat(final_lo_list, dim=0)
-            leaf_span = torch.cat(final_span_list, dim=0)
-            leaf_parent = torch.cat(final_parent_list, dim=0)
-        else:
-            leaf_lo = torch.zeros(0, 3, dtype=torch.long, device=device)
-            leaf_span = torch.zeros(0, dtype=torch.long, device=device)
-            leaf_parent = torch.zeros(0, dtype=torch.long, device=device)
+        max_grid = 2 ** sub["R"]
+        leaf_lo = sub["leaf_lo"]
+        leaf_span = sub["leaf_span"]
+        leaf_parent = sub["leaf_parent"]
+        leaf_conn = sub["leaf_conn"]
         n_leaves = leaf_lo.shape[0]
+        self._subcell_stats = {
+            "n_refined": int(n_refined),
+            "n_leaves": int(n_leaves),
+            "n_subnodes": int(sub["node_sdf"].numel()),
+            "n_shared_subnodes": sub["n_shared_nodes"],
+            "n_queries": sub["n_queries"],
+            "max_depth": sub["R"],
+        }
 
         self.log(
             f"Recursive subdivision: {n_leaves} leaf cells in {n_refined} "
-            f"refined elements (avg {n_leaves / max(n_refined, 1):.1f}/elem)"
+            f"refined elements (avg {n_leaves / max(n_refined, 1):.1f}/elem), "
+            f"{sub['n_queries']} SDF queries for "
+            f"{sub['node_sdf'].numel()} per-element sub-nodes"
         )
 
-        # --- Build fine cell connectivity ---
-        leaf_corners = leaf_lo.unsqueeze(1) + hex_off.unsqueeze(
-            0
-        ) * leaf_span.unsqueeze(1).unsqueeze(
-            2
-        )  # (n_leaves, 8, 3)
-
-        # Flat key for deduplication: (parent_compact, ix, iy, iz)
-        gs3 = gs * gs * gs
-        gs2 = gs * gs
-        flat_key = (
-            leaf_parent.unsqueeze(1) * gs3
-            + leaf_corners[:, :, 0] * gs2
-            + leaf_corners[:, :, 1] * gs
-            + leaf_corners[:, :, 2]
-        )  # (n_leaves, 8)
-
-        unique_keys, inverse = torch.unique(
-            flat_key.reshape(-1), sorted=True, return_inverse=True
-        )
-        leaf_conn = inverse.reshape(-1, 8)  # (n_leaves, 8)
-
-        # Decode unique keys → (parent_compact, ix, iy, iz)
-        uk_parent = unique_keys // gs3
-        uk_rem = unique_keys % gs3
-        uk_ix = uk_rem // gs2
-        uk_rem2 = uk_rem % gs2
-        uk_iy = uk_rem2 // gs
-        uk_iz = uk_rem2 % gs
-
-        # SDF at unique fine nodes (already evaluated during refinement)
-        fine_node_sdf = sdf_cache[uk_parent, uk_ix, uk_iy, uk_iz]
+        uk_parent = sub["node_parent"]
+        uk_ix, uk_iy, uk_iz = sub["node_p"].unbind(dim=1)
+        fine_node_sdf = sub["node_sdf"]
+        del sub
 
         # Physical positions via trilinear interpolation
         ref_coords = torch.stack([uk_ix, uk_iy, uk_iz], dim=1).float() / max_grid
@@ -1536,8 +1517,6 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         fine_node_phys = self._trilinear_interp_batch(parent_node_phys, ref_coords)
 
         fine_node_phi = (0.5 * (1.0 - torch.tanh(fine_node_sdf / eps))).clamp(0.0, 1.0)
-
-        del sdf_cache  # free memory
 
         # --- Build combined source mesh ---
         n_parent_nodes = nodes_t.shape[0]
@@ -1586,7 +1565,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
         # Sort leaves by boundary-local parent index for sequential slot filling
         if n_leaves > 0:
-            sort_order = torch.argsort(leaf_bidx)
+            sort_order = torch.argsort(leaf_bidx, stable=True)
             s_bidx = leaf_bidx[sort_order]
             s_leaf_lo_ref = leaf_lo_ref[sort_order]
             s_leaf_span_ref = leaf_span_ref[sort_order]
@@ -1651,6 +1630,11 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             use_chunks = False
         else:
             use_chunks = (len(unique_buckets) > 1) and (flat_buffer_bytes > budget)
+        # Every fem.integrate call must keep Warp's int32 byte strides valid
+        # (nitsche_rules.max_qp_per_dispatch); a flat layout above the cap is
+        # chunked, and _build_qp_arrays_chunked splits large buckets.
+        if n_boundary * max_qpc > self._nitsche_chunk_qp_cap():
+            use_chunks = True
 
         if use_chunks:
             self._build_qp_arrays_chunked(
@@ -1866,10 +1850,19 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         device = self.device
         n_g = 8
 
+        # One chunk per leaf-count bucket, split so that no chunk exceeds the
+        # dispatch cap (see _nitsche_chunk_qp_cap).
+        qp_cap = self._nitsche_chunk_qp_cap()
+        pieces = []
+        for bval in unique_buckets:
+            bucket_bidx = torch.where(buckets == bval)[0]
+            for piece in _nf.split_chunk(bucket_bidx, int(bval.item()) * 8, qp_cap):
+                pieces.append((bval, piece))
+
         chunks: list[NitscheChunk] = []
-        for ci, bval in enumerate(unique_buckets):
-            chunk_mask = buckets == bval
-            chunk_bidx = torch.where(chunk_mask)[0]
+        for ci, (bval, chunk_bidx) in enumerate(pieces):
+            chunk_mask = torch.zeros(n_boundary, dtype=torch.bool, device=device)
+            chunk_mask[chunk_bidx] = True
             chunk_qpc = int(bval.item()) * 8
             n_chunk = chunk_bidx.shape[0]
             total_chunk_qps = n_chunk * chunk_qpc
@@ -2020,6 +2013,20 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         self._combined_source_nodes = combined_nodes
         self._combined_source_sdf = combined_sdf
 
+    def _nitsche_chunk_qp_cap(self):
+        """QPs per Nitsche chunk that keep fem.integrate's int32 strides valid.
+
+        Computed from the dispatch temporary's dimensions and the geometry
+        scalar size (float64 under ``use_mixed_precision``); the private
+        ``_nitsche_chunk_max_qp`` lowers it for tests.
+        """
+        itemsize = 8 if self.use_mixed_precision else 4
+        cap = _nf.max_qp_per_dispatch(itemsize)
+        forced = self.params.get("_nitsche_chunk_max_qp", None)
+        if forced is not None:
+            cap = min(cap, int(forced))
+        return cap
+
     def _build_explicit_quadrature(self, points, weights, n_elems, qp_per_cell):
         """Store QP arrays for Nitsche correction quadrature.
 
@@ -2043,6 +2050,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             wts.reshape(-1).to(dtype=torch.float32).contiguous(), dtype=wp.float32
         )
 
+    @_prof.timed("standard_quadrature")
     def _build_standard_quadrature(self):
         """Build ExplicitQuadrature for the standard (non-Nitsche) integration path.
 
@@ -2059,8 +2067,9 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         """
 
         n_elems = self._prev_octree_elements.shape[0]
+        # float64 so that mixed-precision quadratures hold the exact points.
         std_gauss_pts = torch.tensor(
-            _STD_GAUSS_PTS, dtype=torch.float32, device=self.device
+            _STD_GAUSS_PTS, dtype=torch.float64, device=self.device
         )
         std_gauss_w = _STD_GAUSS_W
 
@@ -2097,6 +2106,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         domain = self._mesh_cache["domain"]
         self._standard_quadrature = fem.ExplicitQuadrature(domain, pts_wp, wts_wp)
 
+    @_prof.timed("correction_domain")
     def _build_correction_domain(self):
         """Build per-chunk Subdomains + ExplicitQuadratures for Nitsche integration.
 
@@ -2211,6 +2221,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         self._quad_vtu_thread = threading.Thread(target=_write, daemon=True)
         self._quad_vtu_thread.start()
 
+    @_prof.timed("qp_fields")
     def _precompute_qp_fields(self):
         """Pre-compute phi, grad_phi, |grad_phi| at all adaptive quadrature points."""
 
@@ -2408,6 +2419,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         """
         return bc_match_tolerance(self._epsilon, self._min_element_size)
 
+    @_prof.timed("bc_masks")
     def _build_nitsche_bc_masks(self):
         """Build u_bar, t_bar, psi_D, psi_N from original BC definitions.
 
@@ -2531,8 +2543,35 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         else:
             self._build_bc_masks_flat()
 
+    # QPs per batch in _qp_physical_positions: the gather of 8 corner positions
+    # per QP takes ~150 B/QP, which ran the bunny at depth 7 out of memory
+    # (13.1 GiB request, Probe B) when done for all 146 M QP slots at once.
+    _QP_POSITION_BATCH = 1 << 22
+
     def _qp_physical_positions(self, qp_parent_elem, qp_parent_ref, qp_active):
-        """Compute physical positions of QPs via trilinear interpolation."""
+        """Compute physical positions of QPs via trilinear interpolation.
+
+        Evaluated in batches of ``_QP_POSITION_BATCH`` QPs; each QP's value is
+        the same as in one pass.
+        """
+        n = qp_parent_elem.shape[0]
+        B = self._QP_POSITION_BATCH
+        if n <= B:
+            return self._qp_physical_positions_batch(
+                qp_parent_elem, qp_parent_ref, qp_active
+            )
+        out = None
+        for i in range(0, n, B):
+            part = self._qp_physical_positions_batch(
+                qp_parent_elem[i : i + B], qp_parent_ref[i : i + B], qp_active[i : i + B]
+            )
+            if out is None:
+                out = torch.empty(n, 3, dtype=part.dtype, device=part.device)
+            out[i : i + B] = part
+        return out
+
+    def _qp_physical_positions_batch(self, qp_parent_elem, qp_parent_ref, qp_active):
+        """Trilinear QP positions for one batch (see ``_qp_physical_positions``)."""
         qp_elem = qp_parent_elem.long()
         elem_nodes = self._prev_octree_elements[qp_elem]
         node_coords = self._prev_octree_nodes[elem_nodes.long()]
@@ -2832,6 +2871,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             ))
         return total
 
+    @_prof.timed("neumann_rescale")
     def _rescale_neumann_tractions(self):
         """Scale each Neumann region so its load integrates to traction x area.
 
@@ -2942,17 +2982,23 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         else:
             self._t_bar_qp = wp.from_torch(t_bar.contiguous(), dtype=wp.vec3)
 
-    def _compute_stabilization_beta(self, use_current_u=False):
+    @_prof.timed("beta")
+    def _compute_stabilization_beta(self):
         """Compute per-element stabilization parameter beta.
 
         Two modes:
-        * ``heuristic_beta=True`` (fast, ~0s): uniform β = C_pen·(λ+2μ)/h · safety
+        * ``heuristic_beta=True`` (fast, ~0s): β_e = C_pen·(λ+2μ)/h_e · safety
         * ``heuristic_beta=False`` (default): eigenvalue-based per-element β
 
-        The eigenvalue path assembles LHS (T^T T) and RHS (B^T C B) matrices
-        using vectorized PyTorch and solves a batched generalized eigenvalue problem.
-        It follows ``use_mixed_precision``; numerically problematic f32 batches
-        are retried in f64 before falling back to the heuristic value.
+        The eigenvalue path forms, per boundary element, the LHS (T^T T) and
+        the regularized RHS (B^T C B) 24x24 matrices and takes their largest
+        generalized eigenvalue, in one Warp kernel (``nitsche_rules``).  It
+        follows ``use_mixed_precision``; elements that fail in f32 are retried
+        in f64 before falling back to the heuristic value.
+
+        β depends only on the mesh, the material and the QP data of φ (the cut),
+        not on u, so it is computed once per mesh build.  Nothing is carried
+        between calls.
         """
 
         n_coarse = self._prev_octree_elements.shape[0]
@@ -2962,9 +3008,19 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         mu = float(self.mu)
         kappa = float(self.kappa)
         lambda_eff = kappa - 2.0 * mu / 3.0
-        h = self._min_element_size
         C_pen = 20.0
-        beta_fallback = float(C_pen * (lambda_eff + 2.0 * mu) / h)
+        # Each boundary element's own edge h_e (h_min on finest elements): the
+        # fallback, heuristic, regularisation floor and beta floor scale with
+        # 1/h_e or h_e, as the eigenvalue beta itself does.
+        _, h_e, _, _ = _nf.element_sizes(
+            self._prev_octree_nodes,
+            self._prev_octree_elements[self._boundary_elem_indices.long()],
+            h_fine=self._min_element_size,
+        )
+        h_e = _nf.beta_h(h_e).to(self.device)  # (n_boundary,) float64
+        stiff = lambda_eff + 2.0 * mu
+        fallback64 = C_pen * stiff / h_e  # (n_boundary,) float64
+        beta_fallback = fallback64.to(torch.float32)
 
         beta_element = torch.zeros(n_coarse, dtype=torch.float32, device=self.device)
 
@@ -2989,27 +3045,25 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         # --- Fast heuristic beta: uniform value for all boundary elements ---
         if self.params.get("heuristic_beta", False):
             _sf = float(self.params.get("beta_safety_factor", 5.0))
-            beta_val = float(beta_fallback * _sf)
+            beta_val = (fallback64 * _sf).to(torch.float32)  # (n_boundary,)
             beta_element[self._boundary_elem_indices.long()] = beta_val
             self._beta_element = beta_element
             self.log(
-                f"Beta (heuristic): {beta_val:.2f} for {n_boundary} boundary elements"
+                f"Beta (heuristic): [{beta_val.min().item():.2f}, "
+                f"{beta_val.max().item():.2f}] for {n_boundary} boundary elements"
             )
 
             if hasattr(self, "_nitsche_chunks") and self._nitsche_chunks:
                 for chunk in self._nitsche_chunks:
-                    n_qp = chunk.n_elements * chunk.qp_per_cell
+                    beta_qp_t = beta_val[chunk.boundary_local_indices].repeat_interleave(
+                        chunk.qp_per_cell
+                    )
                     chunk.beta_qp = wp.from_torch(
-                        torch.full(
-                            (n_qp,), beta_val, dtype=torch.float32, device=self.device
-                        ).contiguous(),
-                        dtype=wp.float32,
+                        beta_qp_t.contiguous(), dtype=wp.float32
                     )
             elif self._boundary_only_qps:
                 Q = self._qp_per_cell
-                beta_qp_t = torch.full(
-                    (n_boundary * Q,), beta_val, dtype=torch.float32, device=self.device
-                )
+                beta_qp_t = beta_val.repeat_interleave(Q)
                 self._beta_qp = wp.from_torch(beta_qp_t.contiguous(), dtype=wp.float32)
             else:
                 total_qps = self._n_qp_elements * self._qp_per_cell
@@ -3028,147 +3082,27 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
         B = n_boundary
         device = self.device
-        beta_dtype = torch.float64 if self.use_mixed_precision else torch.float32
         bdry_idx = self._boundary_elem_indices.long()  # (B,)
-        node_coords = self._prev_octree_nodes.to(beta_dtype)  # (n_nodes, 3)
-
-        # VTK hex corner coords (constant)
-        cx = torch.tensor([0, 1, 1, 0, 0, 1, 1, 0], dtype=beta_dtype, device=device)
-        cy = torch.tensor([0, 0, 1, 1, 0, 0, 1, 1], dtype=beta_dtype, device=device)
-        cz = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=beta_dtype, device=device)
-        sx = 2 * cx - 1
-        sy = 2 * cy - 1
-        sz = 2 * cz - 1
-        eye24 = torch.eye(24, dtype=beta_dtype, device=device).unsqueeze(0)
-        reg_floor = (lambda_eff + 2.0 * mu) * h * 1e-6
-
-        beta_boundary = torch.full(
-            (B,), beta_fallback, dtype=torch.float32, device=device
-        )
-        n_failed = 0
-
-        # --- Gather QP data depending on chunked vs flat mode ---
-        if hasattr(self, "_nitsche_chunks") and self._nitsche_chunks:
-            # Chunked mode: process each NitscheChunk separately (uniform Q per chunk)
-            for nchunk in self._nitsche_chunks:
-                Q = nchunk.qp_per_cell
-                B_c = nchunk.n_elements
-                # boundary-local indices for this chunk's elements
-                c_bidx = nchunk.boundary_local_indices  # (B_c,) into [0..n_boundary)
-
-                _all_ref = nchunk.qp_parent_ref
-                _all_active = wp.to_torch(nchunk.qp_active_wp)
-                _all_weights = nchunk.qp_weights_flat
-                _all_phi = wp.to_torch(nchunk.phi_qp)
-                _all_gphi = wp.to_torch(nchunk.grad_phi_qp)
-                _all_gpm = wp.to_torch(nchunk.grad_phi_mag_qp)
-
-                itemsize = torch.tensor([], dtype=beta_dtype).element_size()
-                _mem_chunk = max(1, min(B_c, int(2e9 / (Q * 200 * itemsize))))
-                for c_start in range(0, B_c, _mem_chunk):
-                    c_end = min(c_start + _mem_chunk, B_c)
-                    Bc = c_end - c_start
-                    qp_off = torch.arange(c_start, c_end, device=device) * Q
-                    qp_idx = qp_off.unsqueeze(1) + torch.arange(
-                        Q, device=device
-                    ).unsqueeze(0)
-                    qf = qp_idx.reshape(-1)
-
-                    beta_out_idx = c_bidx[c_start:c_end]  # map back to beta_boundary
-                    bi = bdry_idx[beta_out_idx]
-
-                    n_failed += self._eigenvalue_beta_batch(
-                        Bc,
-                        Q,
-                        qf,
-                        bi,
-                        beta_boundary,
-                        beta_out_idx,
-                        _all_ref,
-                        _all_active,
-                        _all_weights,
-                        _all_phi,
-                        _all_gphi,
-                        _all_gpm,
-                        node_coords,
-                        cx,
-                        cy,
-                        cz,
-                        sx,
-                        sy,
-                        sz,
-                        eye24,
-                        reg_floor,
-                        mu,
-                        lambda_eff,
-                        beta_fallback,
-                        beta_dtype,
-                        device,
-                    )
-        else:
-            # Flat mode (non-chunked)
-            Q = self._qp_per_cell
-            _all_ref = wp.to_torch(self._qp_parent_ref_wp)
-            _all_active = wp.to_torch(self._qp_active_wp)
-            _all_weights = wp.to_torch(self._qp_weights_flat_wp)
-            _all_phi = wp.to_torch(self._phi_qp)
-            _all_gphi = wp.to_torch(self._grad_phi_qp)
-            _all_gpm = wp.to_torch(self._grad_phi_mag_qp)
-
-            itemsize = torch.tensor([], dtype=beta_dtype).element_size()
-            _mem_chunk = max(1, min(B, int(2e9 / (Q * 200 * itemsize))))
-            for c_start in range(0, B, _mem_chunk):
-                c_end = min(c_start + _mem_chunk, B)
-                Bc = c_end - c_start
-
-                if self._boundary_only_qps:
-                    qp_off = torch.arange(c_start, c_end, device=device) * Q
-                else:
-                    bi_global = bdry_idx[c_start:c_end]
-                    qp_off = bi_global * Q
-                qp_idx = qp_off.unsqueeze(1) + torch.arange(Q, device=device).unsqueeze(
-                    0
-                )
-                qf = qp_idx.reshape(-1)
-
-                beta_out_idx = torch.arange(
-                    c_start, c_end, device=device, dtype=torch.long
-                )
-                bi = bdry_idx[c_start:c_end]
-
-                n_failed += self._eigenvalue_beta_batch(
-                    Bc,
-                    Q,
-                    qf,
-                    bi,
-                    beta_boundary,
-                    beta_out_idx,
-                    _all_ref,
-                    _all_active,
-                    _all_weights,
-                    _all_phi,
-                    _all_gphi,
-                    _all_gpm,
-                    node_coords,
-                    cx,
-                    cy,
-                    cz,
-                    sx,
-                    sy,
-                    sz,
-                    eye24,
-                    reg_floor,
-                    mu,
-                    lambda_eff,
-                    beta_fallback,
-                    beta_dtype,
-                    device,
-                )
-
-        if n_failed > 0:
+        scalar = wp.float64 if self.use_mixed_precision else wp.float32
+        reg_floor = (stiff * h_e * 1e-6).to(torch.float64).contiguous()  # (B,)
+        lam = self._eigenvalue_beta_kernel(scalar, reg_floor, mu, lambda_eff)
+        valid = torch.isfinite(lam) & (lam >= 0.0)
+        n_bad = int((~valid).sum().item())
+        if n_bad > 0 and scalar == wp.float32:
+            # Retry the failed float32 elements in float64.
+            bad = torch.where(~valid)[0]
+            lam64 = self._eigenvalue_beta_kernel(
+                wp.float64, reg_floor, mu, lambda_eff, only=~valid
+            )[bad]
+            lam = lam.to(torch.float64)
+            lam[bad] = lam64
+            valid = torch.isfinite(lam) & (lam >= 0.0)
+            n_bad = int((~valid).sum().item())
+        beta_boundary = torch.where(valid, lam.to(torch.float32), beta_fallback)
+        if n_bad > 0:
             self.log(
-                f"  {n_failed}/{B} elements used heuristic "
-                f"beta_fallback={beta_fallback:.1f}"
+                f"  {n_bad}/{B} elements used heuristic beta_fallback "
+                f"(C_pen (lambda + 2 mu) / h_e)"
             )
 
         # Safety factor (must compensate d²P/dF² correction in tangent)
@@ -3190,12 +3124,15 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         # system is dominated by beta_max / E, causing CG to stall.
         # Floor: prevent zero beta at interface elements (ensures Nitsche
         # penalty is always active where grad_phi is nonzero).
-        _beta_min = float(C_pen * (lambda_eff + 2.0 * mu) / h * 0.01)
+        _beta_min = (C_pen * stiff / h_e * 0.01).to(torch.float32)  # (B,)
         beta_minimum = (_beta_min * material_scale if material_scale is not None else
-                        torch.full_like(beta_boundary, _beta_min))
+                        _beta_min)
         n_floored = int((beta_boundary < beta_minimum).sum().item())
         if n_floored > 0:
-            self.log(f"  Floored {n_floored}/{B} beta values to {_beta_min:.1f}")
+            self.log(
+                f"  Floored {n_floored}/{B} beta values to 0.01 C_pen (lambda + 2 mu)"
+                f" / h_e (min {_beta_min.min().item():.1f})"
+            )
         beta_boundary = torch.maximum(beta_boundary, beta_minimum)
 
         _beta_max = self.params.get("beta_max", None)
@@ -3238,203 +3175,77 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             )
             self._beta_qp = beta_qp
 
-    def _eigenvalue_beta_batch(
-        self,
-        Bc,
-        Q,
-        qf,
-        bi,
-        beta_boundary,
-        beta_out_idx,
-        _all_ref,
-        _all_active,
-        _all_weights,
-        _all_phi,
-        _all_gphi,
-        _all_gpm,
-        node_coords,
-        cx,
-        cy,
-        cz,
-        sx,
-        sy,
-        sz,
-        eye24,
-        reg_floor,
-        mu,
-        lambda_eff,
-        beta_fallback,
-        compute_dtype,
-        device,
-    ):
-        """Compute eigenvalue-based beta for a batch of boundary elements.
+    def _eigenvalue_beta_kernel(self, scalar, reg_floor, mu, lambda_eff, only=None):
+        """Largest generalized eigenvalue per boundary element (``nitsche_rules``).
 
-        Returns the number of elements that fell back to heuristic beta.
+        One thread per boundary element forms the 24x24 LHS (squared traction)
+        and RHS (regularized stiffness) from the element's QP data and computes
+        only the largest eigenvalue, in ``scalar`` precision.  Returns a
+        ``(n_boundary,)`` tensor (NaN where not computed); a failed element is
+        negative or not finite.  ``only``: optional ``(n_boundary,)`` bool mask
+        of the elements to compute.
         """
-        ref_coords = _all_ref[qf].to(compute_dtype).reshape(Bc, Q, 3)
-        active = _all_active[qf].reshape(Bc, Q)
-        weights = _all_weights[qf].to(compute_dtype).reshape(Bc, Q)
-        phi = _all_phi[qf].to(compute_dtype).reshape(Bc, Q)
-        grad_phi = _all_gphi[qf].to(compute_dtype).reshape(Bc, Q, 3)
-        gpm = _all_gpm[qf].to(compute_dtype).reshape(Bc, Q)
+        from .nitsche_rules import beta_kernel
 
-        elem_nodes = self._prev_octree_elements[bi]  # (Bc, 8)
-        phys = node_coords[elem_nodes.long()].to(compute_dtype)  # (Bc, 8, 3)
-
-        xi = ref_coords[:, :, 0:1]
-        eta = ref_coords[:, :, 1:2]
-        zeta = ref_coords[:, :, 2:3]
-
-        fx = cx * xi + (1 - cx) * (1 - xi)
-        fy = cy * eta + (1 - cy) * (1 - eta)
-        fz = cz * zeta + (1 - cz) * (1 - zeta)
-
-        dN_dxi = sx * fy * fz
-        dN_deta = fx * sy * fz
-        dN_dzeta = fx * fy * sz
-        dN_ref = torch.stack([dN_dxi, dN_deta, dN_dzeta], dim=-1)
-
-        phys_exp = phys.unsqueeze(1).expand(-1, Q, -1, -1)
-        J = torch.einsum("bqni,bqnj->bqij", phys_exp, dN_ref)
-        detJ = torch.linalg.det(J)
-        J_inv_T = torch.linalg.inv(J).transpose(-1, -2)
-        dN_phys = torch.einsum("bqij,bqnj->bqni", J_inv_T, dN_ref)
-
-        safe_gpm = torch.clamp(gpm, min=1e-12)
-        n_hat = grad_phi / safe_gpm.unsqueeze(-1)
-        active_mask = (active > 0).to(compute_dtype)
-        _npt = float(
+        kernel = beta_kernel(scalar)
+        device = self.device
+        B = self._boundary_elem_indices.shape[0]
+        tdt = torch.float64 if scalar == wp.float64 else torch.float32
+        lam = torch.full((B,), float("nan"), dtype=tdt, device=device)
+        npt = float(
             self.params.get("nitsche_phi_threshold", self.params.get("phi_floor", 1e-4))
         )
-        phi_mask = (phi > _npt).to(compute_dtype)
+        sharp = int(bool(self.params.get("sharp_volumetric", False)))
 
-        w_lhs = weights * detJ * gpm * active_mask * phi_mask
-        _sharp_vol = bool(self.params.get("sharp_volumetric", False))
-        if _sharp_vol:
-            phi_vol = torch.where(
-                phi > 0.5, torch.ones_like(phi), torch.full_like(phi, self._phi_floor)
-            )
+        def as_wp(t, vec=False):
+            if isinstance(t, wp.array):
+                return t
+            t = t.contiguous()
+            if vec:
+                return wp.from_torch(t, dtype=wp.vec3d if t.dtype == torch.float64 else wp.vec3)
+            return wp.from_torch(t)
+
+        common = dict(
+            bdry=as_wp(self._boundary_elem_indices.to(torch.int32)),
+            elements=wp.from_torch(self._prev_octree_elements.contiguous()),
+            nodes=as_wp(self._prev_octree_nodes, vec=True),
+        )
+        if getattr(self, "_nitsche_chunks", None):
+            sources = [
+                (c.qp_per_cell, c.boundary_local_indices, 0, c.qp_parent_ref, c.qp_active_wp,
+                 c.qp_weights_flat, c.phi_qp, c.grad_phi_qp, c.grad_phi_mag_qp)
+                for c in self._nitsche_chunks
+            ]
         else:
-            phi_vol = phi
-        w_rhs = weights * detJ * phi_vol * active_mask
-
-        a = torch.einsum("bqnd,bqd->bqn", dN_phys, n_hat)  # (Bc, Q, 8)
-
-        # === LHS (A_e): squared traction ∫ T^k·T^l |∇φ| dV ===
-        # T[b,q,n,d,i] = μ·a_n·δ_{di} + μ·n̂_d·g_{n,i} + λ_eff·g_{n,d}·n̂_i
-        I3 = torch.eye(3, dtype=compute_dtype, device=device).view(1, 1, 1, 3, 3)
-        T = (
-            mu * a.unsqueeze(-1).unsqueeze(-1) * I3
-            + mu * n_hat.unsqueeze(2).unsqueeze(4) * dN_phys.unsqueeze(3)
-            + lambda_eff * dN_phys.unsqueeze(4) * n_hat.unsqueeze(2).unsqueeze(3)
-        )  # (Bc, Q, 8, 3, 3) — axes: (b, q, n, d, i)
-
-        sqrt_wl = torch.sqrt(torch.clamp(w_lhs, min=0.0))  # (Bc, Q)
-        T_w = T.reshape(Bc, Q, 24, 3) * sqrt_wl[:, :, None, None]
-        T_w_mat = T_w.reshape(Bc * Q, 24, 3)
-        lhs = (
-            torch.bmm(T_w_mat, T_w_mat.transpose(-1, -2))
-            .reshape(Bc, Q, 24, 24)
-            .sum(1)
-        )  # (Bc, 24, 24)
-
-        # === RHS (B_e): stiffness ∫ ε(δuᵏ):C:ε(δuˡ) φ dV ===
-        sqrt_wr = torch.sqrt(torch.clamp(w_rhs, min=0.0))  # (Bc, Q)
-        dNwr = dN_phys * sqrt_wr[:, :, None, None]  # (Bc, Q, 8, 3)
-
-        # Term 1 (isotropic shear): μ δ_{dk,dl} ∇N_{nk}·∇N_{nl}
-        dNwr_perm = dNwr.permute(0, 1, 3, 2).reshape(Bc, Q * 3, 8)
-        S_sum = torch.bmm(dNwr_perm.permute(0, 2, 1), dNwr_perm)  # (Bc, 8, 8)
-        rhs = torch.zeros(Bc, 24, 24, dtype=compute_dtype, device=device)
-        for d in range(3):
-            rhs[:, d::3, d::3] = mu * S_sum
-
-        # Term 2 (cross term): μ (∇N_{nk})_{dl} (∇N_{nl})_{dk}
-        # cross[b, dl, dk, nk, nl] = Σ_q dNwr[b,q,nk,dl] dNwr[b,q,nl,dk]
-        cross = torch.einsum("bqnf,bqme->bfenm", dNwr, dNwr)  # (Bc, 3, 3, 8, 8)
-        CT = cross.permute(0, 3, 2, 4, 1).reshape(Bc, 24, 24)  # → (b, nk, dk, nl, dl)
-        rhs += mu * CT
-
-        # Term 3 (volumetric): λ_eff (∇N_{nk})_{dk} (∇N_{nl})_{dl}
-        vwr = dNwr.reshape(Bc, Q, 24)
-        VV = torch.bmm(vwr.permute(0, 2, 1), vwr)
-        rhs += lambda_eff * VV
-
-        # Regularize & symmetrize
-        rhs_trace = rhs.diagonal(dim1=1, dim2=2).sum(dim=1, keepdim=True).unsqueeze(-1)
-        reg_scale = torch.clamp(rhs_trace.abs() / 24.0, min=reg_floor)
-        rhs = rhs + reg_scale * eye24
-        rhs = 0.5 * (rhs + rhs.mT)
-        lhs = 0.5 * (lhs + lhs.mT)
-
-        def retry_f64(local_indices):
-            """Retry only numerically problematic f32 elements in f64."""
-            if local_indices.numel() == 0:
-                return 0
-            qf_rows = qf.reshape(Bc, Q)[local_indices].reshape(-1)
-            return self._eigenvalue_beta_batch(
-                int(local_indices.numel()),
-                Q,
-                qf_rows,
-                bi[local_indices],
-                beta_boundary,
-                beta_out_idx[local_indices],
-                _all_ref,
-                _all_active,
-                _all_weights,
-                _all_phi,
-                _all_gphi,
-                _all_gpm,
-                node_coords,
-                cx,
-                cy,
-                cz,
-                sx,
-                sy,
-                sz,
-                eye24,
-                reg_floor,
-                mu,
-                lambda_eff,
-                beta_fallback,
-                torch.float64,
-                device,
-            )
-
-        n_failed = 0
-        try:
-            L = torch.linalg.cholesky(rhs)
-            C = torch.linalg.solve_triangular(L, lhs, upper=False)
-            C = torch.linalg.solve_triangular(L, C.mT, upper=False).mT
-            eigvals = torch.linalg.eigvalsh(C)
-            beta_values = eigvals[:, -1]
-            valid = torch.isfinite(beta_values) & (beta_values >= 0.0)
-            if bool(valid.all()):
-                beta_boundary[beta_out_idx] = beta_values.float()
-            elif compute_dtype == torch.float32:
-                beta_boundary[beta_out_idx[valid]] = beta_values[valid].float()
-                n_failed += retry_f64(torch.where(~valid)[0])
+            sources = [
+                (self._qp_per_cell, None, 0 if self._boundary_only_qps else 1,
+                 self._qp_parent_ref_wp, self._qp_active_wp, self._qp_weights_flat_wp,
+                 self._phi_qp, self._grad_phi_qp, self._grad_phi_mag_qp)
+            ]
+        lam_wp = wp.from_torch(lam)
+        for Q, out_map, by_mesh, ref, act, w, phi, gphi, gpm in sources:
+            if out_map is None:
+                out_map = torch.arange(B, dtype=torch.int32, device=device)
+            out_map = out_map.to(device=device, dtype=torch.int32)
+            if only is None:
+                elem_list = torch.arange(out_map.shape[0], dtype=torch.int32, device=device)
             else:
-                beta_boundary[beta_out_idx[valid]] = beta_values[valid].float()
-                n_bad = int((~valid).sum().item())
-                beta_boundary[beta_out_idx[~valid]] = beta_fallback
-                n_failed += n_bad
-        except Exception:
-            if compute_dtype == torch.float32:
-                return retry_f64(torch.arange(Bc, device=device))
-            for i in range(Bc):
-                try:
-                    L_i = torch.linalg.cholesky(rhs[i : i + 1])
-                    C_i = torch.linalg.solve_triangular(
-                        L_i, lhs[i : i + 1], upper=False
-                    )
-                    C_i = torch.linalg.solve_triangular(L_i, C_i.mT, upper=False).mT
-                    ev = torch.linalg.eigvalsh(C_i)
-                    beta_boundary[beta_out_idx[i]] = ev[0, -1].clamp(min=0.0).float()
-                except Exception:
-                    beta_boundary[beta_out_idx[i]] = beta_fallback
-                    n_failed += 1
-        return n_failed
+                elem_list = torch.where(only[out_map.long()])[0].to(torch.int32)
+            if elem_list.shape[0] == 0:
+                continue
+            wp.launch(
+                kernel,
+                dim=elem_list.shape[0],
+                inputs=[
+                    wp.from_torch(elem_list), wp.from_torch(out_map), common["bdry"],
+                    by_mesh, int(Q), common["elements"], common["nodes"],
+                    as_wp(ref, vec=True), as_wp(act), as_wp(w), as_wp(phi), as_wp(gphi),
+                    as_wp(gpm), wp.from_torch(reg_floor), scalar(mu), scalar(lambda_eff),
+                    scalar(npt), sharp, scalar(float(self._phi_floor)), lam_wp,
+                ],
+                device=device,
+            )
+        return lam
 
     # ---- Integration hooks (three-zone architecture) ----
     #
@@ -3604,9 +3415,29 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             else:
                 fem.integrate(self._boundary_stress_integrand, **kwargs)
 
-    def _add_to_tangent(self, K):
-        """Add full Nitsche on boundary subdomain (phi_weight baked into standard QP weights)."""
-        skip_d2P_flag = wp.int32(1 if self.params.get("skip_d2P", True) else 0)
+    def _hybrid_nitsche_tangent(self):
+        return True
+
+    def _residual_is_energy_gradient(self):
+        # Symmetric Nitsche (beta does not depend on u): R = dPi/du
+        # (the energy section of the nitsche_rules docstring).
+        return self.params.get("_symmetry_sign_mode", "default") == "default"
+
+    @_prof.timed("nitsche_tangent")
+    def _add_to_tangent(self, K, skip_d2P=None):
+        """Add full Nitsche on boundary subdomain (phi_weight baked into standard QP weights).
+
+        ``skip_d2P=None`` takes step()'s per-iteration choice
+        (``_tangent_skip_d2P``, the hybrid rule of C9: the Gauss-Newton
+        tangent on a load step's first update and on a redo, the exact one
+        otherwise); outside step() it is the exact tangent.  ``False`` makes
+        K the exact Hessian of ``nitsche_rules.total_energy``; ``True``
+        drops the gap-weighted d2P block (Gauss-Newton, SPD for beta >=
+        beta_min).
+        """
+        if skip_d2P is None:
+            skip_d2P = getattr(self, "_tangent_skip_d2P", False)
+        skip_d2P_flag = wp.int32(1 if skip_d2P else 0)
         if hasattr(self, "_nitsche_chunks") and self._nitsche_chunks:
             for chunk in self._nitsche_chunks:
                 tangent_values = self._nitsche_values(chunk)
@@ -3662,6 +3493,34 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         """
         return K
 
+    def _check_e_holds_sdf(self):
+        """Raise unless ``e.dof_values`` equals the nodal SDF ``_sdf_nodal``.
+
+        The tape pass reads the SDF from ``e`` (the design variable), while
+        the forward solve used ``_sdf_nodal``.  ShapeOpt keeps the two equal
+        (it copies the SDF into ``e`` and syncs ``_sdf_nodal`` from ``e`` each
+        step); on a plain field ``e`` is the placeholder density 1.0, an SDF
+        of an empty body, and the taped residual would silently be wrong.
+        One reduction, on tape passes only.
+        """
+        sdf = getattr(self, "_sdf_nodal", None)
+        e = wp.to_torch(self.e.dof_values).reshape(-1)
+        ok = sdf is not None and e.numel() == sdf.numel() and e.numel() > 0
+        if ok:
+            ref = sdf.reshape(-1).to(device=e.device, dtype=torch.float64)
+            # _sdf_nodal is float32: allow its rounding of a float64 design
+            err = float((e.to(torch.float64) - ref).abs().max())
+            ok = err <= 1e-5 * float(ref.abs().max())
+        if not ok:
+            raise RuntimeError(
+                f"{type(self).__name__}.step(tape=...) differentiates with respect to "
+                "the SDF held in e.dof_values, but e does not hold this field's SDF "
+                "(_sdf_nodal).  On a plain NitscheNeoHookean e is the placeholder "
+                "density 1.0, so the taped residual would describe an empty body.  "
+                "Copy the SDF into e first (ShapeOpt does: e <- _sdf_nodal) or tape "
+                "through ShapeOpt."
+            )
+
     def _pre_tape_residual(self, tape):
         """Re-run phi/grad_phi computation on tape so backward flows to self.e.
 
@@ -3673,7 +3532,11 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         interpolating from parent), concatenates, and runs precompute kernel
         on tape. After tape.backward(), child SDF gradients are accumulated
         to parent nodes via _post_tape_backward().
+
+        Raises if ``e`` does not hold the SDF the field was built from
+        (``_check_e_holds_sdf``).
         """
+        self._check_e_holds_sdf()
         sdf = self.e.dof_values
         native_f32 = sdf.dtype == wp.float32
 
@@ -3835,8 +3698,6 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         # base class scales standard Dirichlet values and Neumann loads).
         if iteration == 0:
             self._scale_nitsche_bc_fields()
-        if self.params.get("update_beta_per_newton", False):
-            self._compute_stabilization_beta(use_current_u=True)
 
     def _scale_nitsche_bc_fields(self):
         """Scale u_bar and t_bar QP arrays by current_load_scale for load stepping."""

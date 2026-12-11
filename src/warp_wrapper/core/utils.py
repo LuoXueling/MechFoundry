@@ -70,12 +70,46 @@ def log(*args, **kwargs):
                 print(timestamp, *args, **_kwargs)
 
 
+class FieldLog:
+    """``log`` bound to one file, with lines that can wait for one write.
+
+    Calling it is ``log(..., output_file=...)``.  ``defer(msg)`` prints the
+    stamped line now and appends it to the file at the next ``flush()`` or
+    the next immediate line, whichever comes first, so the file keeps every
+    line in order and with the stamp of when it was produced.  The Newton
+    loop defers its per-iteration lines and flushes once per step, so a step
+    opens the log file once instead of once or twice per iteration.  The
+    lines are the same, so readers of log.txt (ui/telemetry.py, the
+    operator's sessionlib) parse them as before.
+    """
+
+    def __init__(self, output_file):
+        self.output_file = output_file
+        self._pending = []
+
+    def __call__(self, *args, **kwargs):
+        self.flush()
+        log(*args, output_file=self.output_file, **kwargs)
+
+    def defer(self, msg):
+        line = f"[{datetime.now().strftime('%m-%d-%Y,%H:%M:%S.%f')[:-3]}] {msg}"
+        print(line, flush=True)
+        self._pending.append(line)
+
+    def flush(self):
+        if self._pending:
+            with open(self.output_file, "a") as file:
+                file.write("\n".join(self._pending) + "\n")
+            self._pending.clear()
+
+
 """
 Boundary-condition lambda factories removed. Use inline lambdas in configs,
 e.g., lambda x,y: x < 0.01 or lambda x,y,z: x > WIDTH-0.01
 """
 
 from typing import Any, Union, Tuple, List, Callable, Optional
+from .diagnostics import timed as _timed
 
 
 class FlexibleBC:
@@ -831,6 +865,7 @@ def backtracking_line_search(
 # -----------------------------------------------------------------------------
 
 
+@_timed("linear_solve")
 def solve_linear_system(
     K,
     b,
@@ -848,6 +883,7 @@ def solve_linear_system(
     use_mixed_precision: bool = False,
     scale_system_to_unit_diagonal: bool = False,
     jaxamg_max_iters: int = None,
+    x0=None,
 ):
     """Solve K x = b and return a precision-matched Warp vector array.
 
@@ -861,6 +897,9 @@ def solve_linear_system(
         via ``cg_atol``.
       - ``cg_backend='amgx'``: prefer JAX-AMG, falling back to pyamgx only
         when JAX-AMG is unavailable.
+      - ``cg_backend='gmg'``: octree geometric multigrid PCG (stage C5b).
+        ``_cache`` must be the field's per-mesh GMG cache; falls back to its
+        ``fallback`` backend when GMG is unavailable or does not converge.
       - ``cg_backend='jaxamg'`` / ``'pyamgx'``: require that binding.
         Both run AMGX PCG with AGGREGATION AMG preconditioning. ``cg_atol``
         is ignored: pyamgx uses its fixed config tolerance; JAX-AMG uses its
@@ -901,6 +940,14 @@ def solve_linear_system(
         false and float64 when true. pyamgx remains on its supported dDDI path.
     jaxamg_max_iters : int or None
         JAX-AMG Krylov iteration cap; ``None`` keeps ``jaxamg_config``'s 1000.
+    x0 : wp.array or None
+        Initial guess (same length as *b*), or ``None`` for zero.  Every
+        backend accepts it.  The Warp CG paths stop on an absolute tolerance,
+        so a good guess saves iterations.  JAX-AMG and pyamgx run AMGX PCG
+        with ``RELATIVE_INI`` convergence, i.e. relative to ``||b - K x0||``:
+        there a good guess tightens the absolute target instead (a more
+        accurate solution at about the same iteration count).  Ignored by the
+        dense debug path.
     """
     import numpy as _np
 
@@ -923,14 +970,19 @@ def solve_linear_system(
 
     # --- Helper: get or allocate a cached buffer ---
     def _get_buf(key):
-        """Return a cached zero buffer, or allocate and cache a new one."""
+        """Return a cached buffer holding x0 (zero without one)."""
         if _cache is not None and key in _cache:
             buf = _cache[key]
+        else:
+            buf = wp.zeros(n_nodes, dtype=b.dtype, device=wp.get_device(device))
+            if _cache is not None:
+                _cache[key] = buf
+        if x0 is None:
             buf.zero_()
-            return buf
-        buf = wp.zeros(n_nodes, dtype=b.dtype, device=wp.get_device(device))
-        if _cache is not None:
-            _cache[key] = buf
+        elif x0.dtype == buf.dtype:
+            wp.copy(dest=buf, src=x0)
+        else:
+            wp.utils.array_cast(in_array=x0, out_array=buf)
         return buf
 
     effective_atol = float(cg_atol) if cg_atol is not None else 1e-8
@@ -973,6 +1025,13 @@ def solve_linear_system(
         from .jax_amg_solver import resolve_amgx_backend
 
         backend = resolve_amgx_backend(cg_backend)
+        if backend == "gmg" and not (
+            K.block_shape[0] == 3 and isinstance(_cache, dict) and "field_ref" in _cache
+        ):
+            # Capability, not a choice: GMG needs 3x3 blocks and a field's
+            # per-mesh GMG cache (an octree mesh).  Grid meshes, 2-D problems
+            # and scalar systems (the topology Helmholtz filter) use AMGX.
+            backend = resolve_amgx_backend("amgx")
 
         # Determine K's scalar type.
         if hasattr(K.values.dtype, "_wp_scalar_type_"):
@@ -1036,6 +1095,34 @@ def solve_linear_system(
                 )
             return du
 
+        # --- GMG (stage C5b): octree multigrid V-cycle in PCG ---
+        # ``_cache`` is the field's per-mesh GMG cache (``gmg.make_cache``); the
+        # hierarchy already holds K's values when step() called
+        # ``gmg.update``.  On any GMG failure the solve is redone with
+        # the cache's fallback backend (default "amgx").
+        if backend == "gmg":
+            from . import gmg
+
+            du = gmg.solve(
+                K, b, _cache, use_mixed_precision=use_mixed_precision,
+                x0=x0, debug_log=debug_log,
+            )
+            if du is not None:
+                return du
+            fb = (_cache or {}).get("fallback", "amgx")
+            fb_cache = (_cache or {}).get("fallback_cache", None)
+            if fb == "gmg":
+                raise ValueError("gmg_fallback must name another backend")
+            return solve_linear_system(
+                K, b, method=method, cg_atol=cg_atol, cg_max_iters=cg_max_iters,
+                device=device, dim=dim, debug_log=debug_log, cg_backend=fb,
+                _cache=fb_cache, check_every=check_every,
+                amgx_rebuild_every_iter=amgx_rebuild_every_iter,
+                use_mixed_precision=use_mixed_precision,
+                scale_system_to_unit_diagonal=scale_system_to_unit_diagonal,
+                jaxamg_max_iters=jaxamg_max_iters, x0=x0,
+            )
+
         # --- JAX-AMG: GPU solve with zero-copy Warp/JAX value transfer ---
         if backend == "jaxamg":
             from .jax_amg_solver import solve_jaxamg
@@ -1049,6 +1136,7 @@ def solve_linear_system(
                 rebuild_every_iter=amgx_rebuild_every_iter,
                 scale_to_unit_diagonal=scale_system_to_unit_diagonal,
                 max_iters=jaxamg_max_iters,
+                x0=x0,
             )
             if debug_log is not None:
                 precision = "float64" if use_mixed_precision else "float32"
@@ -1096,7 +1184,11 @@ def solve_linear_system(
             du_amgx = wp.zeros(
                 len(b_amgx), dtype=b_amgx.dtype, device=wp.get_device(device)
             )
-            niter = amgx_solver.solve(b_amgx, du_amgx)
+            if x0 is not None:
+                wp.utils.array_cast(in_array=x0, out_array=du_amgx)
+            niter = amgx_solver.solve(
+                b_amgx, du_amgx, initial_guess=x0 is not None
+            )
             du = du_amgx
 
             # Report AMGX PCG iterations for adaptive hierarchy rebuild.
@@ -1106,7 +1198,7 @@ def solve_linear_system(
 
         raise ValueError(
             f"solve_linear_system: unknown cg_backend={backend!r} "
-            f"(expected 'native', 'amgx', 'jaxamg', or 'pyamgx')"
+            f"(expected 'native', 'amgx', 'jaxamg', 'pyamgx', or 'gmg')"
         )
 
     raise ValueError(

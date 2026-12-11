@@ -1,3 +1,5 @@
+import sys
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -9,9 +11,18 @@ from ..dependency.TripoSG.triposg.pipelines.pipeline_triposg import (
     TripoSGPipeline,
     retrieve_timesteps,
 )
-from .hierarchical_extraction import hierarchical_extraction
-from .utils import filter_largest_interior_component, sdf2octree
 from diffusers.image_processor import PipelineImageInput
+
+# The octree code is the solver's (``src/warp_wrapper/core``), imported under its
+# own package name ``core`` so that a process that also runs the solver loads it once.
+_WARP_ROOT = str(Path(__file__).resolve().parents[1] / "warp_wrapper")
+if _WARP_ROOT not in sys.path:
+    sys.path.append(_WARP_ROOT)
+from core.octree_cut import octree_frame_dict, sdf2octree  # noqa: E402
+from core.octree_hierarchy import (  # noqa: E402
+    filter_largest_interior_component,
+    hierarchical_extraction,
+)
 
 
 class TripoSGPipelineWrapper(TripoSGPipeline):
@@ -339,7 +350,10 @@ class TripoSGPipelineWrapper(TripoSGPipeline):
         latent/query dtype follows the VAE weight dtype — if a caller
         upcasts ``self.vae`` to fp32 (e.g. ``LatentShapeOpt`` does this
         to avoid fp16 quantization of latent updates), the geometric
-        func runs in fp32 too.
+        func runs in fp32 too.  ``hierarchical_extraction`` passes float32
+        query points; with an fp16 VAE they are rounded to fp16 here (about
+        6% of a finest cell near the edge of the +-1.005 cube at depth 8), so
+        only an fp32 decoder gets exact lattice positions.
         """
         if latents is None or not isinstance(latents, torch.Tensor):
             raise TypeError("latents must be a torch.Tensor")
@@ -405,7 +419,8 @@ class TripoSGPipelineWrapper(TripoSGPipeline):
         """Decode latents → filtered SDF grid → octree mesh dict.
 
         Returns a dict with ``nodes``, ``elements``, ``sdf``, ``grid_sdf``,
-        ``existing_anchors``, and optional hanging node constraints.
+        ``existing_anchors``, ``frame`` (the lattice frame of the nodes) and
+        optional hanging node constraints.
         """
         device = self._execution_device
         geometric_func = self.make_geometric_func(latents)
@@ -434,6 +449,7 @@ class TripoSGPipelineWrapper(TripoSGPipeline):
             "sdf": nodal_sdf,
             "grid_sdf": sdf_grid,
             "existing_anchors": anchors,
+            "frame": octree_frame_dict(domain_length, octree_depth),
         }
         if edge_h is not None and len(edge_h) > 0:
             octree_mesh["edge_hanging"] = edge_h

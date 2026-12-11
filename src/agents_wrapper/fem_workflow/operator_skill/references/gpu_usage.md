@@ -79,6 +79,8 @@ VRAM is `workflow_peak_mib` where recorded, otherwise `peak_mib` minus the other
 | shape optimization, depth 7, float64, `load_steps` 2, 8 iterations | 36 s | about 8 GB |
 | shape optimization, depth 8, float64, 84k nodes | about 5 s per iteration (30 in 152 s) | 17.4 GB at the start, 11 GB by the end |
 
+Solves ran on JAX-AMG; GMG peaks about 10–25% lower (depth 8, f64).
+
 **Rules of thumb:**
 - Depth 8 costs about 3× the memory of depth 7. A depth-8 optimization peaks in its first
   iterations and needs less as material goes, but each iteration takes about 3.5× as long:

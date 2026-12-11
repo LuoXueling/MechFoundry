@@ -36,23 +36,9 @@ import numpy as np
 import torch
 import warp as wp
 
+from .octree_hierarchy import filter_largest_interior_component as _filter_sdf
+from .octree_hierarchy import hierarchical_extraction as _hierarchical_extraction
 from .shape_opt import ShapeOptTrimmed
-
-try:
-    from src.triposg_wrapper.utils import (
-        filter_largest_interior_component as _filter_sdf,
-    )
-except ImportError:
-    from triposg_wrapper.utils import filter_largest_interior_component as _filter_sdf
-
-try:
-    from src.triposg_wrapper.hierarchical_extraction import (
-        hierarchical_extraction as _hierarchical_extraction,
-    )
-except ImportError:
-    from triposg_wrapper.hierarchical_extraction import (
-        hierarchical_extraction as _hierarchical_extraction,
-    )
 
 
 @wp.kernel

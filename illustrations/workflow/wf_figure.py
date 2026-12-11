@@ -292,7 +292,7 @@ body_core = lab == keep
 # keep a small band of SDF beyond the surface (the retained positive-SDF band
 # reads as a thin reddish rim); clamp everything past it to the HIGHEST SDF that
 # survives in the retained region, so the far field is that uniform color.
-# (NOTE: the production filter, utils.filter_largest_interior_component, resets
+# (NOTE: the production filter, core.octree_hierarchy.filter_largest_interior_component, resets
 # the far field to sdf_grid.max() -- the GLOBAL max -- not the retained max.)
 recovered = binary_dilation(body_core, iterations=9)
 RET_MAX = float(SDF_NOISY[recovered].max())

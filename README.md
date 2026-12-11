@@ -11,6 +11,10 @@ MechFoundry is an agentic loop coupled with bespoke software that automates stru
 
 This repository is released for the paper *MechFoundry: An agentic loop that poses and performs engineering analyses and optimization of real-world objects* ([arXiv:2611.14571](https://arxiv.org/abs/2611.14571)), authored by Xue-Ling Luo, Marco Conte, Peter Yichen Chen, and Nikolaos Bouklas. 
 
+## News
+
+- **2026-12 ([#4](https://github.com/LuoXueling/MechFoundry/pull/4)):** Forward solves are about 9× faster and preparation about 3.6× faster on a subset of the paper's benchmark, and the shape and topology optimizations of the paper's figures run about 2.5× faster, with unchanged accuracy.
+
 ## Installation
 
 The solver and geometry generation run in one compute environment

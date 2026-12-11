@@ -62,7 +62,7 @@ def test_solid_box_orientation_is_unchanged():
     orientation = _closed_surface_orientation(verts, faces)
     assert orientation == pytest.approx(1.0, rel=1e-5)
 
-    # Inverted winding is detected as such, so the caller negates.
+    # Inverted winding is detected as such (build_warp_mesh reverses it).
     mesh.invert()
     verts = torch.from_numpy(np.ascontiguousarray(mesh.vertices, dtype=np.float32))
     faces = torch.from_numpy(np.ascontiguousarray(mesh.faces, dtype=np.int32))
@@ -77,3 +77,21 @@ def test_open_surface_defers_to_the_probe():
     )
     faces = torch.tensor([[0, 1, 2], [0, 2, 3]], dtype=torch.int32)
     assert _closed_surface_orientation(verts, faces) is None
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_inward_wound_torus_reads_negative_inside(flip):
+    """The winding-number sign of an inward-wound surface is "outside"
+    everywhere, so negating it made every point inside; build_warp_mesh
+    reverses such a surface instead (CPU device)."""
+    trimesh = pytest.importorskip("trimesh")
+    mesh = trimesh.creation.torus(major_radius=0.5, minor_radius=0.2)
+    if flip:
+        mesh.invert()
+    verts, faces = _as_tensors(mesh, "cpu")
+    # The bbox centroid, in the hole, as the callers' probe.
+    wp_mesh, negate, _keep = build_warp_mesh(verts, faces, torch.zeros(3), 2.0, device="cpu")
+    assert negate is False
+    q = torch.tensor([[0.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.9, 0.0, 0.0]])
+    sdf = compute_nodal_sdf(wp_mesh, q, negate, max_dist=20.0, device="cpu")
+    assert sdf[0] < -0.19 and sdf[1] > 0.29 and sdf[2] > 0.19

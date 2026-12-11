@@ -73,15 +73,14 @@ def test_the_supports_row_names_one_change_and_no_solver_setting(tmp_path):
     assert "scale_system" not in section and "beta_max_over_e" not in section
     # thresholds and remedies only: no held-out case's measurements
     assert "held-out" not in section and "Newton iteration" not in section
-    # and the scaling is the ladder's last rung, after the β cap, never earlier
+    # and the scaling is the ladder's last rung, never earlier; the β cap is no rung (Probe D: PCG
+    # diverged with it)
     settings = (SCRIPTS.parent / "references" / "solver_settings.md").read_text(encoding="utf-8")
     ladder = settings.split("- **Linear solver fails**", 1)[1].split("- **Large deformation**", 1)[0]
-    assert "2. `beta_max_over_e: 500`" in ladder and "3. last resort" in ladder
-    assert ladder.index("2. `beta_max_over_e") < ladder.index("`scale_system_to_unit_diagonal: true`")
-    assert "`scale_system_to_unit_diagonal: true`" not in ladder.split("3. last resort", 1)[0]
-    # the ladder row says beta_max_over_e does nothing with parts
-    assert "a uniform material only" in text
-    settings = (SCRIPTS.parent / "references" / "solver_settings.md").read_text(encoding="utf-8")
+    assert "1. `use_mixed_precision: true`" in ladder and "2. last resort" in ladder
+    assert "beta_max_over_e" not in ladder
+    assert "`scale_system_to_unit_diagonal: true`" not in ladder.split("2. last resort", 1)[0]
+    # the settings table says beta_max_over_e does nothing with parts
     assert "1 or more" in settings and "not applied" in settings
     nxt = drive.solve_failure_next(tmp_path, {}, _stall("5.137e+01"), {"solve": 4})
     assert "no fallback ran" in nxt and "Supports, components and parts" in nxt
@@ -93,19 +92,26 @@ def test_the_supports_row_names_one_change_and_no_solver_setting(tmp_path):
 
 def test_a_stall_names_the_solvers_own_remedy_first_and_its_retry_is_free(tmp_path):
     (tmp_path / "operator").mkdir()
-    plan = {"material": {"mode": "uniform"}}
-    nxt = drive.solve_failure_next(tmp_path, plan, _stall("2.0e-02"), {"solve": 2})
-    assert "plan.settings.beta_max_over_e: 500" in nxt and "not counted" in nxt
+    plan = {"material": {"mode": "uniform"}, "settings": {"use_mixed_precision": False}}
+    stall = _stall("2.0e-02", float32=True) + ", then use_mixed_precision=True, to assemble in float64"
+    nxt = drive.solve_failure_next(tmp_path, plan, stall, {"solve": 2})
+    assert "plan.settings.use_mixed_precision: true" in nxt and "not counted" in nxt
     assert "scale_system_to_unit_diagonal" not in nxt          # measured to rescue none
+    assert "beta_max_over_e" not in nxt                         # PCG diverged with it (Probe D)
     # the plan sets it: that retry is the uncounted one, once
     assert not drive.remedy_retry(tmp_path, plan)
-    tried = {**plan, "settings": {"beta_max_over_e": 500}}
+    tried = {**plan, "settings": {"use_mixed_precision": True}}
     # a retry that changes anything else as well is counted
-    assert not drive.remedy_retry(tmp_path, {**tried, "settings": {"beta_max_over_e": 500, "load_steps": 5}})
+    assert not drive.remedy_retry(tmp_path, {**tried, "settings": {"use_mixed_precision": True, "load_steps": 5}})
     assert not drive.remedy_retry(tmp_path, {**tried, "regions": "Fix the other end."})
     assert drive.remedy_retry(tmp_path, tried) and not drive.remedy_retry(tmp_path, tried)
     # named once: a later stall goes on to the ladder
-    assert "not counted" not in drive.solve_failure_next(tmp_path, plan, _stall("2.0e-02"))
+    assert "not counted" not in drive.solve_failure_next(tmp_path, plan, stall)
+    # a float64 stall names only the β cap the runner no longer takes: no remedy, the ladder
+    other = tmp_path / "f64"
+    (other / "operator").mkdir(parents=True)
+    nxt = drive.solve_failure_next(other, {"material": {"mode": "uniform"}}, _stall("2.0e-02"), {"solve": 2})
+    assert "not counted" not in nxt and "beta_max_over_e: 500" not in nxt
 
 
 def test_unit_diagonal_is_the_last_rung_once_the_others_are_spent(tmp_path):
@@ -150,15 +156,15 @@ def test_a_failed_fallback_names_the_triage_change_before_the_ladder(tmp_path, m
     value = drive.solve_fallback(args, session, _stall("4.1e-02"), {})
     assert "did not converge either" in value["next"] and "The one change: nu 0.45" in value["next"]
     assert "thin-member row" not in value["next"]
-    # with no triage cause the setting the solver's message names is next, then the ladder: with the
-    # β cap spent and solves left, its last rung, the unit-diagonal scaling
+    # with no triage cause (and no setting the runner takes from the message: not the β cap) the
+    # ladder, then, one ladder change spent and solves left, its last rung, the unit-diagonal scaling
     plain = _parts_session(tmp_path / "plain", [(0, 7e10, 0.33)], mode="uniform")
     value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {})
-    assert "plan.settings.beta_max_over_e: 500" in value["next"]
-    value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {"settings": {"beta_max_over_e": 500}})
+    assert "thin-member row" in value["next"] and "beta_max_over_e" not in value["next"]
+    value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {})
     assert "last resort" in value["next"] and "scale_system_to_unit_diagonal: true" in value["next"]
     # once: the next failure is back on the ladder's text
-    value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {"settings": {"beta_max_over_e": 500}})
+    value = drive.solve_fallback(args, plain, _stall("4.1e-02"), {})
     assert "thin-member row" in value["next"]
 
 
@@ -416,3 +422,89 @@ def test_the_pyamgx_note_leaves_the_runner_s_triage_as_it_was():
     assert tool._pyamgx_advice(out_of_iterations, "pyamgx") is None
     assert tool._pyamgx_advice("Newton solver: NaN residual", "jaxamg") is None
     assert tool._pyamgx_advice(advised, "jaxamg") is None       # never twice
+
+
+# ------------------------------------------------ the float64-tangent rung --
+
+GMG_INDEFINITE_LOG = (
+    "[12-09-2026,20:00:28.927] Workflow effective config: use_mixed_precision=True, cg_backend_assembled=gmg\n"
+    "[12-09-2026,20:00:29.736] [GMG] light update insufficient; full update and retry\n"
+    "[12-09-2026,20:00:29.815] [GMG] solve failed (RuntimeError: K is not positive definite on the search "
+    "direction (p·Kp = -9.054e-03)); using 'amgx'\n"
+    "[12-09-2026,20:00:32.919] ERROR: Linear solver failed at iteration 1: JAX-AMG solve failed\n")
+
+
+def _failed_run(session: Path, log_text: str) -> None:
+    (session / "operator").mkdir(parents=True, exist_ok=True)
+    run = session / "solve" / "api_fem_forward-2026-12-09-20-00-28"
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "log.txt").write_text(log_text, encoding="utf-8")
+    lib.write_json(session / "solve" / "failed.json", {"error": "x", "log": str(run / "log.txt")})
+
+
+def test_the_float64_tangent_rung_is_offered_only_on_gmgs_indefinite_evidence(tmp_path):
+    plan = {"material": {"mode": "uniform"}, "settings": {}}
+    stall = _stall("1.624e-02").split(" -- try ")[0]
+    # refused: no GMG line, or GMG failing otherwise (not converged), in the failed run's log
+    for log in ("Workflow effective config: use_mixed_precision=True\n",
+                "[GMG] not converged in 200 iterations; using 'amgx'\n"):
+        other = tmp_path / f"s{len(log)}"
+        _failed_run(other, log)
+        assert drive.tangent_f64_due(other, plan, stall) is None
+        assert "tangent_f64" not in drive.solve_failure_next(other, plan, stall, {"solve": 3})
+    session = tmp_path / "s"
+    _failed_run(session, GMG_INDEFINITE_LOG)
+    # refused with the evidence but: another backend, shape optimization, a float64 tangent already,
+    # no linear failure, a singular residual
+    for settings in ({"linear_solver": "pyamgx"}, {"linear_solver": "jaxamg"},
+                     {"run_mode": "shape_optimization"}, {"tangent_f64": True}):
+        assert drive.tangent_f64_due(session, {**plan, "settings": settings}, stall) is None
+    assert drive.tangent_f64_due(session, plan, "Newton solver did not converge in 20 iterations") is None
+    assert drive.tangent_f64_due(session, plan, _stall("2.375e+00")) is None
+    # offered: before the pyamgx fallback (the run loop skips it while this is due) and uncounted
+    evidence = drive.tangent_f64_due(session, plan, stall)
+    assert evidence.startswith("[GMG] solve failed (RuntimeError: K is not positive definite")
+    nxt = drive.solve_failure_next(session, plan, stall, {"solve": 3})
+    assert "plan.settings.tangent_f64: true" in nxt and "not counted" in nxt and evidence in nxt
+    record = lib.read_json(session / "operator" / drive.TANGENT_F64)
+    assert record["evidence"] == evidence and record["run"] == "api_fem_forward-2026-12-09-20-00-28"
+    # once per session: the next failure goes on to the ladder (and the fallback runs)
+    assert drive.tangent_f64_due(session, plan, stall) is None
+    assert "tangent_f64" not in drive.solve_failure_next(session, plan, stall, {"solve": 2})
+    # the retry that sets it, and nothing else, is the uncounted one, once
+    tried = {**plan, "settings": {"tangent_f64": True}}
+    assert not drive.remedy_retry(session, {**tried, "settings": {"tangent_f64": True, "load_steps": 5}},
+                                  drive.TANGENT_F64)
+    assert drive.remedy_retry(session, tried, drive.TANGENT_F64)
+    assert not drive.remedy_retry(session, tried, drive.TANGENT_F64)
+
+
+def test_the_runner_adds_the_evidence_and_refuses_a_tangent_f64_it_never_offered(tmp_path):
+    from src.agents_wrapper.fem_workflow.models import ShapeOptSettings, tangent_f64_problem
+    (tmp_path / "operator").mkdir()
+    settings = drive.plan_settings({"settings": {"tangent_f64": True, "tangent_f64_evidence": "[GMG] mine"}})
+    assert "tangent_f64_evidence" not in {k for k, v in settings.items() if v}     # never the plan's
+    answer, problem = drive.tangent_f64_answer(tmp_path, settings)
+    assert problem and "recovery rung" in problem
+    # by hand too: an answer that leaves it on from the card
+    _, problem = drive.tangent_f64_answer(tmp_path, {"relative_tol": 1e-3}, {"defaults": {"tangent_f64": True}})
+    assert problem
+    # off: the evidence is cleared, whatever the answer says
+    answer, problem = drive.tangent_f64_answer(tmp_path, {"tangent_f64": False, "tangent_f64_evidence": "x"})
+    assert problem is None and answer["tangent_f64_evidence"] is None
+    # offered: the record's evidence, which the workflow accepts
+    evidence = ("[GMG] solve failed (RuntimeError: K is not positive definite on the search direction "
+                "(p·Kp = -9.054e-03)); using 'amgx'")
+    lib.write_json(tmp_path / "operator" / drive.TANGENT_F64, {"evidence": evidence})
+    answer, problem = drive.tangent_f64_answer(tmp_path, settings)
+    assert problem is None and answer["tangent_f64_evidence"] == evidence
+    assert tangent_f64_problem(ShapeOptSettings.model_validate(answer)) is None
+    # a changed evidence is no change of settings (a finished solve is not re-run for it)
+    assert drive._settings_changed(settings, answer) == []
+    # the card's lint refuses it with no evidence, or for an optimization
+    card = {"kind": "shape_opt_settings", "defaults": ShapeOptSettings().model_dump(mode="json")}
+    prepared = drive.prepare_answer(card, {}, {"tangent_f64": True}, merge=True)
+    assert any("recovery step" in e for e in prepared.errors)
+    prepared = drive.prepare_answer(card, {}, {**answer, "run_mode": "shape_optimization"}, merge=True)
+    assert any("forward solves" in e for e in prepared.errors)
+    assert not drive.prepare_answer(card, {}, answer, merge=True).errors

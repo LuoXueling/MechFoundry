@@ -36,7 +36,7 @@ params = dotdict(
     load_steps=1,
     linear_solver="cg",
     ew_enabled=False,
-    cg_backend_assembled="amgx",
+    cg_backend_assembled="gmg",  # octree GMG (AMGX automatically on grid meshes and 2-D); or "amgx", "jaxamg", "pyamgx", "native"
     # ========== Material Properties ==========
     E=10.0,
     nu=0.3,
@@ -58,7 +58,6 @@ params = dotdict(
     },
     # ========== Nitsche Parameters ==========
     phase_field_epsilon=0.02,
-    update_beta_per_newton=False,
     sharp_volumetric=False,
     # ========== Precision Settings ==========
     # Native f32 ShapeOpt path, including SDF/phase-field objective fields.

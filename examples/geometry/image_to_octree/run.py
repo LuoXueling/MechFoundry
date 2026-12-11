@@ -9,13 +9,15 @@ LEAF_DIR = Path(__file__).resolve().parent
 REPO_ROOT = LEAF_DIR.parents[2]
 sys.path.insert(0, os.fspath(REPO_ROOT))
 sys.path.insert(0, os.fspath(REPO_ROOT / "src" / "dependency" / "TripoSG"))
+sys.path.insert(0, os.fspath(REPO_ROOT / "src" / "warp_wrapper"))
 
 from huggingface_hub import snapshot_download
 from src.dependency.TripoSG.scripts.briarmbg import BriaRMBG
 from src.dependency.TripoSG.scripts.image_process import prepare_image
 from src.triposg_wrapper.triposg_pipeline_wrapper import TripoSGPipelineWrapper
 
-from src.triposg_wrapper.utils import sdf2octree, octree2vtu, sdf2surfacemesh
+from src.triposg_wrapper.utils import sdf2surfacemesh
+from core.octree_cut import octree2vtu, sdf2octree
 
 
 def main():

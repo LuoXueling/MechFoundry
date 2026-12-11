@@ -1477,16 +1477,20 @@ class ShapeDiameterSegmentSelector(SurfaceSelector):
             adj_pairs = _build_adj_pairs(faces)
         from .bc_surface_segmentation import segment_surface
 
-        grid_ptr = 0
-        if self._sdf_grid_context is not None:
-            grid_ptr = self._sdf_grid_context.values.data_ptr()
-        key = (
-            verts.data_ptr(), faces.data_ptr(), tuple(verts.shape), tuple(faces.shape),
-            grid_ptr, self._num_clusters, self._smoothing, self._num_rays,
-            self._cone_angle_deg,
-            self._max_segment_area_fraction,
-        )
-        segmentation = self._precomputed(faces) or self._CACHE.get(key)
+        segmentation = self._precomputed(faces)
+        if segmentation is None:
+            # Read the grid only now: the Nitsche selector grid is built on
+            # first access (``octree_surface.FilledLattice``).
+            grid_ptr = 0
+            if self._sdf_grid_context is not None:
+                grid_ptr = self._sdf_grid_context.values.data_ptr()
+            key = (
+                verts.data_ptr(), faces.data_ptr(), tuple(verts.shape), tuple(faces.shape),
+                grid_ptr, self._num_clusters, self._smoothing, self._num_rays,
+                self._cone_angle_deg,
+                self._max_segment_area_fraction,
+            )
+            segmentation = self._CACHE.get(key)
         if segmentation is None:
             segmentation = segment_surface(
                 verts, faces, centroids, normals, adj_pairs,
@@ -1514,7 +1518,14 @@ class ShapeDiameterSegmentSelector(SurfaceSelector):
         )
         segment_area.index_add_(0, segments, areas)
         area_limit = areas.sum() * self._max_segment_area_fraction
-        eligible = segment_area <= area_limit
+        # At fraction 1 every segment is eligible.  Comparing sums instead lost
+        # a segment that covers the whole surface to rounding (the two sums add
+        # the same areas in different orders).
+        eligible = (
+            segment_area <= area_limit
+            if self._max_segment_area_fraction < 1.0
+            else torch.ones_like(segment_area, dtype=torch.bool)
+        )
         segment_centroid = torch.zeros(
             (segmentation.num_segments, 3), dtype=centroids.dtype, device=areas.device
         )
