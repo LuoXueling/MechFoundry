@@ -1606,6 +1606,9 @@ class ShapeOptTrimmed(ShapeOpt):
         # builds octrees; the inner gets its mesh handed in, so it is dropped
         # from the inner override below.
         self._octree_cut_request = override_params.get("octree_cut_request", None)
+        # Optional: the MC reinit computes the exact distance only within this
+        # many finest leaves of the surface (None: everywhere).
+        self._sdf_reinit_exact_band = override_params.get("sdf_reinit_exact_band", None)
 
         if (
             self._design_variable == "phase_field"
@@ -2345,6 +2348,7 @@ class ShapeOptTrimmed(ShapeOpt):
                         "sdf_truncation": float(self._sdf_truncation),
                         "octree_depth": int(self._remesh_octree_depth),
                         "init_octree_depth": int(self._remesh_init_octree_depth),
+                        "sdf_reinit_exact_band": getattr(self, "_sdf_reinit_exact_band", None),
                     },
                     device,
                 )
@@ -2965,18 +2969,28 @@ class ShapeOptTrimmed(ShapeOpt):
         )
         axes = self._normalized_to_physical(lin.unsqueeze(1).expand(n, 3)).float()
         bbox_diag = self._mc_bbox_diag_phys
+        raw_sign = bool(getattr(self, "_mc_surface_is_grid_mc", False))
+        # Optional (sdf_reinit_exact_band, in finest leaves): exact distance
+        # only that close to the surface, a bounded interpolant beyond it.
+        band = getattr(self, "_sdf_reinit_exact_band", None)
+        band_dist = (
+            float(band) * float(self._sussman_grid_spacing[0])
+            if band is not None and raw_sign
+            else None
+        )
         # Sentinel handling: for points too far from the surface (|sdf| >= 9.9*bbox),
         # keep the old sign from the bg grid but cap magnitude.
         cleaned_phys, n_sent = compute_grid_sdf(
             self._mc_wp_mesh,
             (axes[:, 0], axes[:, 1], axes[:, 2]),
             grid_sdf_phys,
-            raw_sign=bool(getattr(self, "_mc_surface_is_grid_mc", False)),
+            raw_sign=raw_sign,
             negate=self._mc_wp_negate,
             max_dist=10.0 * bbox_diag,
             sentinel_dist=9.9 * bbox_diag,
             sentinel_value=bbox_diag,
             device=self._remesh_device,
+            band_dist=band_dist,
         )
         cleaned_grid = cleaned_phys.reshape(self._sussman_grid_shape)
         dx, dy, dz = self._sussman_grid_spacing

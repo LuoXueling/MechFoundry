@@ -131,6 +131,8 @@ def compute_grid_sdf(
     sentinel_dist: float,
     sentinel_value: float,
     device: str = "cuda",
+    band_dist: float = None,
+    band_stride: int = 4,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Signed distance from every node of a structured grid to ``wp_mesh``.
 
@@ -149,6 +151,12 @@ def compute_grid_sdf(
     traverse the BVH identically, so with ``raw_sign=True`` only the sign can
     differ, and only where the winding number disagrees with the side
     marching cubes assigned.
+
+    ``band_dist`` (with ``raw_sign`` only) limits the exact distance to nodes
+    closer than ``band_dist`` to the mesh; the rest get a lower-bounded
+    interpolant of exact distances on every ``band_stride``-th node
+    (``_grid_sdf_band_kernel``).  Each axis length minus one must be a
+    multiple of ``band_stride``.
     """
     xs, ys, zs = (
         c.detach().to(device=device, dtype=torch.float32).contiguous()
@@ -160,6 +168,40 @@ def compute_grid_sdf(
         raise ValueError("level_set size does not match the axis coordinates")
     out = torch.empty(M, dtype=torch.float32, device=device)
     n_sentinel = torch.zeros(1, dtype=torch.int32, device=device)
+    if band_dist is not None:
+        if not raw_sign:
+            raise ValueError("band_dist needs raw_sign (the sign is read from level_set)")
+        s = int(band_stride)
+        if any((int(c.shape[0]) - 1) % s for c in (xs, ys, zs)):
+            raise ValueError(f"grid size - 1 must be a multiple of band_stride={s}")
+        sub = [c[::s].contiguous() for c in (xs, ys, zs)]
+        shape_c = tuple(int(c.shape[0]) for c in sub)
+        coarse, _ = compute_grid_sdf(
+            wp_mesh, sub,
+            torch.zeros(shape_c, dtype=torch.float32, device=device),
+            raw_sign=True, negate=False, max_dist=max_dist,
+            sentinel_dist=float("inf"), sentinel_value=0.0, device=device,
+        )
+        wp.launch(
+            _grid_sdf_band_kernel,
+            dim=M,
+            inputs=[
+                wp_mesh.id,
+                wp.from_torch(xs, dtype=wp.float32),
+                wp.from_torch(ys, dtype=wp.float32),
+                wp.from_torch(zs, dtype=wp.float32),
+                wp.from_torch(ls, dtype=wp.float32),
+                float(band_dist),
+                wp.from_torch(coarse.reshape(shape_c), dtype=wp.float32),
+                s,
+                float(sentinel_dist),
+                float(sentinel_value),
+                wp.from_torch(out, dtype=wp.float32),
+                wp.from_torch(n_sentinel, dtype=wp.int32),
+            ],
+            device=device,
+        )
+        return out, n_sentinel[0]
     wp.launch(
         _grid_sdf_kernel,
         dim=M,
@@ -180,6 +222,66 @@ def compute_grid_sdf(
         device=device,
     )
     return out, n_sentinel[0]
+
+
+@wp.kernel
+def _grid_sdf_band_kernel(
+    mesh_id: wp.uint64,
+    xs: wp.array(dtype=wp.float32),
+    ys: wp.array(dtype=wp.float32),
+    zs: wp.array(dtype=wp.float32),
+    level_set: wp.array(dtype=wp.float32),
+    band_dist: float,
+    coarse: wp.array3d(dtype=wp.float32),
+    stride: int,
+    sentinel_dist: float,
+    sentinel_value: float,
+    sdf_out: wp.array(dtype=wp.float32),
+    n_sentinel: wp.array(dtype=wp.int32),
+):
+    """``_grid_sdf_kernel`` with ``raw_sign``, exact only within ``band_dist``.
+
+    A node with a triangle closer than ``band_dist`` gets its exact distance.
+    Any other node is at least ``band_dist`` away; it gets the larger of
+    ``band_dist`` and the trilinear interpolant of ``coarse``, the exact
+    unsigned distances at every ``stride``-th node.  The distance is
+    1-Lipschitz, so the fill is within ``sqrt(3) * stride`` node spacings of
+    the exact value.
+    """
+    tid = wp.tid()
+    nz = zs.shape[0]
+    ny = ys.shape[0]
+    k = tid % nz
+    j = (tid / nz) % ny
+    i = tid / (nz * ny)
+    p = wp.vec3(xs[i], ys[j], zs[k])
+    q = wp.mesh_query_point_no_sign(mesh_id, p, band_dist)
+    d = float(0.0)
+    if q.result:
+        cp = wp.mesh_eval_position(mesh_id, q.face, q.u, q.v)
+        d = wp.length(cp - p)
+    else:
+        nc = coarse.shape[0]
+        ci = wp.min(i / stride, nc - 2)
+        cj = wp.min(j / stride, nc - 2)
+        ck = wp.min(k / stride, nc - 2)
+        fx = float(i - ci * stride) / float(stride)
+        fy = float(j - cj * stride) / float(stride)
+        fz = float(k - ck * stride) / float(stride)
+        c00 = wp.lerp(coarse[ci, cj, ck], coarse[ci + 1, cj, ck], fx)
+        c10 = wp.lerp(coarse[ci, cj + 1, ck], coarse[ci + 1, cj + 1, ck], fx)
+        c01 = wp.lerp(coarse[ci, cj, ck + 1], coarse[ci + 1, cj, ck + 1], fx)
+        c11 = wp.lerp(coarse[ci, cj + 1, ck + 1], coarse[ci + 1, cj + 1, ck + 1], fx)
+        d = wp.max(band_dist, wp.lerp(wp.lerp(c00, c10, fy), wp.lerp(c01, c11, fy), fz))
+    if level_set[tid] < 0.0:
+        d = -d
+    if wp.abs(d) >= sentinel_dist:
+        wp.atomic_add(n_sentinel, 0, 1)
+        if level_set[tid] < 0.0:
+            d = -sentinel_value
+        else:
+            d = sentinel_value
+    sdf_out[tid] = d
 
 
 @wp.kernel

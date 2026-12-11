@@ -183,3 +183,24 @@ def test_trimesh_bootstrap_matches_winding_route(shape):
     off_surface = ref.abs() > 1e-5 * h
     assert torch.equal(clean[off_surface], ref[off_surface])
     assert params["octree_mesh"]["nodes"].shape[0] > 0
+
+
+@pytest.mark.parametrize("band", [2.0, 6.0])
+def test_exact_band_option(band):
+    """sdf_reinit_exact_band: exact (bitwise) within the band, sign everywhere
+    from the grid, and beyond it at least the band and within the fill's
+    Lipschitz bound of the exact distance."""
+    n = 41
+    s = _bare_solver(n)
+    grid = (_torus(n) * s._remesh_sdf_scale).float()
+    exact = s._mc_reinit_bg_grid(grid)
+    s._sdf_reinit_exact_band = band
+    banded = s._mc_reinit_bg_grid(grid)
+    h = s._sussman_grid_spacing[0]
+    near = exact.abs() < band * h
+    assert torch.equal(banded[near], exact[near])
+    assert torch.equal(banded < 0, exact < 0)
+    far = ~near
+    assert bool((banded[far].abs() >= np.float32(band * h)).all())
+    err = (banded[far].abs().double() - exact[far].abs().double()).abs().max()
+    assert float(err) <= math.sqrt(3.0) * 4 * h * (1 + 1e-5)
