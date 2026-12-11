@@ -110,7 +110,10 @@ params = dotdict(
     # stalls.
     beta_safety_factor=5.0,
     # beta_max: optional cap on beta values; omit for no cap
-    tangent_f64=False,  # Accumulate tangent in float64 for precision
+    # Tangent K in float64.  None: per field -- float64 for the body-fitted P1 field
+    # (NeoHookean on a degree-1 Tetmesh, float64 solve; costs 10-20 % more GPU memory),
+    # float32 for every other field (Nitsche: a recovery step only).  True / False force it.
+    tangent_f64=None,
     # Symmetric Jacobi scaling of the assembled system before the Krylov solve.
     # Nitsche penalties on sliver boundary elements push row magnitudes thousands
     # of times above the elastic terms, which stalls CG in single precision; a
