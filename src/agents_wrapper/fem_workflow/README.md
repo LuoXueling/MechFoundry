@@ -139,10 +139,11 @@ questions, for example:
   moves the surface by the fraction of ε at its largest node, however small the
   gradient, so the design oscillates near an optimum instead of settling and the run
   ends at `max_optimize_iters`; a lower fraction gives a finer final shape.
-  `linear_solver` picks the AMG backend of each Newton step: `"jaxamg"` (the
-  default, and what a session stored without the key runs; it is the solver's
-  `cg_backend_assembled: "amgx"`, which uses pyamgx only when JAX-AMG cannot be
-  imported) or `"pyamgx"`, which keeps its last iterate when AMGX stops short so
+  `linear_solver` picks the linear solver of each Newton step: `"gmg"` (the
+  default, and what a session stored without the key runs: the octree geometric
+  multigrid, which redoes a solve it cannot do with JAX-AMG on its own), `"jaxamg"`
+  (the solver's `cg_backend_assembled: "amgx"`, which uses pyamgx only when JAX-AMG
+  cannot be imported) or `"pyamgx"`, which keeps its last iterate when AMGX stops short so
   Newton's residual decides (a JAX-AMG linear failure recommends it, except a
   singular one). Every solve runs in a process of its own, as pyamgx
   needs (it cannot follow JAX-AMG's AMGX in one process). After a solve the settings

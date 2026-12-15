@@ -116,7 +116,7 @@ experiments/              research studies behind the paper, not production (eac
                           drift.md); records/paper/ keeps the paper's Haiku/Sonnet/Opus grading
   bodyfitted_vs_nitsche/  TetGen body-fitted P1 vs each Opus session's diffused-Nitsche solve;
                           summary/ (summary.{md,csv,xlsx,json}) and summary/tables/ (SI tables, .tex, AUDIT.md),
-                          from the 2026-12 rerun on main's solver in output/bodyfitted_vs_nitsche_main (not yet archived)
+                          from the 2026-12 rerun on main's solver
   geometry_cleanup/       short volume-as-is shape optimization of the 50 Opus bodies (defect clean-up)
 illustrations/            paper figures: one subfolder per figure + build.sh; read illustrations/AGENTS.md first.
                           Besides the method figures (octree, bczip, nitscheconv, shapeopt, …):
@@ -133,7 +133,8 @@ directory, and the archives are released on Zenodo:
 <https://zenodo.org/records/23511564>. They are `agentic_batch50` (Sonnet), `agentic_batch50_haiku`,
 `agentic_batch50_opus`, the open-weight batches `agentic_batch50_deepseek`,
 `agentic_batch50_deepseek_max` and `agentic_batch50_kimi`, `bodyfitted_vs_nitsche`
-(the 2026-10 run; the current one, `output/bodyfitted_vs_nitsche_main`, is not yet archived),
+(a stale version that does not reflect the latest capability; see
+`experiments/bodyfitted_vs_nitsche/summary/tables/tables_preview.pdf` for the update),
 `geometry_cleanup` and `showcase`.
 Scripts and figure builds that read one of these folders (`model_eval`,
 `bodyfitted_vs_nitsche`, `geometry_cleanup`, and `illustrations/build.sh` targets such as
@@ -171,7 +172,8 @@ worker. The workflow never imports these models into its own process.
   the documented defaults, and a user config overrides them. The solver's precision is
   float32 by default, and `use_mixed_precision=True` selects float64; the fem_workflow's
   settings card (`ShapeOptSettings`) defaults to float64 and always passes its own value. `cg_backend_assembled`
-  ∈ `amgx | jaxamg | pyamgx | native`.
+  ∈ `gmg | amgx | jaxamg | pyamgx | native` (default `gmg`, the octree geometric multigrid,
+  which uses AMGX where no octree exists and as its fallback).
 - Set `XLA_PYTHON_CLIENT_PREALLOCATE=false`, because JAX shares the GPU with
   Warp and Torch. The first run of anything is slow because Warp JIT-compiles its kernels.
 - Never commit API keys, model weights, `output/`, or anything under
@@ -349,9 +351,12 @@ Gotchas:
   (`optimization_status.json`), and its error recommends a forward solve first, then
   `gd_lr = 0.5 ε / max|dJ/ds|` from the last step (`step_size` in that status file)
   or turning on `gd_lr_auto`.
-- `linear_solver` on the settings card: `"jaxamg"` (default; the solver's
-  `cg_backend_assembled: "amgx"`) or `"pyamgx"`, which a JAX-AMG failure recommends.
-  Each solve runs in its own process, which pyamgx needs.
+- `linear_solver` on the settings card: `"gmg"` (default, also for a session stored without
+  the key: the octree geometric multigrid, which redoes a solve it cannot do with JAX-AMG on
+  its own), `"jaxamg"` (the solver's `cg_backend_assembled: "amgx"`) or `"pyamgx"`, which a
+  JAX-AMG failure recommends. `tangent_f64` (float64 tangent) is a recovery step only: the
+  workflow accepts it only with the log line in which GMG found the float32 tangent
+  indefinite (`tangent_f64_evidence`). Each solve runs in its own process, which pyamgx needs.
 
 ### Streamlit UI (env `mechfoundry-agents`)
 

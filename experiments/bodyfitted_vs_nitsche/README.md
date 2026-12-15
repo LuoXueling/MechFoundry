@@ -363,9 +363,10 @@ and for P1 tets, float64 P1 tangent, faster SDF preparation, the octree builders
 `core`), with the ladders above: all 50 sessions, depths 7 and 8, rel 1e-6, two
 A6000s (`--gpus 0 1 --gpu-idle-minutes 1=30`), 2026-12-15 02:05 to 06:30; the
 seven pilot objects of 2026-12-14 (below) were solved then, with the same code, and
-the run resumed them. Outputs: `output/bodyfitted_vs_nitsche_main/` (not yet
-archived; log `_batch/full50.log`). "Baseline" in this README is the 2026-10 run
-(the fresh run of 2026-10-16, archived as `output/archives/bodyfitted_vs_nitsche.tar.zst`);
+the run resumed them. Outputs: `output/bodyfitted_vs_nitsche_main/` (log
+`_batch/full50.log`). "Baseline" in this README is the 2026-10 run (the fresh run of
+2026-10-16, archived as `output/archives/bodyfitted_vs_nitsche.tar.zst`, a stale
+version that does not reflect the latest capability);
 `summary/compare_vs_previous.md` compares the two entry by entry.
 
 **Provenance.** `run_info.json` and every `comparison.json` record git commit
@@ -525,10 +526,12 @@ from `nitsche_d<D>/api_fem_forward-*/vtu/solution_t*.vtu`, and the P1 field from
 **The current run's summary is kept here, in [`summary/`](summary/).** It is the
 `_summary/` of the 2026-12 rerun on main's solver (`summary.{md,csv,xlsx,json}`,
 `run_info.json`), with `compare_vs_previous.md` (its `compare_runs.py` against the
-2026-10 run). The run's full outputs are in `output/bodyfitted_vs_nitsche_main/`,
-not yet archived. The 2026-10 run's summary is in git history; its full outputs,
-including the CPU venv `_cpu_env`, are archived in
-`output/archives/bodyfitted_vs_nitsche.tar.zst`. `output/bodyfitted_vs_nitsche_old`,
+2026-10 run). The run's full outputs are in `output/bodyfitted_vs_nitsche_main/`.
+The 2026-10 run's summary is in git history; its full outputs, including the CPU
+venv `_cpu_env`, are the uploaded `output/archives/bodyfitted_vs_nitsche.tar.zst`,
+a stale version that does not reflect the latest capability (see
+[`summary/tables/tables_preview.pdf`](summary/tables/tables_preview.pdf) for the
+update). `output/bodyfitted_vs_nitsche_old`,
 named in its notes, no longer exists. To compare against it, first extract the
 archive into `output/`:
 `zstd -dc output/archives/bodyfitted_vs_nitsche.tar.zst | tar -x -C output`.

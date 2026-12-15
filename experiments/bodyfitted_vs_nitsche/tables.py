@@ -34,11 +34,11 @@ error; it checks each against comparison.json.
 The collected records are saved to ``summary/tables/collected.json``, and when
 the run's outputs are not on disk the tables are rendered from that file, so a
 presentation change needs no extraction.  The current run is the 2026-12 rerun
-on MechFoundry main's solver (``output/bodyfitted_vs_nitsche_main``, not yet
-archived), and collected.json was collected from it.  The 2026-10 run is
-archived (``output/archives/bodyfitted_vs_nitsche.tar.zst``); its collected.json
-had been rebuilt from this script's previous outputs (commit ae39f1c) and is in
-git history.
+on MechFoundry main's solver (``output/bodyfitted_vs_nitsche_main``), and collected.json was collected
+from it.  The 2026-10 run is archived
+(``output/archives/bodyfitted_vs_nitsche.tar.zst``); its collected.json had been
+rebuilt from this script's previous outputs (commit ae39f1c) and is in git
+history.
 
 Medians follow ``summarize.py``: over every object with a value, and over the
 unflagged ones; an entry solved only to a looser tolerance (``summarize.flag_loose``)
