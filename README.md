@@ -13,7 +13,7 @@ This repository is released for the paper *MechFoundry: An agentic loop that pos
 
 ## News
 
-- **2026-12 ([#4](https://github.com/LuoXueling/MechFoundry/pull/4)):** Forward solves are about 9× faster and preparation about 3.6× faster on a subset of the paper's benchmark, and the shape and topology optimizations of the paper's figures run about 2.5× faster, with unchanged accuracy.
+- **2026-12 ([#4](https://github.com/LuoXueling/MechFoundry/pull/4)):** Forward solves are about 9× faster and preparation about 3.6× faster on a subset of the paper's benchmark, and the shape and topology optimizations of the paper's figures run about 2.5× faster, with unchanged accuracy. The latest results, including the body-fitted vs. diffused-Nitsche comparison rerun on this solver ([#7](https://github.com/LuoXueling/MechFoundry/pull/7)), are in [`tables_preview.pdf`](experiments/bodyfitted_vs_nitsche/summary/tables/tables_preview.pdf) and on the [project page](https://xuelingluo.com/mechfoundry).
 
 ## Installation
 
