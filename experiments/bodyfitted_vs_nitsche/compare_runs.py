@@ -28,6 +28,8 @@ def nitsche_path(nit):
         "pardiso-direct" if nit.get("direct_solver") else
         (nit.get("overrides") or {}).get("cg_backend_assembled") or "jaxamg")
     parts = [nit.get("rung") or backend]
+    if nit.get("rung") and backend != nit["rung"] and backend not in ("pardiso-direct", "jaxamg", "pyamgx"):
+        parts.append(f"({backend})")  # e.g. "gmg (gmg->jaxamg)": GMG handed solves to its JAX-AMG fallback
     if nit.get("unit_diagonal"):
         parts.append("unit-diagonal")
     if last.get("load_steps"):
@@ -72,6 +74,9 @@ def main():
     ap.add_argument("new")
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from run_batch import DATA_ROOT
+    # The reference stays the 2026-10 run (archived; extract it first): the
+    # comparison is old run vs new, and the current results root
+    # (run_batch.RESULTS_ROOT) is what is being checked.
     ap.add_argument("--reference", default=str(DATA_ROOT / "output" / "bodyfitted_vs_nitsche"))
     ap.add_argument("--tol", type=float, default=1e-5)
     ap.add_argument("--out")

@@ -8,7 +8,9 @@ measures one against the other, directly (there is no third, finer reference):
   session's ``case.json``, float64 (the sessions' precision), diffuse volume,
   at ``remesh_octree_depth`` 7 and 8 (``--depths``).  The code is the current
   dev: saved-segment and solver-resolved BC selectors alike use
-  ``core.nitsche_field.bc_match_tolerance`` = max(1.5 eps, 0.75 h_min).
+  ``core.nitsche_field.bc_match_tolerance`` = max(1.5 eps, 0.75 h_min).  Since
+  2026-12 it is MechFoundry main's solver: GMG first (``NITSCHE_LADDER``), the
+  tangent assembled in float32 unless the float64-tangent rung runs.
 * **Body-fitted P1:** TetGen tetrahedra of the session's surface, solved by the
   production ``core.neoHookean.NeoHookean`` Newton solver on a Warp ``Tetmesh``
   (``TetNeoHookean``), float64, posed as the Nitsche solve poses it:
@@ -45,7 +47,7 @@ only and writes ``comparison.json``.  Usage (env mechfoundry-warp117, idle GPU):
 
     CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false \\
       python experiments/bodyfitted_vs_nitsche/compare_bodyfitted_nitsche.py \\
-      --session <session folder> --output output/bodyfitted_vs_nitsche/<object> --phase solve
+      --session <session folder> --output output/bodyfitted_vs_nitsche_main/<object> --phase solve
 """
 
 import argparse
@@ -113,13 +115,18 @@ import cpu_p1_worker  # noqa: E402  (spawned TetGen child: numpy + tetgen only)
 MATCH_TOL = 1e-6
 TETGEN_TIMEOUT = 1800.0
 DIRECT_TIMEOUT = 1800.0
-CPU_PY = "/home/xl2254/implicit_optimize/output/bodyfitted_vs_nitsche/_cpu_env/bin/python"
+# The CPU venv (numpy, scipy, pyamg, pypardiso; README "Reproduce") of the
+# direct rungs: the 2026-10 run's, under the main checkout's output/ (the
+# 2026-12 rerun used it too), unless the driver names another (run_batch.py
+# --cpu-python sets BODYFITTED_CPU_PY, preferring a _cpu_env under the new root).
+CPU_PY = os.environ.get("BODYFITTED_CPU_PY") or str(
+    DATA_ROOT / "output" / "bodyfitted_vs_nitsche" / "_cpu_env" / "bin" / "python")
 S_TMP = Path(tempfile.gettempdir())
 OOM_MARKERS = ("out of memory", "CUDA_ERROR_OUT_OF_MEMORY", "cudaErrorMemoryAllocation",
                "RESOURCE_EXHAUSTED", "OutOfMemoryError", "AMGX_RC_NO_MEMORY",
                "Failed to allocate")
 # A CUDA illegal address is not a memory error here: large meshes go to the CPU
-# by node count (CPU_P1_MIN_NODES), and in the ladders an illegal address moves
+# by node count (--cpu-p1-min-nodes), and in the ladders an illegal address moves
 # on to the next rung, in a fresh process like every rung.
 MODES = ("dofs", "surface", "graded")
 # Per-part stand-in lattice (copied from experiments/geometry_cleanup/setup.py).
@@ -353,6 +360,52 @@ def free_gpu():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+class VramPeak:
+    """This process's peak GPU memory over a ``with`` block, in MiB, sampled from
+    ``nvidia-smi --query-compute-apps`` (about once a second).  It counts what
+    the driver gives the process -- Warp's, JAX's and Torch's pools together --
+    which is what decides an out-of-memory, unlike any one library's counter.
+    Sampled, so a spike shorter than the period can be missed; None when
+    nvidia-smi is unavailable."""
+
+    def __init__(self, period=1.0):
+        self.period, self.peak_mib, self._stop = period, None, None
+
+    def _sample(self):
+        import subprocess
+
+        try:
+            out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=20).stdout
+        except Exception:  # noqa: BLE001
+            return
+        for line in out.strip().splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) == 2 and parts[0] == str(os.getpid()):
+                try:
+                    self.peak_mib = max(self.peak_mib or 0.0, float(parts[1]))
+                except ValueError:
+                    pass
+
+    def _run(self):
+        while not self._stop.wait(self.period):
+            self._sample()
+
+    def __enter__(self):
+        import threading
+
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._sample()
+        self._stop.set()
+        self._thread.join(timeout=30)
+        return False
 
 
 def is_oom(error) -> bool:
@@ -1888,12 +1941,20 @@ def h1_errors(w, u_p, g_p, e, g_n, p_rigid, rigid, chunk=1 << 22):
 
 
 def nitsche_case(inputs, out_root: Path, depth: int, rtol: float, max_iter: int, unit_diagonal: bool,
-                 load_steps=None, line_search=None, shape_opt_extra=None):
+                 load_steps=None, line_search=None, shape_opt_extra=None, linear_solver="gmg",
+                 tangent_f64_evidence=None):
+    """The session's case, forced to a float64 forward solve at ``depth`` on the
+    rung's ``linear_solver`` (always written explicitly: the stored cases carry
+    none, and the workflow's default changed from JAX-AMG to GMG in 2026-12).
+    ``tangent_f64_evidence`` (a GMG log line matching ``models.GMG_INDEFINITE``)
+    turns on the float64 tangent, which run_forward accepts only with it."""
     case = copy.deepcopy(inputs.case)
     case["output"] = str(out_root)
     so = case["shape_opt"]
     so.update(run_mode="forward", use_mixed_precision=True, relative_tol=rtol, absolute_tol=1e-30,
-              max_newton_iters=max_iter, remesh_octree_depth=int(depth))
+              max_newton_iters=max_iter, remesh_octree_depth=int(depth), linear_solver=linear_solver)
+    if tangent_f64_evidence:
+        so.update(tangent_f64=True, tangent_f64_evidence=tangent_f64_evidence)
     if int(so["remesh_init_octree_depth"]) >= depth:
         so["remesh_init_octree_depth"] = depth - 1
     if unit_diagonal:
@@ -1913,22 +1974,54 @@ def nitsche_case(inputs, out_root: Path, depth: int, rtol: float, max_iter: int,
 # process, and a crash or a NaN-poisoned CUDA context then costs one rung only.
 # ---------------------------------------------------------------------------
 
-# Nitsche: the operator skill's order for a stalled JAX-AMG solve
-# (operator_skill troubleshooting.md, drive.py backend_fallback), unit-diagonal
-# scaling as the last GPU resort (a user exception; JAX-AMG only -- pyamgx
-# ignores the flag), then the PARDISO hybrid, then continuation, and last the
-# session's own tolerance (a flagged looser-tolerance entry).
+# Nitsche: the operator skill's order on MechFoundry main (2026-12;
+# operator_skill troubleshooting.md and solver_settings.md section 2, drive.py
+# failure_next / tangent_f64_due / backend_fallback).  Every rung names its
+# backend in the case (shape_opt.linear_solver), never by patching the solver:
+#
+# - gmg: the workflow's default since main (octree geometric multigrid, float32
+#   tangent, float64 outer Krylov solve).  GMG redoes any linear solve it
+#   cannot do with JAX-AMG on its own; the record's ``backend`` says which ran
+#   ("gmg", or "gmg->jaxamg" with the counts in ``gmg``).
+# - gmg_tangent_f64: the skill's recovery rung, only after a linear-solver
+#   failure in whose log GMG found the float32 tangent indefinite
+#   (models.GMG_INDEFINITE; the matched line is the tangent_f64_evidence
+#   run_forward requires).  Unlike the operator skill, it is not withheld from
+#   a nearly singular system (||b - Kx||/||b|| >= 1): this ladder spends every
+#   rung, as it always did (jackhammer d8).
+# - jaxamg: JAX-AMG from the start, the baseline run's first rung (and the
+#   old workflow default).  Skipped when an earlier rung's failure was JAX-AMG's
+#   own (GMG's fallback, "JAX-AMG solve failed") or GMG was disabled on the
+#   mesh: then JAX-AMG already solved the failing systems, and the rung would
+#   repeat that attempt on the same float32 tangent.
+# - jaxamg_4000: only after "ran out of iterations", which on main is read from
+#   GMG's JAX-AMG fallback too: JAX-AMG at 4000 iterations from the start
+#   (drive.py solve-backend --backend jaxamg --max-iters 4000).  The cap is the
+#   one setting the case cannot carry, so it is merged into the solver's
+#   parameters (solver_overrides); under GMG it would reach only the fallback.
+# - pyamgx (linear_solver "pyamgx"; each rung is its own process, which
+#   run_forward's _require_fresh_amgx checks), pyamgx_beta500, unit-diagonal
+#   scaling on JAX-AMG as the last GPU resort (a user exception; GMG ignores
+#   the flag and pyamgx too), then the PARDISO hybrid, then continuation, and
+#   last the session's own tolerance (a flagged looser-tolerance entry).
+#   The direct rungs name "jaxamg" so no GMG hierarchy is built for systems
+#   PARDISO solves (the direct solve replaces the linear solve itself), as in
+#   the baseline run.
 NITSCHE_LADDER = (
-    {"rung": "jaxamg"},
-    {"rung": "jaxamg_4000", "overrides": {"jaxamg_max_iters": 4000}, "when": "ran out of iterations"},
-    {"rung": "pyamgx", "overrides": {"cg_backend_assembled": "pyamgx"}},
-    {"rung": "pyamgx_beta500", "overrides": {"cg_backend_assembled": "pyamgx"},
-     "shape_opt": {"beta_max_over_e": 500.0}, "uniform_only": True},
-    {"rung": "jaxamg_unit_diagonal", "unit_diagonal": True},
-    {"rung": "direct", "direct_solver": True},
-    {"rung": "direct_continuation", "direct_solver": True, "load_steps": 10, "line_search": True},
-    {"rung": "direct_continuation_session_tol", "direct_solver": True, "load_steps": 10, "line_search": True,
-     "rtol": "session", "looser": True},
+    {"rung": "gmg", "linear_solver": "gmg"},
+    {"rung": "gmg_tangent_f64", "linear_solver": "gmg", "tangent_f64": True},
+    {"rung": "jaxamg", "linear_solver": "jaxamg", "not_after_jaxamg": True},
+    {"rung": "jaxamg_4000", "linear_solver": "jaxamg", "overrides": {"jaxamg_max_iters": 4000},
+     "when": "ran out of iterations"},
+    {"rung": "pyamgx", "linear_solver": "pyamgx"},
+    {"rung": "pyamgx_beta500", "linear_solver": "pyamgx", "shape_opt": {"beta_max_over_e": 500.0},
+     "uniform_only": True},
+    {"rung": "jaxamg_unit_diagonal", "linear_solver": "jaxamg", "unit_diagonal": True},
+    {"rung": "direct", "linear_solver": "jaxamg", "direct_solver": True},
+    {"rung": "direct_continuation", "linear_solver": "jaxamg", "direct_solver": True, "load_steps": 10,
+     "line_search": True},
+    {"rung": "direct_continuation_session_tol", "linear_solver": "jaxamg", "direct_solver": True,
+     "load_steps": 10, "line_search": True, "rtol": "session", "looser": True},
 )
 NITSCHE_RUNG = {r["rung"]: r for r in NITSCHE_LADDER}
 TRANSIENT = ("WarpCodegen", "Error while parsing function")
@@ -1936,8 +2029,10 @@ TRANSIENT = ("WarpCodegen", "Error while parsing function")
 
 @contextmanager
 def solver_overrides(overrides: dict):
-    """Merge solver parameters into the ShapeOptTrimmed that run_forward builds
-    (a retry setting only; run_forward fixes the backend to "amgx")."""
+    """Merge solver parameters into the ShapeOptTrimmed that run_forward builds:
+    only a retry setting the settings card does not carry (``jaxamg_max_iters``).
+    The backend is the case's own ``shape_opt.linear_solver`` (nitsche_case),
+    which run_forward maps to ``cg_backend_assembled`` and checks."""
     if not overrides:
         yield
         return
@@ -1958,14 +2053,64 @@ def solver_overrides(overrides: dict):
 
 
 def rung_backend(spec):
+    """The backend a rung asks for: the Nitsche rung's ``linear_solver``, the P1
+    rung's ``cg_backend_assembled`` (JAX-AMG on tets unless pyamgx), or the
+    PARDISO hybrid.  What actually solved a GMG rung is read from its log
+    (``gmg_usage``)."""
     if spec.get("direct_solver"):
         return "pardiso-direct"
-    return (spec.get("overrides") or spec.get("extra") or {}).get("cg_backend_assembled") or "jaxamg"
+    return (spec.get("linear_solver") or (spec.get("overrides") or spec.get("extra") or {}).get("cg_backend_assembled")
+            or "jaxamg")
+
+
+# GMG's own log lines (core/gmg.py) when it hands a linear solve to its fallback
+# (JAX-AMG: gmg_fallback "amgx"): once per failed solve, or once when the mesh is
+# disabled for GMG (then every later solve on it is the fallback's).
+GMG_FALLBACK_LINES = re.compile(r"\[GMG\] (solve failed|not converged|disabled on this mesh)")
+
+
+def gmg_usage(log_path):
+    """Which backend solved a GMG rung's linear systems, from its solver log:
+    "gmg" (GMG every time), or "gmg->jaxamg" (GMG handed at least one solve to
+    JAX-AMG), with the counts, the float32-to-float64 hierarchy retries and the
+    line that is the evidence for the float64-tangent rung (GMG_INDEFINITE)."""
+    from src.agents_wrapper.fem_workflow.models import GMG_INDEFINITE
+
+    try:
+        lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, TypeError):
+        return None
+    kinds = [m.group(1) for m in map(GMG_FALLBACK_LINES.search, lines) if m]
+    indefinite = next((m for m in map(GMG_INDEFINITE.search, lines) if m), None)
+    out = {"solve_failed": kinds.count("solve failed"), "not_converged": kinds.count("not converged"),
+           "disabled": "disabled on this mesh" in kinds,
+           "f64_hierarchy_retries": sum("[GMG] float32 hierarchy failed" in ln for ln in lines),
+           "light_update_retries": sum("[GMG] light update insufficient" in ln for ln in lines),
+           "indefinite_evidence": indefinite.string[indefinite.start():].strip()[:300] if indefinite else None,
+           "fallback_lines": [ln.strip()[:240] for ln in lines if GMG_FALLBACK_LINES.search(ln)][:5]}
+    out["backend"] = "gmg->jaxamg" if kinds else "gmg"
+    return out
 
 
 def rung_budget(spec, first):
+    """The rung's wall-time budget; ``first``: the ladder's first rung
+    (NITSCHE_LADDER[0] "gmg", P1_LADDER[0] "jaxamg"), which also pays the
+    cold caches."""
     return ATTEMPT_BUDGET_DIRECT if spec.get("direct_solver") else (
         ATTEMPT_BUDGET_FIRST if first else ATTEMPT_BUDGET_RETRY)
+
+
+def tangent_f64_evidence(S, depth, rung):
+    """The GMG_INDEFINITE line of the last rung that ran before ``rung`` (its
+    record), the evidence run_forward requires for a float64 tangent."""
+    names = [r["rung"] for r in NITSCHE_LADDER]
+    for name in reversed(names[:names.index(rung)]):
+        rp = S.out_dir / "attempts" / f"nitsche_d{depth}_{name}.json"
+        if rp.is_file():
+            rec = json.loads(rp.read_text())
+            if not rec.get("skipped"):
+                return (rec.get("gmg") or {}).get("indefinite_evidence")
+    return None
 
 
 def nitsche_attempt(S, depth, rung):
@@ -1975,9 +2120,17 @@ def nitsche_attempt(S, depth, rung):
     spec = NITSCHE_RUNG[rung]
     root = S.out_dir / f"nitsche_d{depth}"
     overrides = spec.get("overrides") or {}
+    linear_solver = spec.get("linear_solver", "gmg")
+    evidence = tangent_f64_evidence(S, depth, rung) if spec.get("tangent_f64") else None
+    if spec.get("tangent_f64") and not evidence:
+        return {"rung": rung, "backend": rung_backend(spec), "linear_solver": linear_solver,
+                "error": "no GMG_INDEFINITE evidence in the previous rung's log (the float64 tangent is refused)"}
     warm = None
     if args.warmup:
-        case = nitsche_case(inputs, S.out_dir / "warmup" / "nitsche", depth, args.tight_rtol, 2, False)
+        # The warm-up runs on the rung's own backend (pyamgx then initializes
+        # AMGX first in this process) and tangent precision (its kernels).
+        case = nitsche_case(inputs, S.out_dir / "warmup" / "nitsche", depth, args.tight_rtol, 2, False,
+                            linear_solver=linear_solver, tangent_f64_evidence=evidence)
         path = S.out_dir / "warmup" / f"nitsche_case_{rung}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(case, indent=2), encoding="utf-8")
@@ -1992,16 +2145,19 @@ def nitsche_attempt(S, depth, rung):
     rtol = args.session_rtol if spec.get("rtol") == "session" else spec.get("rtol", args.tight_rtol)
     unit_diagonal = bool(spec.get("unit_diagonal"))
     case = nitsche_case(inputs, root, depth, rtol, spec.get("max_iter", args.newton_max_iter), unit_diagonal,
-                        spec.get("load_steps"), spec.get("line_search"), spec.get("shape_opt"))
+                        spec.get("load_steps"), spec.get("line_search"), spec.get("shape_opt"),
+                        linear_solver=linear_solver, tangent_f64_evidence=evidence)
     path = S.out_dir / f"nitsche_d{depth}_case.json"
     path.write_text(json.dumps(case, indent=2), encoding="utf-8")
     workflow_tool._mesh_cache.clear()
     clock = PhaseClock()
     error = None
     started = time.time()
+    vram = VramPeak()
     try:
-        with patched_phases(clock, nitsche_phase_patches()), solver_overrides(overrides), \
-                direct_solver(spec.get("direct_solver")), attempt_deadline(rung_budget(spec, rung == "jaxamg")):
+        with vram, patched_phases(clock, nitsche_phase_patches()), solver_overrides(overrides), \
+                direct_solver(spec.get("direct_solver")), \
+                attempt_deadline(rung_budget(spec, rung == NITSCHE_LADDER[0]["rung"])):
             with clock.phase("case_parse"):
                 workflow_tool.run_forward(SimpleNamespace(case=path))
     except Exception as exc:  # noqa: BLE001
@@ -2010,7 +2166,9 @@ def nitsche_attempt(S, depth, rung):
             if p.stat().st_mtime >= started - 2]
     phases = dict(clock.totals)
     phases["build_case"] = S.build_case_seconds
-    rec = {"rung": rung, "backend": rung_backend(spec), "unit_diagonal": unit_diagonal,
+    rec = {"rung": rung, "backend": rung_backend(spec), "linear_solver": linear_solver,
+           "tangent_f64": bool(evidence), "tangent_f64_evidence": evidence, "peak_vram_mib": vram.peak_mib,
+           "unit_diagonal": unit_diagonal,
            "shape_opt_extra": spec.get("shape_opt"), "rtol": rtol, "overrides": overrides,
            "direct_solver": bool(spec.get("direct_solver")), "looser": bool(spec.get("looser")),
            "load_steps": case["shape_opt"].get("load_steps"), "line_search": case["shape_opt"].get("line_search_enabled"),
@@ -2025,6 +2183,10 @@ def nitsche_attempt(S, depth, rung):
                    has_vtu=bool(list((Path(rec["run_dir"]) / "vtu").glob("solution_t*.vtu"))),
                    # unit-diagonal scales the linear solve only: Newton's rel is the unscaled force residual
                    unscaled_final_rel=log.get("final_relative_residual"))
+        if linear_solver == "gmg" and not spec.get("direct_solver"):
+            rec["gmg"] = gmg_usage(log["log"])
+            if rec["gmg"]:
+                rec["backend"] = rec["gmg"]["backend"]
         trace = newton_trace(log["log"], rec["solve_seconds"], args.session_rtol)
         rec["solve_seconds_session_tol"] = (trace or {}).get("seconds_to_tol")
         rec["newton_iterations_session_tol"] = (trace or {}).get("iterations_to_tol")
@@ -2339,11 +2501,19 @@ def graded_mesh(S, tag, target_vertices, octree_field):
     return {"nodes": mesh["nodes"], "elements": mesh["elements"], **meta}
 
 
-# P1 meshes this large skip the GPU and go to the CPU queue.  The d8 surface
-# meshes of the hamburger, arch, Pantheon, sofa, lighthouse and mouse (0.49 to
-# 2.2 M nodes) ended in GPU out-of-memory or CUDA illegal-address errors; the
-# largest GPU-solved meshes so far are ~0.4 M nodes.
-CPU_P1_MIN_NODES = 450_000
+# P1 meshes this large skip the GPU and go to the CPU queue
+# (``--cpu-p1-min-nodes``).  In the baseline run (2026-10, before main's
+# values-only P1 assembly) the d8 surface meshes of the hamburger, arch,
+# Pantheon, sofa, lighthouse and mouse (0.49 to 2.2 M nodes) ended in GPU
+# out-of-memory or CUDA illegal-address errors, and the cutoff was 450k.  The
+# default is set from the peak VRAM of one standard-path rung measured on main
+# (2026-12-14, RTX A6000 48 GB, baseline d8 surface meshes; the process's
+# Warp + JAX + Torch total): 0.66 M nodes 19.4 GB, 1.50 M 39.6 GB, 2.14 M and
+# 3.01 M out of memory at 47 GB.  About 3.6 GB + 24 kB per node, so 1.6 M
+# nodes predicts ~42 GB and leaves ~6 GB for the orchestrator's context and a
+# light foreign process.  A GPU out-of-memory still sends the entry to the CPU
+# queue (its record's ``oom``).
+CPU_P1_MIN_NODES = CPU_P1_MIN_NODES_DEFAULT = 1_600_000
 
 
 def _torch_tangent(F, mu, kappa):
@@ -2666,19 +2836,27 @@ def p1_attempt(S, tag, rung):
         warm = S.warmups.get("bodyfitted")
     bc, radius, clock = p1_bc(S, mesh)
     unit_diagonal = bool(spec.get("unit_diagonal"))
-    rec = {"rung": rung, "backend": rung_backend(spec) if extra.get("cg_backend_assembled") else "jaxamg",
-           "unit_diagonal": unit_diagonal, "extra": extra, "warmup_seconds": warm}
+    rec = {"rung": rung, "backend": rung_backend(spec), "unit_diagonal": unit_diagonal, "extra": extra,
+           "warmup_seconds": warm}
     local = PhaseClock()
+    vram = VramPeak()
     try:
-        solver, stats = run_bodyfitted(S, tag, mesh, bc, newton, local, unit_diagonal, extra,
-                                       rung_budget(spec, rung == "jaxamg"))
+        with vram:
+            solver, stats = run_bodyfitted(S, tag, mesh, bc, newton, local, unit_diagonal, extra,
+                                           rung_budget(spec, rung == P1_LADDER[0]["rung"]))
     except Exception as exc:  # noqa: BLE001
         rec.update(ok=False, error=f"{type(exc).__name__}: {str(exc)[:500]}", oom=is_oom(exc),
-                   seconds=sum(local.totals.values()))
+                   seconds=sum(local.totals.values()), peak_vram_mib=vram.peak_mib, p1_vertices=len(mesh["nodes"]))
         return rec
     for k, v in local.totals.items():
         clock.totals[k] = clock.totals.get(k, 0.0) + v
-    stats.update(solver="gpu", backend=rec["backend"], unit_diagonal=unit_diagonal, rung=rung, solver_extra=extra)
+    # The tangent's precision as the solver assembled it (main: float64 on P1
+    # tets in the float64 solve, tangent_f64=None), and this rung's peak VRAM
+    # (the solve, after the warm-up; for the CPU cutoff).
+    tangent = "float64" if solver._tangent_accumulate_dtype() == wp.float64 else "float32"
+    rec.update(tangent_dtype=tangent, peak_vram_mib=vram.peak_mib, p1_vertices=len(mesh["nodes"]))
+    stats.update(solver="gpu", backend=rec["backend"], unit_diagonal=unit_diagonal, rung=rung, solver_extra=extra,
+                 tangent_dtype=tangent, peak_vram_mib=vram.peak_mib)
     load, _, force_error = check_load(solver, bc)
     f_ext = external_load_vector(solver, load)
     tmp = S.out_dir / f"p1_solution_{tag}.{rung}.npz"
@@ -2866,7 +3044,10 @@ def parse_args(argv=None):
     ap.add_argument("--unit-diagonal", action="store_true",
                     help="solve both methods' systems with scale_system_to_unit_diagonal from the start "
                          "(default: only as the retry after a stall)")
-    ap.add_argument("--cg-backend", default="amgx")
+    ap.add_argument("--cg-backend", default="amgx",
+                    help="P1 tets' backend (JAX-AMG; GMG needs an octree); the Nitsche rungs name their own")
+    ap.add_argument("--cpu-p1-min-nodes", type=int, default=CPU_P1_MIN_NODES_DEFAULT,
+                    help="P1 meshes with this many nodes or more go straight to the CPU queue (GPU memory)")
     ap.add_argument("--traction-weighting", choices=("nitsche", "full"), default="nitsche",
                     help="body-fitted load: the Nitsche definition t*max(0, n.n_r) (default) or plain t")
     ap.add_argument("--eval-order", type=int, default=2, help="P1 quadrature order of the error integrals")
@@ -2895,6 +3076,9 @@ def parse_args(argv=None):
     ap.add_argument("--tag", help="attempt (p1, lean): the entry, e.g. d8_dofs")
     ap.add_argument("--rung", help="attempt: the rung name (NITSCHE_LADDER / P1_LADDER)")
     ap.add_argument("--record", help="attempt: where the rung's record is written")
+    # Stays on the 2026-10 root: its two stored standard-path solutions
+    # (LEAN_GPU_VALIDATION) are the fixed reference the lean path was validated
+    # against, independent of the run being made.
     ap.add_argument("--validation-root", default=str(DATA_ROOT / "output" / "bodyfitted_vs_nitsche"),
                     help="where the lean GPU path finds its two stored standard-path validation cases")
     return ap.parse_args(argv)
@@ -3044,10 +3228,20 @@ def run_child(S, extra, timeout, record_path):
 
 def _skip(spec, recs, S):
     """None if the rung runs, else why it is skipped."""
+    run = [r for r in recs if not r.get("skipped")]
+    last = run[-1] if run else None
     if spec.get("when"):
-        last = next((r for r in reversed(recs) if not r.get("skipped")), None)
         if last is None or spec["when"] not in str(last.get("error")):
             return f"only after '{spec['when']}'"
+    if spec.get("tangent_f64"):
+        # drive.py tangent_f64_due: a linear-solver failure, and GMG's own
+        # diagnosis in its log (models.GMG_INDEFINITE).
+        if (last is None or "Linear solver failed" not in str(last.get("error"))
+                or not (last.get("gmg") or {}).get("indefinite_evidence")):
+            return "only after a linear-solver failure whose log shows GMG found the float32 tangent indefinite"
+    if spec.get("not_after_jaxamg") and any(
+            "JAX-AMG" in str(r.get("error")) or (r.get("gmg") or {}).get("disabled") for r in run):
+        return "JAX-AMG already solved the failing systems (GMG's fallback): the rung would repeat it"
     if spec.get("uniform_only") and (S.inputs.standin or S.inputs.case["material"]["mode"] != "uniform"):
         return "beta_max_over_e applies to a uniform material only (this session is a stand-in or not uniform)"
     return None
@@ -3085,6 +3279,7 @@ def nitsche_record(S, depth, final, recs):
     run = [r for r in recs if not r.get("skipped")]
     base = final if final is not None else (run[-1] if run else {})
     res = {k: base.get(k) for k in ("run_dir", "unit_diagonal", "rtol", "overrides", "direct_solver", "backend",
+                                    "linear_solver", "gmg", "tangent_f64", "peak_vram_mib",
                                     "shape_opt_extra", "looser", "remesh_init_octree_depth", "prep_seconds",
                                     "solve_seconds", "phases", "log", "solve_seconds_session_tol",
                                     "newton_iterations_session_tol", "unscaled_final_rel")}
@@ -3098,8 +3293,9 @@ def nitsche_record(S, depth, final, recs):
 
 def p1_ladder(S, tag, mesh):
     """The P1 rungs (resumable) on the standard GPU path; then the CPU queue."""
-    if len(mesh["nodes"]) >= CPU_P1_MIN_NODES:
-        return defer_cpu(S, tag, mesh, f"{len(mesh['nodes'])} nodes >= {CPU_P1_MIN_NODES} (GPU memory)", [])
+    cutoff = int(S.args.cpu_p1_min_nodes)
+    if len(mesh["nodes"]) >= cutoff:
+        return defer_cpu(S, tag, mesh, f"{len(mesh['nodes'])} nodes >= {cutoff} (GPU memory)", [])
     recs = []
     for i, spec in enumerate(P1_LADDER):
         if _skip(spec, recs, S):
@@ -3402,6 +3598,9 @@ def summary_row(report):
         row[f"d{d}_nitsche_solve_s"] = nit.get("solve_seconds")
         row[f"d{d}_nitsche_solve_session_tol_s"] = nit.get("solve_seconds_session_tol")
         row[f"d{d}_nitsche_unit_diagonal"] = nit.get("unit_diagonal")
+        row[f"d{d}_nitsche_rung"] = nit.get("rung")
+        row[f"d{d}_nitsche_backend"] = nit.get("backend")
+        row[f"d{d}_nitsche_peak_vram_mib"] = nit.get("peak_vram_mib")
         row[f"d{d}_nitsche_load_steps"] = ((nit.get("attempts") or [{}])[-1] or {}).get("load_steps")
         for mode, r in (D.get("modes") or {}).items():
             p = f"d{d}_{mode}"
@@ -3427,6 +3626,8 @@ def summary_row(report):
                 f"{p}_p1_unit_diagonal": r["solve"].get("unit_diagonal"),
                 f"{p}_p1_solver_fallback": json.dumps(r["solve"].get("solver_extra") or {}),
                 f"{p}_p1_solve_device": t.get("solve_device") or "gpu",
+                f"{p}_p1_tangent_dtype": r["solve"].get("tangent_dtype"),
+                f"{p}_p1_peak_vram_mib": r["solve"].get("peak_vram_mib"),
                 f"{p}_p1_solve_method": r["solve"].get("method") or "GPU Newton (TetNeoHookean, AMG)",
                 f"{p}_surface_source": r.get("surface_source"),
             })

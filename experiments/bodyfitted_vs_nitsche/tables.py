@@ -32,13 +32,13 @@ the Nitsche VTU) with the production ``evaluate_p1``, which also gives the H1
 error; it checks each against comparison.json.
 
 The collected records are saved to ``summary/tables/collected.json``, and when
-the run's outputs are not on disk (they are archived:
-``output/archives/bodyfitted_vs_nitsche.tar.zst``) the tables are rendered from
-that file, so a presentation change needs no extraction.  The committed
-collected.json was rebuilt from this script's previous outputs (commit ae39f1c:
-tables.xlsx, plus the full-precision summary.json and recomputed_metrics.json)
-and re-renders that commit's tables.md and tables.tex byte for byte with its
-own renderer.
+the run's outputs are not on disk the tables are rendered from that file, so a
+presentation change needs no extraction.  The current run is the 2026-12 rerun
+on MechFoundry main's solver (``output/bodyfitted_vs_nitsche_main``, not yet
+archived), and collected.json was collected from it.  The 2026-10 run is
+archived (``output/archives/bodyfitted_vs_nitsche.tar.zst``); its collected.json
+had been rebuilt from this script's previous outputs (commit ae39f1c) and is in
+git history.
 
 Medians follow ``summarize.py``: over every object with a value, and over the
 unflagged ones; an entry solved only to a looser tolerance (``summarize.flag_loose``)
@@ -240,7 +240,9 @@ def p1_cost(rep, obj_dir, d, m, res):
             "solve": solve, "solve_all": None if solve is None else solve + sum(
                 a.get("seconds") or 0.0 for a in failed_gpu) + sum(v or 0.0 for v in cpu_failed),
             "solve_1e2": t.get("solve_seconds_session_tol"), "device": DEVICE.get(s.get("solver"), "?"),
-            "unrecorded": unrecorded, "p1_dofs": res.get("p1_dofs")}
+            "unrecorded": unrecorded, "p1_dofs": res.get("p1_dofs"),
+            # the size search's own measure: kept mesh's vertices / its target (dofs, graded)
+            "dof_match_ratio": (mesh_meta or {}).get("dof_match_ratio")}
 
 
 def missing_reason(err, evidence):
@@ -266,6 +268,27 @@ def prompts(batch: Path):
             if m:
                 out[re.sub(r"-\d{8}-\d{6}$", "", run.name)] = m.group(1)
     return out
+
+
+def run_facts(out: Path):
+    """What the batch driver recorded about the run itself (``_batch/``): the
+    sessions it ran again (a job killed as hung, or ended without solve_done),
+    and the repair rounds it started.  Neither is in any entry's record."""
+    reruns = []
+    jobs = out / "_batch" / "jobs.jsonl"
+    for line in (jobs.read_text().splitlines() if jobs.is_file() else []):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if "retried" in str(rec.get("note") or ""):
+            reruns.append({"object": rec.get("object"), "note": rec["note"]})
+    rounds = set()
+    for log in sorted((out / "_batch").glob("*.log")):
+        for line in log.read_text(errors="replace").splitlines():
+            if "repair round" in line:
+                rounds.add(line.split("]", 1)[-1].split(":")[0].strip())
+    return {"session_reruns": reruns, "repair_rounds": sorted(rounds)}
 
 
 def collect(out: Path, recomputed: dict, batch: Path):
@@ -738,8 +761,7 @@ The tables carry no notes; these definitions complement the captions, and symbol
 Body-fitted P1: 3 × the tetrahedral mesh's vertices. Matched DOFs: vertex count targeted at the Nitsche node
 count (secant search of up to six trials over the edge length s*, the closest trial kept). Matched surface: surface triangles of edge
 length h_min. Graded: h_min at the surface, interior sized by c × the local octree leaf size (TetGen -m), vertex
-count targeted as for matched DOFs. Eleven entries (eight matched-DOF, three graded) end outside 5 % of the
-node count.
+count targeted as for matched DOFs. {dof_misses}
 
 **Discrepancy measures** (against that P1 solution, on the P1 mesh's second-order quadrature over the body Ω;
 e = u_N − u_P1). r* is the best-fit infinitesimal rigid motion of e (six modes, weighted least squares at the
@@ -759,10 +781,13 @@ quadrature points).
 **Cost** (wall-clock seconds, GPU-synchronized, after an untimed warm-up in the same process). A value is that of
 the successful attempt (for P1, on the kept mesh); a value in parentheses is the total over all attempts, shown
 where failed attempts add more than 0.5 %. Successful size-search trials that were not kept are in neither.
-- Diffused Nitsche solver retries: fallback paths run after the first (GPU multigrid, more Krylov iterations,
-  a second multigrid implementation, the same with a 500E penalty cap, diagonal scaling, direct linear solves on
-  the CPU, the same with 10 load steps and line search, the same at the session tolerance; skipped paths not
-  counted). Every path is a full rerun, so a Nitsche retry repeats preparation and solve. Preparation: surface
+- Diffused Nitsche solver retries: fallback paths run after the first, GPU geometric multigrid on the octree
+  (which hands a linear solve it cannot do to algebraic multigrid itself): the same with the tangent assembled in
+  float64 (only when the multigrid reports the float32 tangent indefinite), algebraic multigrid (unless it already
+  failed inside the first path), more Krylov iterations (only after an iteration-limit failure), a second
+  algebraic multigrid implementation, the same with a 500E penalty cap (uniform materials only), diagonal
+  scaling, direct linear solves on the CPU, the same with 10 load steps and line search, the same at the session
+  tolerance; skipped paths not counted. Every path is a full rerun, so a Nitsche retry repeats preparation and solve. Preparation: surface
   load, case parse, boundary-condition resolution, SDF and octree, solver build and trimming, case build; over
   all attempts, the sum over the paths run with the case build counted once (it is measured once and added into
   every path's preparation).
@@ -773,9 +798,10 @@ where failed attempts add more than 0.5 %. Successful size-search trials that we
   rejected remesh counts as one retry. Failed size-search trials (30-min TetGen time-outs included) are retries;
   successful trials that were not kept are not, and nothing in them is counted. Meshing is the only part of P1
   preparation that is retried.
-- P1 solver retries: failed GPU solver paths (multigrid, more Krylov iterations, a second multigrid
-  implementation, diagonal scaling; each its own record) plus failed CPU-solver runs (before the reduced GPU
-  solver).
+- P1 solver retries: failed GPU solver paths (algebraic multigrid, more Krylov iterations, a second algebraic
+  multigrid implementation, diagonal scaling; each its own record) plus failed CPU-solver runs (before the
+  reduced GPU solver). Meshes of 1.6 million vertices or more go straight to the CPU solver, which is not a
+  retry.
 - P1 preparation: surface resizing (with its self-intersection checks and any remesh redo), sizing field,
   TetGen, boundary mapping, boundary-condition transfer and solver setup of the kept mesh; over all attempts,
   plus the recorded time of every failed TetGen call. (The stored `prep_seconds_incl_failed_tetgen` also adds
@@ -792,28 +818,86 @@ where failed attempts add more than 0.5 %. Successful size-search trials that we
 
 **Not recorded** (so not in the all-attempts totals): the boundary mapping and transfer a failed P1 solve attempt
 redid before its setup; the resizing and setup time of a failed TetGen call's build; the warm-ups (excluded by
-design); a session rerun of the batch driver (natural stone arch: its orchestrator was killed after a heap
-corruption and an idle hang, and it resumed from the recorded attempts, so the wall time lost to the crashed job
-is in no field); the CPU solver's in-run switch from modified to full Newton is inside its one run's time; the
-time to 10⁻² of a failed attempt. No repair round ran.
+design); a session rerun of the batch driver (a job killed as hung or ended without finishing resumes from
+the recorded attempts, so the wall time lost to the first job is in no field; {reruns}); the CPU solver's in-run
+switch from modified to full Newton is inside its one run's time; the time to 10⁻² of a failed attempt.
+{repairs}
 
 **Medians** as in `summarize.py`: over every object with a value and over the unflagged ones; n per column.
 Entries that converged only to a looser tolerance are left out of the metric medians; CPU and reduced-GPU times
-are in the time medians. Time and retry medians are of the successful-attempt values. One deviation from
-summarize.py: the loaf of bread's depth-8 Nitsche solve time (to 10⁻² only) is left out of the Nitsche solve
-median (n 49 instead of 50; median over all objects 7.60 s instead of 7.61 s, over unflagged 5.10 s instead of
-5.27 s).
+are in the time medians. Time and retry medians are of the successful-attempt values. {loose_note}
 """
 
 
-def write_md(path, tables, verification):
+WORDS = {0: "No", 1: "One", 2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six", 7: "Seven", 8: "Eight",
+         9: "Nine", 10: "Ten", 11: "Eleven", 12: "Twelve"}
+
+
+def definitions(table, run=None):
+    """DEFINITIONS with its run-specific sentences computed from the records:
+    the size-search misses, the looser-tolerance Nitsche solves left out of the
+    solve median, and what the driver recorded about reruns and repair rounds
+    (``run``: ``run_facts``; None for records collected before it was kept)."""
+    # Size-search misses: the search's own ratio (kept mesh's vertices / its
+    # target), else (records collected before it was kept) the P1 / Nitsche DOF
+    # ratio, which is the same ratio wherever both exist.
+    miss = {"dofs": 0, "graded": 0}
+    for r in table:
+        for d in DEPTHS:
+            D = r["depths"][d]
+            for m in miss:
+                e = D["modes"][m]
+                if not e.get("ok"):
+                    continue
+                ratio = e.get("dof_match_ratio")
+                if ratio is None and e.get("p1_dofs") and D["nitsche"].get("dofs"):
+                    ratio = e["p1_dofs"] / D["nitsche"]["dofs"]
+                if ratio is not None and abs(ratio - 1.0) > 0.05:
+                    miss[m] += 1
+    k = miss["dofs"] + miss["graded"]
+    dof_misses = (f"{WORDS.get(k, k)} {'entry' if k == 1 else 'entries'} ({miss['dofs']} matched-DOF, "
+                  f"{miss['graded']} graded) end outside 5 % of the target vertex count.")
+    # Looser-tolerance Nitsche solves: shown and marked, but left out of the
+    # solve median here (summarize.py keeps them in).
+    notes = []
+    solve = nit_value("solve")
+    for d in DEPTHS:
+        lo = [r for r in table if r["depths"][d]["nitsche"]["ok"] and r["depths"][d]["nitsche"]["loose"]]
+        if not lo:
+            continue
+        n_ok = sum(1 for r in table if r["depths"][d]["nitsche"]["ok"])
+        meds = []
+        for lab, rows in (("over all objects", table),
+                          ("over unflagged", [r for r in table if r["flag_any"] is False])):
+            kept = [c.value for r in rows for c in [solve(r, d)] if isinstance(c.value, (int, float))]
+            every = kept + [r["depths"][d]["nitsche"]["solve"] for r in lo
+                            if r in rows and r["depths"][d]["nitsche"]["solve"] is not None]
+            if kept and len(every) > len(kept):
+                meds.append(f"{lab} {secs(statistics.median(kept))} s instead of {secs(statistics.median(every))} s")
+        names = ", ".join(object_name(r) for r in lo)
+        notes.append(f"the depth-{d} Nitsche solve time of {names} (converged only to 10⁻²) is left out of the "
+                     f"Nitsche solve median (n {n_ok - len(lo)} instead of {n_ok}"
+                     + (f"; median {', '.join(meds)}" if meds else "") + ")")
+    loose_note = ("One deviation from summarize.py: " + "; ".join(notes) + ".") if notes else ""
+    if run is None:
+        reruns, repairs = "not recorded with these records", ""
+    else:
+        rr = run.get("session_reruns") or []
+        reruns = ("this run had none" if not rr else
+                  "this run: " + ", ".join(f"{x['object']} ({x['note']})" for x in rr))
+        rounds = run.get("repair_rounds") or []
+        repairs = "No repair round ran." if not rounds else f"Repair rounds ran: {', '.join(rounds)}."
+    return DEFINITIONS.format(dof_misses=dof_misses, reruns=reruns, repairs=repairs, loose_note=loose_note)
+
+
+def write_md(path, tables, verification, defs):
     md = ["# Diffused Nitsche vs body-fitted P1: comparison tables", "",
           "Computed by `tables.py` from the stored per-entry records; accuracy measures re-evaluated from the stored "
           "solutions by `recompute_metrics.py`. " + verification, ""]
     f = Fmt("md")
     for kind, d, table, cols in tables:
         md.append(md_table(kind, d, table, cols, f))
-    md.append(DEFINITIONS)
+    md.append(defs)
     path.write_text("\n".join(md) + "\n", encoding="utf-8")
 
 
@@ -1073,7 +1157,7 @@ def xlsx_columns(kind):
 SHEET = {"dofs": "DOFs", "accuracy": "Accuracy", "cost": "Cost"}
 
 
-def write_xlsx(path, table, tables):
+def write_xlsx(path, table, tables, defs):
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
     wb = openpyxl.Workbook()
@@ -1121,7 +1205,7 @@ def write_xlsx(path, table, tables):
         wn[wn.max_row][0].font = Font(bold=True)
         wn.append([caption(f, kind, d)])
         wn.append([])
-    for line in DEFINITIONS.strip().splitlines():
+    for line in defs.strip().splitlines():
         wn.append([line])
     for row in wn.iter_rows():
         row[0].alignment = Alignment(wrap_text=True, vertical="top")
@@ -1131,7 +1215,9 @@ def write_xlsx(path, table, tables):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--output", default=str(summarize.DATA_ROOT / "output" / "bodyfitted_vs_nitsche"))
+    # The current run (2026-12 rerun on main's solver); the 2026-10 run is
+    # output/bodyfitted_vs_nitsche (archived).
+    ap.add_argument("--output", default=str(summarize.DATA_ROOT / "output" / "bodyfitted_vs_nitsche_main"))
     ap.add_argument("--batch", default=str(summarize.DATA_ROOT / "output" / "agentic_batch50_opus"))
     ap.add_argument("--recomputed", default=str(HERE / "summary" / "tables" / "recomputed_metrics.json"))
     ap.add_argument("--collected", default=str(HERE / "summary" / "tables" / "collected.json"),
@@ -1143,19 +1229,22 @@ def main():
     rec = json.loads(Path(args.recomputed).read_text())
     if out.is_dir():
         table = collect(out, rec["entries"], Path(args.batch))
-        coll.write_text(json.dumps({"source": f"tables.collect({out})", "rows": table}, indent=1) + "\n")
+        run = run_facts(out)
+        coll.write_text(json.dumps({"source": f"tables.collect({out})", "run": run, "rows": table}, indent=1) + "\n")
     else:
         print(f"{out} not found (archived): rendering from {coll}")
-        table = json.loads(coll.read_text())["rows"]
+        stored = json.loads(coll.read_text())
+        table, run = stored["rows"], stored.get("run")
     check_names(table)
     verification = (f"Recomputed vs stored (`comparison.json`): {rec['n_bitwise_equal']} of {rec['n_entries']} "
                     f"compared entries bit-for-bit equal in every checked metric (relative L² with and without "
                     f"rigid removal, rigid share, compliance, outside-octree fraction, Cauchy and von Mises "
                     f"relative L², s₉₅, s₉₉); maximum relative difference {rec['max_rel_diff']:.1e}.")
     tables = [(kind, d, table, make()) for d in DEPTHS for kind, make, _ in TABLES]
-    write_md(dest / "tables.md", tables, verification)
+    defs = definitions(table, run)
+    write_md(dest / "tables.md", tables, verification, defs)
     write_tex(dest, tables)
-    write_xlsx(dest / "tables.xlsx", table, tables)
+    write_xlsx(dest / "tables.xlsx", table, tables, defs)
     print(f"{len(table)} sessions -> {dest}/tables.{{md,tex,xlsx}}, tables_preview.tex, tex/")
 
 

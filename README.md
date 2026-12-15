@@ -784,7 +784,7 @@ zstd -dc output/archives/<name>.tar.zst | tar -x -C output    # -> output/<name>
 | `agentic_batch50_deepseek_max.tar.zst` | DeepSeek-V4.1-Flash-1017 50-object batch under Codex, max effort | `_deepseek_max` category pages, `agentic_results_compare_open`; `model_eval` |
 | `agentic_batch50_kimi.tar.zst` | Kimi-K3.1-Pro 50-object batch under Codex, medium effort | `_kimi` category pages, `agentic_results_compare_open`; `model_eval` |
 | `showcase.tar.zst` | geometry realizations, material and BC sweeps (`realizations/`, `material_sweep/`, `bc_sweep/`) | `illustrations/build.sh showcase` |
-| `bodyfitted_vs_nitsche.tar.zst` | per-object Nitsche and body-fitted P1 solves, `_summary/` | re-evaluating or re-summarizing that experiment |
+| `bodyfitted_vs_nitsche.tar.zst` | the 2026-10 run: per-object Nitsche and body-fitted P1 solves, `_summary/` | comparing against that run (the current run, `output/bodyfitted_vs_nitsche_main`, is not yet archived) |
 | `geometry_cleanup.tar.zst` | per-object clean-up runs, logs, contact sheets | re-rendering row c of `shapeoptmerged` (`SOM_CU_RENDER=1`) |
 
 </details>
@@ -898,8 +898,9 @@ open-weight).
 [`experiments/bodyfitted_vs_nitsche/`](experiments/bodyfitted_vs_nitsche/README.md) solves
 each Opus session with the diffused-Nitsche solver and with body-fitted P1 tetrahedra
 (TetGen), at octree depths 7 and 8 (`run_batch.py`, then `summarize.py`). The summary
-and the SI tables are kept in `summary/` and `summary/tables/`; the raw outputs are
-`bodyfitted_vs_nitsche.tar.zst`.
+and the SI tables are kept in `summary/` and `summary/tables/`, from the 2026-12 rerun whose
+raw outputs are `output/bodyfitted_vs_nitsche_main` (not yet archived);
+`bodyfitted_vs_nitsche.tar.zst` holds the 2026-10 run.
 
 </details>
 

@@ -115,7 +115,8 @@ experiments/              research studies behind the paper, not production (eac
                           grading.json, scripts/, results/ (prompts, ratings, tables, agreement.md,
                           drift.md); records/paper/ keeps the paper's Haiku/Sonnet/Opus grading
   bodyfitted_vs_nitsche/  TetGen body-fitted P1 vs each Opus session's diffused-Nitsche solve;
-                          summary/ (summary.{md,csv,xlsx,json}) and summary/tables/ (SI tables, .tex, AUDIT.md)
+                          summary/ (summary.{md,csv,xlsx,json}) and summary/tables/ (SI tables, .tex, AUDIT.md),
+                          from the 2026-12 rerun on main's solver in output/bodyfitted_vs_nitsche_main (not yet archived)
   geometry_cleanup/       short volume-as-is shape optimization of the 50 Opus bodies (defect clean-up)
 illustrations/            paper figures: one subfolder per figure + build.sh; read illustrations/AGENTS.md first.
                           Besides the method figures (octree, bczip, nitscheconv, shapeopt, …):
@@ -131,7 +132,8 @@ is packed in `output/archives/<name>.tar.zst`, with `<name>/` as its top-level
 directory, and the archives are released on Zenodo:
 <https://zenodo.org/records/23511564>. They are `agentic_batch50` (Sonnet), `agentic_batch50_haiku`,
 `agentic_batch50_opus`, the open-weight batches `agentic_batch50_deepseek`,
-`agentic_batch50_deepseek_max` and `agentic_batch50_kimi`, `bodyfitted_vs_nitsche`,
+`agentic_batch50_deepseek_max` and `agentic_batch50_kimi`, `bodyfitted_vs_nitsche`
+(the 2026-10 run; the current one, `output/bodyfitted_vs_nitsche_main`, is not yet archived),
 `geometry_cleanup` and `showcase`.
 Scripts and figure builds that read one of these folders (`model_eval`,
 `bodyfitted_vs_nitsche`, `geometry_cleanup`, and `illustrations/build.sh` targets such as

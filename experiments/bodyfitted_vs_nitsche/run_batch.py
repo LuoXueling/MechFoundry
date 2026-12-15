@@ -47,8 +47,6 @@ SUMMARIZE = Path(__file__).resolve().parent / "summarize.py"
 DEFAULT_PY = "/home/xl2254/anaconda3/envs/mechfoundry-warp117/bin/python"
 SUMMARY_PY = "/home/xl2254/anaconda3/bin/python"  # has openpyxl
 CPU_WORKER = Path(__file__).resolve().parent / "cpu_p1_worker.py"
-# numpy, scipy, pyamg and pypardiso (MKL PARDISO); a throwaway venv under output/
-CPU_PY = "/home/xl2254/implicit_optimize/output/bodyfitted_vs_nitsche/_cpu_env/bin/python"
 
 
 def _main_checkout(root: Path) -> Path:
@@ -65,6 +63,19 @@ def _main_checkout(root: Path) -> Path:
 
 
 DATA_ROOT = _main_checkout(REPO)
+# The current results root: the 2026-12 rerun on MechFoundry main's solver, which
+# summary/ is built from.  output/bodyfitted_vs_nitsche is the 2026-10 run
+# (archived as output/archives/bodyfitted_vs_nitsche.tar.zst), kept as
+# compare_runs.py's reference and as the lean path's validation root.
+RESULTS_ROOT = DATA_ROOT / "output" / "bodyfitted_vs_nitsche_main"
+OCTOBER_ROOT = DATA_ROOT / "output" / "bodyfitted_vs_nitsche"
+# numpy, scipy, pyamg and pypardiso (MKL PARDISO); a throwaway venv under output/
+# (README "Reproduce").  It runs the CPU queue and, through BODYFITTED_CPU_PY, the
+# GPU jobs' direct (PARDISO) rungs.  A _cpu_env under the current root wins; the
+# 2026-12 rerun used the 2026-10 run's, which still works.
+CPU_PY = str(next((r / "_cpu_env" / "bin" / "python" for r in (RESULTS_ROOT, OCTOBER_ROOT)
+                   if (r / "_cpu_env" / "bin" / "python").is_file()),
+                  OCTOBER_ROOT / "_cpu_env" / "bin" / "python"))
 
 
 def object_name(run_name):
@@ -97,6 +108,36 @@ FOREIGN_MEM_MIB, FOREIGN_UTIL = 2048.0, 10.0  # scheduling rule since the fresh 
 # tree uses under HANG_CPU of one core and its GPU stays under HANG_GPU % is
 # killed and retried once.  Long PARDISO/CPU solves burn CPU, GPU rungs use the GPU.
 HANG_SECONDS, HANG_CPU, HANG_GPU = 1200.0, 0.02, 5.0
+# Shared GPUs (--gpu-idle-minutes GPU=MIN, since 2026-12-14): a job starts on such
+# a GPU only after it has had no foreign process and at most IDLE_UTIL %
+# utilization (read while no job of ours runs there) for MIN continuous minutes,
+# watched by the sampler every --sample seconds from the driver's start (the
+# history before it is unknown, so the clock starts then).  Our own processes
+# (descendants of this driver) never reset the clock.  Scheduling only.
+IDLE_UTIL = 5.0
+
+
+def _is_ours(pid, root=os.getpid()):
+    """Whether ``pid`` descends from this driver (its /proc parent chain)."""
+    seen = 0
+    while pid > 1 and seen < 64:
+        if pid == root:
+            return True
+        try:
+            pid = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+        except Exception:  # noqa: BLE001
+            return False
+        seen += 1
+    return False
+
+
+def parse_idle(items):
+    """``["1=30"]`` -> ``{1: 1800.0}`` (seconds)."""
+    out = {}
+    for item in items or []:
+        gpu, _, minutes = str(item).partition("=")
+        out[int(gpu)] = 60.0 * float(minutes)
+    return out
 
 
 def _tree(pid):
@@ -171,6 +212,9 @@ class Batch:
         self.cpu_claimed = set()
         self.cpu_busy = 0
         self.cpu_big = 0
+        # shared GPUs: the required foreign-free time and when foreign use was last seen
+        self.idle_need = parse_idle(args.gpu_idle_minutes)
+        self.foreign_seen = {g: time.time() for g in self.idle_need}
 
     @staticmethod
     def claim_key(job):
@@ -261,18 +305,63 @@ class Batch:
         with open(self.out / "_batch" / "vram.csv", "a") as f:
             while not self.stop:
                 try:
-                    for gpu, pid, mib in compute_apps():
+                    # A job's sample is the sum over its processes (the
+                    # orchestrator holds its own context while a rung solves).
+                    totals = {}
+                    apps = compute_apps()
+                    self.watch_idle(apps)
+                    for gpu, pid, mib in apps:
                         f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')},{gpu},{pid},{mib}\n")
                         with self.lock:
                             job = self.active.get(gpu)
                             if job and pid in job["pids"]:
+                                totals[gpu] = totals.get(gpu, 0.0) + mib
+                    with self.lock:
+                        for gpu, mib in totals.items():
+                            job = self.active.get(gpu)
+                            if job:
                                 job["peak"] = max(job["peak"], mib)
                     f.flush()
                 except Exception as exc:  # noqa: BLE001
                     f.write(f"# sampler error {exc}\n")
                 time.sleep(self.args.sample)
 
-    def wait_free(self, gpu):
+    def watch_idle(self, apps):
+        """Reset a shared GPU's idle clock on any foreign process on it, or on
+        utilization above IDLE_UTIL while no job of ours runs there."""
+        now = time.time()
+        for gpu in self.idle_need:
+            foreign = [a for a in apps if a[0] == gpu and not _is_ours(a[1])]
+            with self.lock:
+                ours = gpu in self.active
+            busy_util = (not ours) and not foreign and gpu_utilization(gpu) > IDLE_UTIL
+            if foreign or busy_util:
+                with self.lock:
+                    self.foreign_seen[gpu] = now
+
+    def wait_idle(self, gpu, deadline, pending=None):
+        """For a shared GPU (--gpu-idle-minutes): wait until it has been free of
+        foreign use for the required time.  ``pending``: the queue the caller
+        takes from; the wait ends (False) once the other GPUs have emptied it."""
+        need = self.idle_need.get(gpu)
+        if not need:
+            return True
+        logged = 0.0
+        while time.time() < deadline:
+            if pending is not None and not pending:
+                return False
+            with self.lock:
+                quiet = time.time() - self.foreign_seen[gpu]
+            if quiet >= need and not [a for a in compute_apps() if a[0] == gpu and not _is_ours(a[1])]:
+                self.log(f"GPU {gpu}: no foreign use for {quiet / 60:.0f} min (needs {need / 60:.0f}); proceeding")
+                return True
+            if time.time() - logged > 600:
+                self.log(f"GPU {gpu}: shared, foreign-free for {quiet / 60:.1f} of {need / 60:.0f} min; waiting")
+                logged = time.time()
+            time.sleep(30)
+        return False
+
+    def wait_free(self, gpu, pending=None):
         """A GPU is busy only if the processes on it (none of them a job of
         ours: one job per GPU) hold more than FOREIGN_MEM_MIB together, or the
         GPU stays above FOREIGN_UTIL % utilization over a 30 s window.  Light,
@@ -280,6 +369,9 @@ class Batch:
         pvbatch renders -- do not block; a real solve or generation in the UI
         does.  Our job then still has the GPU's memory less at most 2 GB."""
         deadline = time.time() + self.args.max_wait
+        if gpu in self.idle_need:
+            # a shared GPU: no light-foreign exception, the idle clock decides
+            return self.wait_idle(gpu, deadline, pending)
         while time.time() < deadline:
             busy = [a for a in compute_apps() if a[0] == gpu]
             if not busy:
@@ -301,9 +393,11 @@ class Batch:
         out_dir = self.out / name
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = ["timeout", "--kill-after=60", str(self.args.timeout), self.args.python, str(SCRIPT),
-               "--session", info["session"], "--output", str(out_dir), "--phase", phase, *extra, *self.args.extra]
+               "--session", info["session"], "--output", str(out_dir), "--phase", phase, *extra,
+               *(["--cpu-p1-min-nodes", str(self.args.cpu_p1_min_nodes)] if self.args.cpu_p1_min_nodes else []),
+               *self.args.extra]
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), XLA_PYTHON_CLIENT_PREALLOCATE="false",
-                   PYTHONUNBUFFERED="1", PYTHONHASHSEED="0")
+                   PYTHONUNBUFFERED="1", PYTHONHASHSEED="0", BODYFITTED_CPU_PY=self.args.cpu_python)
         # No XLA_PYTHON_CLIENT_ALLOCATOR=platform on retries: with it, every
         # retry (sofa, lighthouse, dental-crown) died within 15 s in the warm-up
         # (cusparseCreate cannot initialise its CUDA context, amgx_exception).
@@ -318,10 +412,13 @@ class Batch:
             hang, idle_since, last_cpu, last_check = False, None, None, time.time()
             while proc.poll() is None:
                 try:
-                    kids = subprocess.run(["pgrep", "-P", str(proc.pid)], capture_output=True, text=True,
-                                          timeout=30).stdout.split()
+                    # The whole process tree: the solver rungs run as
+                    # grandchildren (timeout -> orchestrator -> timeout -> rung);
+                    # until 2026-12 only the orchestrator was sampled, so the
+                    # baseline's job peaks miss the rungs' memory.
+                    tree = _tree(proc.pid)
                     with self.lock:
-                        self.active[gpu]["pids"].update(int(k) for k in kids)
+                        self.active[gpu]["pids"].update(tree)
                 except Exception:  # noqa: BLE001
                     pass
                 time.sleep(5)
@@ -358,11 +455,18 @@ class Batch:
 
     def worker(self, gpu, phase):
         while True:
+            # A shared GPU waits for its idle clock before it takes an object, so
+            # it never holds one for hours while another GPU could run it.
+            if gpu in self.idle_need and not self.wait_free(gpu, self.queue):
+                if not self.queue:
+                    return
+                self.log(f"GPU {gpu}: not idle within {self.args.max_wait} s; leaving its objects to the other GPUs")
+                return
             with self.lock:
                 if not self.queue:
                     return
                 name, info = self.queue.pop(0)
-            if not self.wait_free(gpu):
+            if gpu not in self.idle_need and not self.wait_free(gpu):
                 self.record({"object": name, "phase": phase, "gpu": gpu,
                              "error": f"GPU {gpu} never became free within {self.args.max_wait} s"})
                 continue
@@ -403,11 +507,13 @@ class Batch:
 
         def worker(gpu):
             while True:
+                if gpu in self.idle_need and not self.wait_free(gpu, queue):
+                    return  # shared GPU: waited first (see worker); queue empty or timed out
                 with lock:
                     if not queue:
                         return
                     name, tag = queue.pop(0)
-                if not self.wait_free(gpu):
+                if gpu not in self.idle_need and not self.wait_free(gpu):
                     continue
                 record = self.out / name / "cpu_jobs" / f"{tag}.lean.json"
                 rec = self.run_one(gpu, name, found[name], "attempt",
@@ -468,6 +574,9 @@ def run_info(args):
                              "and retried once, recorded as hang (scheduling only)",
             "gpu_busy_rule": f"foreign processes block a GPU only above {FOREIGN_MEM_MIB:.0f} MiB together or "
                              f"{FOREIGN_UTIL:.0f} % utilization over 30 s (scheduling only)",
+            "gpu_idle_rule": {str(g): f"a job starts only after {m / 60:.0f} min without foreign processes or "
+                                      f"> {IDLE_UTIL:.0f} % utilization (scheduling only)"
+                              for g, m in parse_idle(args.gpu_idle_minutes).items()},
             "gpus": subprocess.run(["nvidia-smi", "--query-gpu=index,name,driver_version", "--format=csv,noheader"],
                                    capture_output=True, text=True, timeout=60).stdout.strip().splitlines()}
 
@@ -476,7 +585,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("objects", nargs="*", help="object names (default: every session of the batch)")
     ap.add_argument("--batch", default=str(DATA_ROOT / "output" / "agentic_batch50_opus"))
-    ap.add_argument("--output", default=str(DATA_ROOT / "output" / "bodyfitted_vs_nitsche"))
+    ap.add_argument("--output", default=str(RESULTS_ROOT))
     ap.add_argument("--gpus", type=int, nargs="+", default=[0, 1])
     ap.add_argument("--python", default=DEFAULT_PY)
     ap.add_argument("--timeout", type=int, default=6 * 3600,
@@ -493,6 +602,13 @@ def main():
     ap.add_argument("--cpu-threads", type=int, default=24, help="MKL/OpenMP threads per CPU job")
     ap.add_argument("--cpu-timeout", type=int, default=6 * 3600, help="seconds per CPU job")
     ap.add_argument("--cpu-python", default=CPU_PY if Path(CPU_PY).is_file() else DEFAULT_PY)
+    ap.add_argument("--gpu-idle-minutes", nargs="*", default=[], metavar="GPU=MIN",
+                    help="shared GPUs: start a job on GPU only after MIN minutes without any foreign process "
+                         "(or utilization above 5 %% while none of our jobs runs there), e.g. 1=30; "
+                         "our own jobs do not reset the clock; scheduling only")
+    ap.add_argument("--cpu-p1-min-nodes", type=int, default=None,
+                    help="P1 meshes with this many nodes or more go straight to the CPU queue "
+                         "(default: compare_bodyfitted_nitsche.py's --cpu-p1-min-nodes)")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[],
                     help="further arguments for compare_bodyfitted_nitsche.py")
     args = ap.parse_args()
