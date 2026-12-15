@@ -315,8 +315,14 @@ def fallback_counts(rows):
         for d, D in (r.get("_depths") or {}).items():
             nit = D.get("nitsche") or {}
             if nit.get("rung"):  # the ladder's records: count the accepted rung
-                if nit.get("ok") and nit["rung"] != "jaxamg":
+                # the first rung that ran ("gmg" on main since 2026-12, "jaxamg" in the
+                # baseline run), so both roots summarize
+                first = next((a.get("rung") for a in nit.get("attempts") or [] if not a.get("skipped")), None)
+                if nit.get("ok") and nit["rung"] != first:
                     key = f"Nitsche: accepted on rung {nit['rung']}"
+                    c[key] = c.get(key, 0) + 1
+                if nit.get("ok") and nit.get("backend") == "gmg->jaxamg":
+                    key = "Nitsche: accepted GMG rung that handed linear solves to JAX-AMG (GMG's fallback)"
                     c[key] = c.get(key, 0) + 1
                 for m, res in (D.get("modes") or {}).items():
                     s = res.get("solve") or {}
@@ -452,7 +458,9 @@ def reason_class(err):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--output", default=str(DATA_ROOT / "output" / "bodyfitted_vs_nitsche"))
+    # The current run: the 2026-12 rerun on MechFoundry main's solver.  The
+    # 2026-10 run (output/bodyfitted_vs_nitsche, archived) needs --output.
+    ap.add_argument("--output", default=str(DATA_ROOT / "output" / "bodyfitted_vs_nitsche_main"))
     args = ap.parse_args()
     out = Path(args.output)
     rows = load_rows(out)
@@ -544,8 +552,10 @@ def main():
                     md.append(f"| {r['object']} d{d} {m} | {s.get('solver')} | {s.get('method')} | "
                               f"{(s.get('reason') or '')[:120]} | {s.get('final_relative_residual')} | {ud} |")
     md.append("\n### Nitsche entries off the first attempt (backend per attempt)\n\n"
-              "Operator-skill order for a stalled JAX-AMG solve: pyamgx, then beta_max_over_e 500 (uniform "
-              "material only), then the direct solve; never unit-diagonal scaling.\n\n"
+              "The ladder (README, NITSCHE_LADDER): on main GMG first (\"gmg->jaxamg\" when GMG handed "
+              "solves to its JAX-AMG fallback), the float64 tangent on GMG's own evidence, JAX-AMG, pyamgx, "
+              "beta_max_over_e 500 (uniform material only), unit-diagonal scaling on JAX-AMG, then the direct "
+              "solve.\n\n"
               "| entry | final backend | attempts (index: backend, load steps, result) |\n|---|---|---|")
     for r in rows:
         for d, D in (r.get("_depths") or {}).items():
@@ -560,7 +570,7 @@ def main():
             tried = [dict(a, tried_in_skill_order=True)
                      for a in ((nit.get("skill_chain") or {}).get("attempts") or [])]
             tried += [dict(a) for a in ((nit.get("unit_diagonal_round") or {}).get("attempts") or [])]
-            if len(att) <= 1 and not tried and (att[:1] or [{}])[0].get("backend") in (None, "jaxamg"):
+            if len(att) <= 1 and not tried and (att[:1] or [{}])[0].get("backend") in (None, "jaxamg", "gmg"):
                 continue
             desc = "; ".join(
                 f"{a.get('rung') or a.get('index', '?')}: {a.get('backend') or '-'}"

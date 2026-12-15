@@ -13,7 +13,7 @@ This repository is released for the paper *MechFoundry: An agentic loop that pos
 
 ## News
 
-- **2026-12 ([#4](https://github.com/LuoXueling/MechFoundry/pull/4)):** Forward solves are about 9× faster and preparation about 3.6× faster on a subset of the paper's benchmark, and the shape and topology optimizations of the paper's figures run about 2.5× faster, with unchanged accuracy.
+- **2026-12 ([#4](https://github.com/LuoXueling/MechFoundry/pull/4)):** Forward solves are about 9× faster and preparation about 3.6× faster on a subset of the paper's benchmark, and the shape and topology optimizations of the paper's figures run about 2.5× faster, with unchanged accuracy. The latest results, including the body-fitted vs. diffused-Nitsche comparison rerun on this solver ([#7](https://github.com/LuoXueling/MechFoundry/pull/7)), are in [`tables_preview.pdf`](experiments/bodyfitted_vs_nitsche/summary/tables/tables_preview.pdf) and on the [project page](https://xuelingluo.com/mechfoundry).
 
 ## Installation
 
@@ -784,7 +784,7 @@ zstd -dc output/archives/<name>.tar.zst | tar -x -C output    # -> output/<name>
 | `agentic_batch50_deepseek_max.tar.zst` | DeepSeek-V4.1-Flash-1017 50-object batch under Codex, max effort | `_deepseek_max` category pages, `agentic_results_compare_open`; `model_eval` |
 | `agentic_batch50_kimi.tar.zst` | Kimi-K3.1-Pro 50-object batch under Codex, medium effort | `_kimi` category pages, `agentic_results_compare_open`; `model_eval` |
 | `showcase.tar.zst` | geometry realizations, material and BC sweeps (`realizations/`, `material_sweep/`, `bc_sweep/`) | `illustrations/build.sh showcase` |
-| `bodyfitted_vs_nitsche.tar.zst` | per-object Nitsche and body-fitted P1 solves, `_summary/` | re-evaluating or re-summarizing that experiment |
+| `bodyfitted_vs_nitsche.tar.zst` | a stale version (per-object Nitsche and body-fitted P1 solves, `_summary/`) that does not reflect the latest capability; see `experiments/bodyfitted_vs_nitsche/summary/tables/tables_preview.pdf` for the update | comparing against that run |
 | `geometry_cleanup.tar.zst` | per-object clean-up runs, logs, contact sheets | re-rendering row c of `shapeoptmerged` (`SOM_CU_RENDER=1`) |
 
 </details>
@@ -898,8 +898,11 @@ open-weight).
 [`experiments/bodyfitted_vs_nitsche/`](experiments/bodyfitted_vs_nitsche/README.md) solves
 each Opus session with the diffused-Nitsche solver and with body-fitted P1 tetrahedra
 (TetGen), at octree depths 7 and 8 (`run_batch.py`, then `summarize.py`). The summary
-and the SI tables are kept in `summary/` and `summary/tables/`; the raw outputs are
-`bodyfitted_vs_nitsche.tar.zst`.
+and the SI tables are kept in `summary/` and `summary/tables/`. The uploaded
+`bodyfitted_vs_nitsche.tar.zst` is a stale version that does not reflect the latest
+capability; see
+[`summary/tables/tables_preview.pdf`](experiments/bodyfitted_vs_nitsche/summary/tables/tables_preview.pdf)
+for the update.
 
 </details>
 

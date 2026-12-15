@@ -6,7 +6,8 @@ adding the H1 errors, and check the stored metrics against the recomputation.
       python experiments/bodyfitted_vs_nitsche/recompute_metrics.py [--objects a b ...]
 
 Env mechfoundry-warp117, one idle GPU.  For each session folder under
-``--output`` (default output/bodyfitted_vs_nitsche) with a ``comparison.json``,
+``--output`` (default output/bodyfitted_vs_nitsche_main, the 2026-12 rerun; the
+2026-10 run is output/bodyfitted_vs_nitsche) with a ``comparison.json``,
 every entry that comparison.json compared is evaluated again by the production
 ``compare_bodyfitted_nitsche.evaluate_p1`` on the stored files only: the P1
 solution ``p1_solution_d<D>_<mode>.npz`` and the last Nitsche VTU of the depth's
@@ -85,7 +86,7 @@ def check_rigid_gradient():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--output", default=str(cbn.DATA_ROOT / "output" / "bodyfitted_vs_nitsche"))
+    ap.add_argument("--output", default=str(cbn.DATA_ROOT / "output" / "bodyfitted_vs_nitsche_main"))
     ap.add_argument("--dest", default=str(HERE / "summary" / "tables" / "recomputed_metrics.json"))
     ap.add_argument("--objects", nargs="*")
     ap.add_argument("--redo", action="store_true")

@@ -1,3 +1,7 @@
+> **Scope (2026-12-15).** This audit applies to the tables of the 2026-10 run (archived:
+> `output/archives/bodyfitted_vs_nitsche.tar.zst`). The tables now in this folder come from the 2026-12
+> rerun on MechFoundry main's solver (`output/bodyfitted_vs_nitsche_main`) and were not re-audited.
+
 > Independent re-extraction of every printed number from the archived raw outputs (`output/archives/bodyfitted_vs_nitsche.tar.zst`), 2026-10-17; the auditor's scripts and raw json are not in the repository.
 
 # Audit of the SI body-fitted vs Nitsche tables (tab_si_bf_{dofs,accuracy,cost}_d{7,8}.tex)
