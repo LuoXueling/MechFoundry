@@ -647,6 +647,27 @@ def parity_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, fine_level:
     return _coalesce(rows, cols, ws, coarse.n_nodes)
 
 
+def _galerkin_pattern_keys(keys: torch.Tensor, n_fine: int, P: BsrMatrix, n_coarse: int) -> torch.Tensor:
+    """Coarse keys ``I * n_coarse + J`` of Pᵀ X P for the fine blocks ``keys``
+    (``i * n_fine + j``): every pair of a column of P's row i and one of its
+    row j.  Sorted and unique."""
+    pr, pc, _ = bsr_to_torch(P)
+    deg = torch.bincount(pr, minlength=n_fine)
+    off = torch.cumsum(deg, 0) - deg
+    i, j = keys // n_fine, keys % n_fine
+    di, dj = deg[i], deg[j]
+    cnt = di * dj
+    total = int(cnt.sum())
+    if total == 0:
+        return torch.empty(0, dtype=torch.int64, device=keys.device)
+    e = torch.repeat_interleave(torch.arange(keys.numel(), device=keys.device), cnt)
+    local = torch.arange(total, device=keys.device) - torch.repeat_interleave(torch.cumsum(cnt, 0) - cnt, cnt)
+    a, b = local // dj[e], local % dj[e]
+    I = pc[off[i[e]] + a]
+    J = pc[off[j[e]] + b]
+    return torch.unique(I * n_coarse + J)
+
+
 def coarse_pattern(cut: OctreeCut):
     """Block pattern ``(rows, cols)`` of the condensed stiffness on ``cut``.
 
@@ -994,6 +1015,8 @@ class _Level:
         self.cheb = None
         self.minv = None
         self.ritz = None  # top Ritz vector of D⁻¹A (Lanczos warm start)
+        self.base_keys = None  # sorted keys of coarse_pattern(cut)
+        self.galerkin_extra = 0  # blocks beyond it (Galerkin images of contact couplings)
         # work vectors
         self.b = self.x = self.r = self.d = None
 
@@ -1245,14 +1268,31 @@ class GMGHierarchy:
         So the coarse pattern is predicted from the coarse cut instead: the
         node pairs of each coarse element, expanded through the coarse
         hanging constraints, plus the diagonal.  This is exact for any
-        element-local bilinear form (elasticity, Nitsche terms).
+        element-local bilinear form (elasticity, Nitsche terms).  Blocks of
+        the fine matrix outside that pattern (e.g. contact Hessians Eᵀ H E
+        whose pair couples vertices of two leaves) add their Galerkin image
+        Pᵀ X P to the coarse pattern, level by level (``_extra_keys``,
+        ``_galerkin_pattern_keys``); without it the masked product drops
+        those entries and the coarse matrix is not Pᵀ A P (not even positive
+        semi-definite in general).
         """
         scalar, vec, mat, tdt = _types(self._precision)
         dev = self.device
         for i in range(len(self.levels) - 1):
             f, c = self.levels[i], self.levels[i + 1]
+            extra = self._extra_keys(f)
             f.AP = bsr_mm(f.A, f.P)
             rows, cols = coarse_pattern(c.cut)
+            c.base_keys = rows * c.n + cols
+            c.galerkin_extra = 0
+            if extra.numel():
+                # Fine blocks outside the element pattern (e.g. contact
+                # couplings across leaves): their Galerkin image R E P, else
+                # the masked product drops it.
+                ck = _galerkin_pattern_keys(extra, f.n, f.P, c.n)
+                keys = torch.unique(torch.cat([c.base_keys, ck]))
+                c.galerkin_extra = int(keys.numel() - c.base_keys.numel())
+                rows, cols = keys // c.n, keys % c.n
             c.A = bsr_from_torch(c.n, c.n, rows, cols, None, mat, dev)
             rows, cols, _ = bsr_to_torch(c.A)
             key = rows * c.n + cols
@@ -1264,6 +1304,29 @@ class GMGHierarchy:
                 raise RuntimeError("coarse pattern is not structurally symmetric")
             c.diag_idx = wp.from_torch(diag.to(torch.int32).contiguous(), dtype=wp.int32)
             c.tpos = wp.from_torch(tpos.to(torch.int32).contiguous(), dtype=wp.int32)
+
+    @staticmethod
+    def _extra_keys(lev: _Level) -> torch.Tensor:
+        """Keys ``row * n + col`` of ``lev.A``'s blocks outside the element
+        pattern of its cut (``coarse_pattern``): none for an element-local
+        form; contact couplings across leaves on the fine level and their
+        Galerkin images on coarser ones."""
+        base = getattr(lev, "base_keys", None)
+        if base is None:
+            r, c = coarse_pattern(lev.cut)
+            base = lev.base_keys = r * lev.n + c
+        rows, cols, _ = bsr_to_torch(lev.A)
+        keys = rows * lev.n + cols
+        if base.numel() == 0:
+            return keys
+        pos = torch.searchsorted(base, keys).clamp(max=base.numel() - 1)
+        ex = keys[base[pos] != keys]
+        # Blocks of a node with no free component (hanging slaves, fixed
+        # nodes) are zero in the projected matrix: only free pairs count.
+        live = lev.free.reshape(lev.n, -1).any(dim=1).to(ex.device)
+        ex = ex[live[ex // lev.n] & live[ex % lev.n]]
+        # both orientations: a coarse pattern must be structurally symmetric
+        return torch.unique(torch.cat([ex, (ex % lev.n) * lev.n + ex // lev.n])) if ex.numel() else ex
 
     def _setup_smoother(self, lev: _Level):
         scalar, vec, mat, tdt = _types(self._precision)

@@ -217,6 +217,57 @@ def test_rap_equals_dense_reference(cuts, name, skip, coarsening):
         assert torch.equal(Ac[fixed], torch.eye(Ac.shape[0], dtype=torch.float64)[fixed])
 
 
+@pytest.mark.parametrize("name", ["uniform_d4", "face_d5", "corner_d6"])
+@pytest.mark.parametrize("coarsening", ["clamp", "family"])
+def test_rap_exact_with_couplings_across_elements(cuts, name, coarsening):
+    """Blocks outside the element pattern (as a contact Hessian Eᵀ H E
+    coupling vertices of two leaves adds to K) reach every coarse level:
+    A_c = Pᵀ A P exactly, and the V-cycle stays SPD.  Before, the coarse
+    pattern was the element pattern only and the masked product dropped
+    their Galerkin images (A_c off, even indefinite)."""
+    from core.gmg import bsr_from_torch, bsr_to_torch
+
+    s = box_system(cuts[name], device=DEV, fixed_face="x1")
+    K = s["K"]
+    n = K.nrow
+    rows, cols, vals = bsr_to_torch(K)
+    free_node = s["free"].all(dim=1)
+    idx = torch.nonzero(free_node).squeeze(1)
+    g = torch.Generator().manual_seed(7)
+    a = idx[torch.randint(len(idx), (40,), generator=g)]
+    b = idx[torch.randint(len(idx), (40,), generator=g)]
+    keep = a != b
+    a, b = a[keep], b[keep]
+    stiff = 10.0 * vals.abs().max()
+    nrm = torch.nn.functional.normalize(torch.randn(len(a), 3, generator=g, dtype=torch.float64), dim=1)
+    S = stiff * nrm[:, :, None] * nrm[:, None, :]  # PSD springs between far nodes
+    er = torch.cat([rows, a, b, a, b])
+    ec = torch.cat([cols, a, b, b, a])
+    ev = torch.cat([vals, S, S, -S, -S])
+    K2 = bsr_from_torch(n, n, er, ec, ev, K.values.dtype, DEV)
+    base = set((rows * n + cols).tolist())
+    assert any(int(x) not in base for x in (a * n + b)), "no coupling outside the element pattern"
+    h = _hierarchy(dict(s, K=K2), coarsening=coarsening)
+    extra = 0
+    for i in range(len(h.levels) - 1):
+        f, c = h.levels[i], h.levels[i + 1]
+        A, P = _bsr_dense(f.A), _bsr_dense(f.P)
+        ref = P.T @ A @ P + torch.diag((~c.free).reshape(-1).to(torch.float64))
+        err = (_bsr_dense(c.A) - ref).abs().max().item() / ref.abs().max().item()
+        assert err < 1e-13, (name, i, err)
+        extra += c.galerkin_extra
+    assert extra > 0
+    gen = torch.Generator().manual_seed(3)
+    free = s["free"].to(torch.float64)
+    for _ in range(3):
+        u = torch.randn(n, 3, generator=gen, dtype=torch.float64) * free
+        v = torch.randn(n, 3, generator=gen, dtype=torch.float64) * free
+        Vu = _apply_v(h, wp.from_torch(u.contiguous(), dtype=wp.vec3d))
+        Vv = _apply_v(h, wp.from_torch(v.contiguous(), dtype=wp.vec3d))
+        assert (u * Vu).sum().item() > 0
+        assert abs((Vu * v).sum().item() - (u * Vv).sum().item()) < 1e-10 * (Vu.norm() * v.norm()).item()
+
+
 @pytest.mark.parametrize("name", ["uniform_d4", "face_d5", "edge_d5", "corner_weak_d6"])
 @pytest.mark.parametrize("coarsening", ["clamp", "family"])
 def test_galerkin_equals_rediscretization(cuts, name, coarsening):
