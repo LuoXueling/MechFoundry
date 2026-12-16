@@ -495,6 +495,54 @@ def test_lanczos_warm_start(cuts):
     assert res < 2e-8 and abs(its_warm - its_cold) <= 1
 
 
+def _with_contact_block(s, elem, k=1e3):
+    """K + k (w wᵀ ⊗ n nᵀ) on the corners of one element: a contact vertex
+    inside it pressed along n (Eᵀ H E of a vertex-plane pair), the top mode
+    of D⁻¹A (λ ≈ 8 against elasticity's few)."""
+    from core.gmg import bsr_from_torch, bsr_to_torch
+
+    K = s["K"]
+    n = K.nrow
+    rows, cols, vals = bsr_to_torch(K)
+    nodes = s["cut"].elements[elem].long()
+    free = s["free"].all(dim=1)[nodes]
+    nodes = nodes[free]
+    w = torch.full((nodes.numel(),), 1.0 / nodes.numel(), dtype=torch.float64)
+    nn = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
+    blk = k * vals.abs().max() * nn[:, None] * nn[None, :] * nodes.numel() ** 2
+    a = nodes[:, None].expand(-1, nodes.numel()).reshape(-1)
+    b = nodes[None, :].expand(nodes.numel(), -1).reshape(-1)
+    ww = (w[:, None] * w[None, :]).reshape(-1)
+    K2 = bsr_from_torch(n, n, torch.cat([rows, a]), torch.cat([cols, b]),
+                        torch.cat([vals, ww[:, None, None] * blk]), K.values.dtype, DEV)
+    return dict(s, K=K2)
+
+
+def test_lanczos_warm_start_finds_a_moved_contact_mode(cuts):
+    """A contact that moves (a body leaves one contact and lands elsewhere)
+    moves the top mode of D⁻¹A, which is localised at the contact.  A warm
+    Lanczos run started from the old Ritz vector alone explores only its
+    neighbourhood and returned the old, smaller λmax (the V-cycle then lost
+    definiteness: "V-cycle not positive definite; re-estimating λmax").  The
+    warm start now mixes the Ritz vector with a fixed random vector."""
+    s = box_system(cuts["uniform_d4"], device=DEV, fixed_face="x1")
+    ne = int(s["cut"].elements.shape[0])
+    sA = _with_contact_block(s, 0)
+    sB = _with_contact_block(s, ne - 1)
+    h = _hierarchy(sA)
+    h.update_values(sA["K"])  # a warm update on A: its Ritz vector sits on A's corners
+    h.update_values(sB["K"])  # warm, from A's Ritz vector
+    lam_warm = h.levels[0].lam
+    ref = GMGHierarchy(GMGOptions(coarse_max_dofs=200, lanczos_steps=60), device=DEV)
+    ref.setup_topology(sB["cut"], sB["free"])
+    ref.update_values(sB["K"])
+    lam_ref = ref.levels[0].lam
+    print(f"lambda_max warm {lam_warm:.3f}, converged {lam_ref:.3f}")
+    assert lam_warm * h.opts.cheb_hi_factor >= lam_ref, (lam_warm, lam_ref)
+    _, its, res = solve_gmg(sB["K"], sB["b"], h, tol=1e-8)
+    assert res < 2e-8
+
+
 def test_light_update_keeps_lambda_and_coarse_factor(cuts):
     """C5c: a light update recomputes the Galerkin operators and block inverses
     but keeps λmax and the coarse factor; on a slightly changed K, PCG still

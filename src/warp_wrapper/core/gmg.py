@@ -1380,8 +1380,9 @@ class GMGHierarchy:
 
         The first call on a level starts from a random vector and runs
         ``lanczos_steps`` steps.  Later calls (new values, same topology)
-        start from the previous top Ritz vector ``y`` (``r₀ = D y``, so the
-        first Lanczos vector is ``y``) and run ``lanczos_warm_steps`` steps.
+        start from the previous top Ritz vector mixed with a fixed random
+        vector ``y`` (``r₀ = D y``, so the first Lanczos vector is ``y``) and
+        run ``lanczos_warm_steps`` steps.
         """
         dev = self.device
         scalar, vec, mat, tdt = _types(self._precision)
@@ -1391,7 +1392,20 @@ class GMGHierarchy:
         steps = max(1, min(steps, 3 * lev.n))
         keep = o.lanczos_warm_steps > 0 and diag is not None
         if warm:
-            y = wp.from_torch(lev.ritz.to(tdt).contiguous(), dtype=vec)
+            # The previous top Ritz vector plus, at equal norm, a fixed random
+            # vector.  On a contact tangent the top mode of D⁻¹A is localised
+            # at the contact; when the contact moves, a run started from the
+            # old Ritz vector alone explores only the old contact's
+            # neighbourhood and returns the old, smaller λmax (the V-cycle
+            # then loses definiteness).  The random part reaches every mode,
+            # and a localised top mode is well separated, so a few steps find it.
+            g = torch.Generator(device="cpu").manual_seed(o.seed + 7919 + lev.level)
+            rnd = torch.randn(lev.n, 3, generator=g, dtype=torch.float64).to(self.torch_device)
+            if lev.free is not None:
+                rnd = rnd * lev.free.reshape(lev.n, 3).to(rnd)
+            rt = lev.ritz.to(torch.float64)
+            mix = rt / rt.norm().clamp_min(1e-300) + rnd / rnd.norm().clamp_min(1e-300)
+            y = wp.from_torch(mix.to(tdt).contiguous(), dtype=vec)
             r = wp.empty_like(y)
             wp.launch(_k_blockmv, dim=lev.n, inputs=[r, diag, y], device=dev)
         else:
