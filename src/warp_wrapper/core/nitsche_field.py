@@ -2613,6 +2613,18 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         accuracy (twist cube, depth 6: aligned 4.1e-3 -> 6.1e-3, rotated
         Newton failure), so it is sharp-only.
 
+        An exterior element whose QPs all have phi below ``trim_phi_threshold``
+        is left out of every Dirichlet region instead, whole: by the trimming
+        rule it holds no material (an element whose corners all lie below it
+        is removed), and its QPs carry at most that fraction of the boundary
+        measure.  Sub-cell quadrature on coarse leaves (Part 1, "Fix 3") put
+        QPs with phi in (1e-4, 1e-3) into exterior leaves next to a side face;
+        claimed whole, such a leaf was pinned to the Dirichlet value over its
+        full height, two band widths from the region, with its own stress in
+        the consistency term, and Newton stalled in those ghost nodes
+        (nitsche_comparison --run-rotated: depth 4 on every backend; depth 6
+        already before Part 1).
+
         Returns (u_bar, t_bar, psi_D, psi_N, n_face) as float32 tensors.
         """
         total = qp_phys.shape[0]
@@ -2631,6 +2643,13 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             has_inside = torch.zeros(n_elem, dtype=torch.bool, device=dev)
             has_inside[elem[active & (qp_phi >= 0.5)]] = True
             exterior_qp = active & ~has_inside[elem]
+            # Exterior elements with every QP below the trimming threshold.
+            trim_thr = float(self.params.get("trim_phi_threshold", 1e-3))
+            elem_phi_max = torch.zeros(n_elem, dtype=qp_phi.dtype, device=dev)
+            elem_phi_max.scatter_reduce_(
+                0, elem[active], qp_phi[active], reduce="amax", include_self=True
+            )
+            exterior_void = exterior_qp & (elem_phi_max < trim_thr)[elem]
 
         _torch_dtype = torch.float64 if self.use_mixed_precision else torch.float32
         u_bar = torch.zeros(total, 3, dtype=_torch_dtype, device=dev)
@@ -2654,6 +2673,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
                 # origin would otherwise claim element 0 whole.
                 claimed_elem[elem[qps[active[qps]]]] = True
                 claimed |= exterior_qp & claimed_elem[elem]
+                claimed &= ~exterior_void
                 qps = torch.where(claimed)[0]
             values, comp_list = evaluate_bc_values(value_spec, qps, qp_phys, self.dim)
             if comp_list is None:
