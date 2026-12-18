@@ -360,6 +360,76 @@ def test_depth_sweep_uniform_beam_gpu():
     assert its[8] <= 1.15 * its[5], its
 
 
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+def test_vcycle_graph_writes_no_freed_torch_memory_gpu():
+    """The captured V-cycle writes only memory its hierarchy owns.
+
+    The coarse solve is torch's cholesky_solve, which allocates column-major
+    copies of the factor and the right-hand side.  Captured into the V-cycle's
+    CUDA graph, every replay rewrote those copies at addresses torch had freed
+    after the capture: into tensors allocated there later, or, once
+    ``torch.cuda.empty_cache`` (an octree build) had returned the blocks to
+    the driver, into unmapped memory, the illegal address that killed two
+    coupled bodies stepped alternately.  Here the freed blocks are refilled
+    with sentinels between two V-cycles, then released, and a second hierarchy
+    alternates with the first; every V-cycle must stay what it was."""
+    dev = "cuda:0"
+    systems = []
+    for fixed in ("x0", "x1"):
+        cut = box_cut(depth=5, device=dev)
+        s = box_system(cut, device=dev, fixed_face=fixed)
+        h = GMGHierarchy(GMGOptions(coarse_max_dofs=1500), device=dev)
+        h.setup_topology(cut, s["free"])
+        h.update_values(s["K"])
+        systems.append((s, h))
+    s, h = systems[0]
+    nc = 3 * h.levels[-1].n
+    assert nc * nc * 8 > 1 << 20  # the factor's copy is a large block (375 dofs: 1.1 MB)
+    r = wp.clone(s["b"])
+    z = wp.zeros_like(r)
+    torch.cuda.synchronize()
+    h.vcycle(r, z)  # captures
+    wp.synchronize()
+    assert h._graph not in (None, False)
+    z0 = wp.to_torch(z).clone()
+    # on Warp's stream, where the coarse solve's torch work runs (torch's cache
+    # hands a freed block only to the stream it was freed on)
+    with h._torch_stream():
+        sentinels = [torch.full((n,), 12345.0, dtype=torch.float64, device=dev) for n in (nc * nc, nc, nc * nc, nc)]
+    torch.cuda.synchronize()
+    h.vcycle(r, z)  # replays
+    wp.synchronize()
+    hit = [i for i, t in enumerate(sentinels) if bool((t != 12345.0).any())]
+    assert not hit, f"the V-cycle replay wrote into torch tensors allocated after its capture: {hit}"
+    assert torch.equal(wp.to_torch(z), z0)
+    # torch's free blocks back to the driver (AdaptiveBody's octree builds call
+    # empty_cache): a replay into them was the illegal address of the crash
+    del sentinels
+    torch.cuda.empty_cache()
+    h.vcycle(r, z)
+    wp.synchronize()
+    assert torch.equal(wp.to_torch(z), z0)
+    # two hierarchies stepped alternately, light updates in between: every
+    # V-cycle equals the uncaptured one
+    refs = []
+    for s_i, h_i in systems:
+        zr = wp.zeros_like(s_i["b"])
+        h_i.opts.cuda_graph = False
+        h_i.vcycle(s_i["b"], zr)
+        h_i.opts.cuda_graph = True
+        refs.append(wp.to_torch(zr).clone())
+    for _ in range(3):
+        for (s_i, h_i), ref in zip(systems, refs):
+            h_i.update_values(s_i["K"], light=True)
+            with h_i._torch_stream():
+                junk = torch.randn(nc * nc, dtype=torch.float64, device=dev)  # noqa: F841 (reuses freed blocks)
+            zi = wp.zeros_like(s_i["b"])
+            h_i.vcycle(s_i["b"], zi)
+            wp.synchronize()
+            err = (wp.to_torch(zi) - ref).abs().max().item() / ref.abs().max().item()
+            assert err < 1e-12, err
+
+
 # ---------------------------------------------------------------------------
 # Stage C5b: trimmed cuts, fixed rows, Lanczos warm start
 # ---------------------------------------------------------------------------

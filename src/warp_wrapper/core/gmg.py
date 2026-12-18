@@ -1031,7 +1031,9 @@ class GMGHierarchy:
         self._timings = {}
         self._values_ready = False
         self._ext_stream = None
-        self._graph = None  # captured V-cycle (None: capture on next use; False: off)
+        # captured V-cycle halves (down, up) around the eager coarse solve
+        # (None: capture on next use; False: off)
+        self._graph = None
 
     # -- topology -----------------------------------------------------------
     def setup_topology(self, cut: OctreeCut, free_mask, constraint_groups=None):
@@ -1424,8 +1426,9 @@ class GMGHierarchy:
         lev.minv = L
         lev.b_flat = wp.to_torch(_flat_view(lev.b, scalar))
         lev.x_flat = wp.to_torch(_flat_view(lev.x, scalar))
-        # float64 work vectors, so the coarse solve allocates nothing (it is
-        # captured into the V-cycle's CUDA graph)
+        # float64 work vectors of the coarse solve.  cholesky_solve still
+        # allocates (column-major copies of L and b), so the coarse solve stays
+        # outside the V-cycle's CUDA graphs (``vcycle``).
         lev.b64 = torch.zeros(lev.b_flat.numel(), 1, dtype=torch.float64, device=L.device)
         lev.y64 = torch.zeros_like(lev.b64)
 
@@ -1459,33 +1462,39 @@ class GMGHierarchy:
         if final_residual:
             bsr_mv(lev.A, d, r, alpha=-1.0, beta=1.0)
 
-    def _cycle(self, i: int):
-        """V-cycle on level ``i``: reads ``levels[i].b``, writes ``levels[i].x``."""
-        lev = self.levels[i]
-        dev = self.device
-        if i == len(self.levels) - 1:
-            self._coarse_solve(lev)
-            return
-        c = self.levels[i + 1]
-        wp.copy(lev.r, lev.b)
-        self._smooth(lev, lev.x, lev.r, zero_init=True, final_residual=True)
-        bsr_mv(lev.R, lev.r, c.b, alpha=1.0, beta=0.0)
-        self._cycle(i + 1)
-        bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
-        wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
-        bsr_mv(lev.A, lev.d, lev.r, alpha=-1.0, beta=1.0)
-        self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
+    def _down(self):
+        """First half of the V-cycle: pre-smoothing on each level and the
+        restriction of its residual, from ``levels[0].b`` to the coarsest
+        level's ``b``."""
+        for i in range(len(self.levels) - 1):
+            lev, c = self.levels[i], self.levels[i + 1]
+            wp.copy(lev.r, lev.b)
+            self._smooth(lev, lev.x, lev.r, zero_init=True, final_residual=True)
+            bsr_mv(lev.R, lev.r, c.b, alpha=1.0, beta=0.0)
 
-    def _vcycle_body(self):
-        """``levels[0].x = M⁻¹ levels[0].b`` (fixed rows: block Jacobi)."""
+    def _up(self):
+        """Second half: prolongation of each coarse correction and
+        post-smoothing, up to ``levels[0].x`` (fixed rows: block Jacobi)."""
+        dev = self.device
+        for i in range(len(self.levels) - 2, -1, -1):
+            lev, c = self.levels[i], self.levels[i + 1]
+            bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
+            wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
+            bsr_mv(lev.A, lev.d, lev.r, alpha=-1.0, beta=1.0)
+            self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
         lev0 = self.levels[0]
-        self._cycle(0)
         if lev0.dinv is not None:
             wp.launch(
                 _k_fixed_out, dim=lev0.n,
-                inputs=[lev0.x, lev0.b, lev0.dinv, lev0.free_vec, lev0.fixed_vec], device=self.device,
+                inputs=[lev0.x, lev0.b, lev0.dinv, lev0.free_vec, lev0.fixed_vec], device=dev,
             )
         # a single-level hierarchy is a direct solve of K, fixed rows included
+
+    def _vcycle_body(self):
+        """``levels[0].x = M⁻¹ levels[0].b``, launched op by op."""
+        self._down()
+        self._coarse_solve(self.levels[-1])
+        self._up()
 
     def vcycle(self, r: wp.array, z: wp.array):
         """``z = M⁻¹ r`` with one V-cycle (``z`` and ``r`` may be f32 or f64)."""
@@ -1500,17 +1509,36 @@ class GMGHierarchy:
         if self.opts.cuda_graph and dev.is_cuda and self._graph is not False:
             if self._graph is None:
                 # The V-cycle is some 15 small launches per level; on small
-                # meshes their launch cost dominates, so it is captured once
-                # per update_values (the Chebyshev coefficients are baked in)
-                # and replayed.  Any capture failure falls back to launching.
+                # meshes their launch cost dominates, so its two halves are
+                # captured once per update_values (the Chebyshev coefficients
+                # are baked in) and replayed.  Any capture failure falls back
+                # to launching.
+                #
+                # The coarse solve between them runs eagerly: it is torch's
+                # cholesky_solve, which allocates column-major copies of the
+                # factor and the right-hand side from torch's caching
+                # allocator and frees after the call.  Captured, the graph
+                # kept writing those copies (n² doubles) at addresses torch
+                # had freed: into whatever tensor torch put there next, or,
+                # once ``torch.cuda.empty_cache`` (an octree build of another
+                # body) had returned them to the driver, into unmapped memory.
+                # Two coupled systems stepped alternately crashed so (an
+                # illegal address at the first V-cycle of the first system
+                # after the second was built, reported by the next bsr_mm).
                 try:
                     with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
-                        self._vcycle_body()
-                    self._graph = cap.graph
+                        self._down()
+                    g_down = cap.graph
+                    with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
+                        self._up()
+                    self._graph = (g_down, cap.graph)
                 except Exception:  # noqa: BLE001
                     self._graph = False
             if self._graph is not False:
-                wp.capture_launch(self._graph)
+                g_down, g_up = self._graph
+                wp.capture_launch(g_down)
+                self._coarse_solve(self.levels[-1])
+                wp.capture_launch(g_up)
             else:
                 self._vcycle_body()
         else:
@@ -1717,6 +1745,7 @@ def make_cache(field):
         "timings": {},
         "last": {},
         "history": [],
+        "light_retries": 0,  # light updates a solve had to redo fully
     }
 
 
@@ -1875,6 +1904,7 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                 break
             # a light update (stale λmax / coarse factor) did not do: refresh fully, retry
             _log(cache, "[GMG] light update insufficient; full update and retry")
+            cache["light_retries"] = cache.get("light_retries", 0) + 1
             if not update(cache, K, full=True):
                 return None
         if err is not None:
