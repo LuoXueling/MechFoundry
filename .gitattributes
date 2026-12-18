@@ -1,0 +1,33 @@
+# Keep line endings LF in every checkout, including Windows (core.autocrlf=true).
+# Shell scripts break with CRLF ("bad interpreter: /bin/bash^M").
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.bash text eol=lf
+
+# Windows-only scripts need CRLF.
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# Binary files: never convert or diff.
+# (*.vtk is left to auto-detection: most tracked .vtk files are ASCII.)
+*.png      binary
+*.jpg      binary
+*.jpeg     binary
+*.gif      binary
+*.pdf      binary
+*.mp4      binary
+*.xlsx     binary
+*.stl      binary
+*.ply      binary
+*.glb      binary
+*.bin      binary
+*.npz      binary
+*.npy      binary
+*.pkl      binary
+*.pt       binary
+*.pth      binary
+*.safetensors binary
+*.zip      binary
+*.AppImage binary
