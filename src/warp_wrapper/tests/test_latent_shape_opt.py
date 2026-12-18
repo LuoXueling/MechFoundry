@@ -25,6 +25,23 @@ sys.path.insert(0, os.path.join(_REPO_ROOT, "src", "warp_wrapper"))
 import pytest
 import torch
 
+# TripoSG is an optional install (README: bash src/triposg_wrapper/fetch_triposg.sh,
+# then its pretrained weights).  Without it the fixture cannot import the pipeline
+# or load the VAE, so skip instead of erroring at set-up.
+_TRIPOSG_DIR = os.path.join(_REPO_ROOT, "src", "dependency", "TripoSG")
+_TRIPOSG_WEIGHTS = os.path.join(_TRIPOSG_DIR, "pretrained_weights", "TripoSG")
+if not os.path.isdir(os.path.join(_TRIPOSG_DIR, "triposg")):
+    pytest.skip(
+        "TripoSG is not installed (src/dependency/TripoSG); "
+        "run bash src/triposg_wrapper/fetch_triposg.sh",
+        allow_module_level=True,
+    )
+if not os.path.isdir(_TRIPOSG_WEIGHTS):
+    pytest.skip(
+        f"TripoSG weights not found at {_TRIPOSG_WEIGHTS}",
+        allow_module_level=True,
+    )
+
 N_ITERS = 5
 OCTREE_DEPTH = 6
 INIT_OCTREE_DEPTH = 3
