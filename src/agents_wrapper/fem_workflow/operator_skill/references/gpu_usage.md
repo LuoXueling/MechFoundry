@@ -23,6 +23,15 @@ GPU-intensive steps:
 **When nothing is idle**, the driver waits up to `--gpu-wait` (30 min), then returns `ok:false`
 without running anything. Only the user may authorise `--gpu N` (a specific card, reported as a
 user override) or `--allow-busy-gpu` (the least-loaded busy card).
+While it waits, the session's `operator/waiting_for_gpu.json` says so (`since`, `updated`, the
+`max_util` and `max_foreign_mib` limits, and each card's verdict with its `reason`); it is
+refreshed every poll and removed when the wait ends. An `operator/allow_busy_gpu` file written
+during the wait is the user's "run anyway": the driver deletes it, logs it in `driver_log.jsonl`
+and runs on the least-loaded busy card, as `--allow-busy-gpu` would; write it only on the user's
+word. A step stopped (SIGTERM/SIGINT) while it waits, for the background paint or a GPU, ran
+nothing: its attempt is refunded and the command exits non-zero with an `ok:false` error saying
+"nothing was run". A stop once the step runs ends the session's solve (as the UI's *Stop FEA*
+does) and the driver's own child processes, then the driver; resident workers keep running.
 
 CPU-only steps (scaling, applying values or materials, approving) are pinned to an idle card
 when there is one, and otherwise run anyway, since they barely touch the GPU.

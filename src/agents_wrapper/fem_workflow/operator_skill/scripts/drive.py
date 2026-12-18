@@ -43,6 +43,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import sys
 import time
 import traceback
@@ -682,42 +683,79 @@ def select_gpu(args: argparse.Namespace, output_root: Path, gpu_step: bool,
     # it) within the last minute: a fresh command re-sampled for 2.2 s before every GPU step.
     count = 3 if gpu_step and not lib.recent_idle(output_root) else 1
     started = time.time()
-    while True:
-        verdicts = lib.gpu_table(output_root, count=count, interval=1.0,
-                                 max_foreign_mib=args.max_foreign_mib, max_util=args.max_util)
-        if args.gpu not in (None, "auto"):
-            chosen = next((v for v in verdicts if v.index == int(args.gpu)), None)
-            if chosen is None:
-                raise NoIdleGPU(f"GPU {args.gpu} does not exist", verdicts)
-            override = "user-specified GPU" + ("" if chosen.idle else f" (busy: {chosen.reason})")
-            break
-        warm = (warm_gpus(output_root, needed_workers)
-                if gpu_step and any(v.idle for v in verdicts) else set())
-        roomy = [v for v in verdicts if v.free_mib + v.ours_mib >= need_mib]
-        chosen = lib.choose_gpu(roomy, warm)
-        override = None
-        if chosen is not None and gpu_step:
-            lib.note_verdicts(output_root, verdicts)
-        if chosen is not None:
-            break
-        if not gpu_step or args.allow_busy_gpu:
-            chosen = min(verdicts, key=lambda v: (v.foreign_mib, v.util))
-            override = ("--allow-busy-gpu: running on the least-loaded busy GPU"
-                        if gpu_step else "CPU step; pinned to the least-loaded GPU")
-            break
-        if count == 1:
-            # One sample cannot tell a process starting from another user's (sessionlib.classify):
-            # look again with three before waiting.
-            count = 3
-            continue
-        if time.time() - started >= args.gpu_wait:
-            raise NoIdleGPU(f"no idle GPU{f' with {need_mib} MiB free' if need_mib else ''} after waiting "
-                            f"{args.gpu_wait:.0f} s", verdicts)
-        print(json.dumps({"waiting_for_idle_gpu": [v.as_dict() for v in verdicts]}),
-              file=sys.stderr, flush=True)
-        # Another user's job (our own load no longer counts, sessionlib.classify): check again.
-        count = 3
-        time.sleep(10)
+    # The wait is shown and can be ended from outside (a user's run spent 14 of 16.5 min waiting on
+    # a GPU another program used at 10-33 %, and nothing said so): while it waits, the session's
+    # operator/waiting_for_gpu.json says on what, and an operator/allow_busy_gpu written then is the
+    # user's "run anyway", taken as --allow-busy-gpu without a restart.
+    session = _gpu_wait_session(args, output_root)
+    waiting = session / "operator" / "waiting_for_gpu.json" if session else None
+    marker = session / "operator" / "allow_busy_gpu" if session else None
+    allow_busy = bool(args.allow_busy_gpu)
+    verdicts: list[Any] = []
+    try:
+        with _stoppable() if gpu_step else contextlib.nullcontext():
+            while True:
+                if _STOPPED_WAITING:
+                    raise _StopSignal()
+                verdicts = lib.gpu_table(output_root, count=count, interval=1.0,
+                                         max_foreign_mib=args.max_foreign_mib, max_util=args.max_util)
+                if _STOPPED_WAITING:        # a stop something on the way swallowed
+                    raise _StopSignal()
+                if args.gpu not in (None, "auto"):
+                    chosen = next((v for v in verdicts if v.index == int(args.gpu)), None)
+                    if chosen is None:
+                        raise NoIdleGPU(f"GPU {args.gpu} does not exist", verdicts)
+                    override = "user-specified GPU" + ("" if chosen.idle else f" (busy: {chosen.reason})")
+                    break
+                warm = (warm_gpus(output_root, needed_workers)
+                        if gpu_step and any(v.idle for v in verdicts) else set())
+                roomy = [v for v in verdicts if v.free_mib + v.ours_mib >= need_mib]
+                chosen = lib.choose_gpu(roomy, warm)
+                override = None
+                if chosen is not None and gpu_step:
+                    lib.note_verdicts(output_root, verdicts)
+                if chosen is not None:
+                    break
+                if gpu_step and not allow_busy and marker is not None and marker.exists():
+                    # Only a marker written during this wait counts: one left by a killed earlier wait
+                    # is not the user's permission for this step.
+                    fresh = marker.stat().st_mtime >= started - 1.0
+                    marker.unlink(missing_ok=True)
+                    if fresh:
+                        allow_busy = True
+                        _note_run_anyway(session, verdicts)
+                if not gpu_step or allow_busy:
+                    chosen = min(verdicts, key=lambda v: (v.foreign_mib, v.util))
+                    override = (("--allow-busy-gpu" if args.allow_busy_gpu else "run anyway (the user's "
+                                 "operator/allow_busy_gpu)") + ": running on the least-loaded busy GPU"
+                                if gpu_step else "CPU step; pinned to the least-loaded GPU")
+                    break
+                if count == 1:
+                    # One sample cannot tell a process starting from another user's (sessionlib.classify):
+                    # look again with three before waiting.
+                    count = 3
+                    continue
+                if time.time() - started >= args.gpu_wait:
+                    raise NoIdleGPU(f"no idle GPU{f' with {need_mib} MiB free' if need_mib else ''} after waiting "
+                                    f"{args.gpu_wait:.0f} s", verdicts)
+                print(json.dumps({"waiting_for_idle_gpu": [v.as_dict() for v in verdicts]}),
+                      file=sys.stderr, flush=True)
+                if waiting is not None:
+                    lib.write_json(waiting, {"since": started, "max_util": float(args.max_util),
+                                             "max_foreign_mib": int(args.max_foreign_mib),
+                                             "gpus": [v.as_dict() for v in verdicts], "updated": time.time()})
+                # Another user's job (our own load no longer counts, sessionlib.classify): check again.
+                count = 3
+                time.sleep(10)
+    except _StopSignal:
+        raise StoppedWhileWaiting(STOPPED_WAITING_MESSAGE, verdicts) from None
+    finally:
+        if waiting is not None and waiting.exists():
+            waiting.unlink(missing_ok=True)
+            # a "run anyway" that came as the wait ended is not kept for a later step
+            marker.unlink(missing_ok=True)
+    if _STOPPED_WAITING:
+        raise StoppedWhileWaiting(STOPPED_WAITING_MESSAGE, verdicts)
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_VISIBLE_DEVICES"] = str(chosen.index)
     moved = []
@@ -740,6 +778,108 @@ class NoIdleGPU(RuntimeError):
     def __init__(self, message: str, verdicts: list[Any]):
         super().__init__(message)
         self.verdicts = verdicts
+
+
+class StoppedWhileWaiting(NoIdleGPU):
+    """SIGTERM/SIGINT before a step ran (waiting for the background paint or a GPU): nothing ran,
+    so every caller's NoIdleGPU path (the result has ``gpus`` and no card: ``not_run``) refunds the
+    attempt it charged, and ``main`` then exits non-zero."""
+
+
+STOPPED_WAITING_MESSAGE = "stopped while waiting for a GPU; nothing was run"
+
+# The signals that stopped this process before a step ran (main's exit status).  Once one is
+# here the process runs nothing more: select_gpu refuses at once (the solver fallback would
+# otherwise go on to its next backend).
+_STOPPED_WAITING: list[int] = []
+
+
+class _StopSignal(BaseException):
+    """Raised by the stop handler of ``_stoppable``.  A BaseException, so the ``except Exception``
+    and ``except RuntimeError`` on the way (warm_gpus, sessionlib.query_apps around nvidia-smi)
+    cannot swallow it; the flag in _STOPPED_WAITING is the second line, checked after each poll."""
+
+
+@contextlib.contextmanager
+def _stoppable() -> Iterator[None]:
+    """Inside the block a SIGTERM/SIGINT is recorded in _STOPPED_WAITING and raises _StopSignal:
+    the phase before a step runs, whose attempt is refunded when it is stopped."""
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    live = [True]
+
+    def stop(signum, frame):
+        _STOPPED_WAITING.append(signum)
+        if live[0]:
+            raise _StopSignal()
+
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+    for signum in previous:
+        signal.signal(signum, stop)
+    try:
+        yield
+    finally:
+        try:
+            live[0] = False         # a signal from here on is only recorded: the restore must happen
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+
+
+_STOP_PREVIOUS: dict[int, Any] = {}
+
+
+def _forward_stop(signum, frame) -> None:
+    """SIGTERM/SIGINT while a step runs (main's handler; _stoppable overrides it before the run).
+
+    The default ended drive.py alone and left its solve running.  So first the session's solve,
+    whoever runs it (runtime_files.stop_solve, the UI's Stop FEA: the run-lock holder and its
+    descendants, the solver worker's included), for the sessions this process holds the lock of;
+    then this process's descendants in its own process group (backend_solve.py, one-shot tools).
+    Resident workers and the background paint run in groups of their own and are left alone:
+    other steps use them.  Then the signal is delivered again under the previous handler, so the
+    process ends as it did before."""
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, signal.SIG_IGN)       # not again while this one is handled
+    runtime_files = lib.runtime_files
+    for key in list(_HELD_LOCKS):
+        with contextlib.suppress(Exception):
+            runtime_files.stop_solve(Path(key))
+    with contextlib.suppress(Exception):
+        group = os.getpgid(0)
+        for pid in runtime_files._descendants(os.getpid()):
+            with contextlib.suppress(OSError):
+                if os.getpgid(pid) == group:
+                    os.kill(pid, signal.SIGTERM)
+    for number in (signal.SIGTERM, signal.SIGINT):
+        previous = _STOP_PREVIOUS.get(number)
+        signal.signal(number, previous if previous is not None else signal.SIG_DFL)
+    signal.raise_signal(signum)
+
+
+def _gpu_wait_session(args: argparse.Namespace, output_root: Path) -> Path | None:
+    """The session a GPU wait is for (its operator/ holds the wait file and the run-anyway marker),
+    or None for a command without one (``start`` before the session exists)."""
+    session_id = getattr(args, "session_id", None)
+    if not session_id:
+        return None
+    try:
+        session = lib.session_dir(session_id, output_root)
+    except ValueError:
+        return None
+    return session if session.is_dir() else None
+
+
+def _note_run_anyway(session: Path, verdicts: list[Any]) -> None:
+    """Log the user's "run anyway" (operator/allow_busy_gpu): MF runs on a busy GPU only with
+    the user's permission, and this marker is it."""
+    note = {"allow_busy_gpu": "operator/allow_busy_gpu: the user allowed a busy GPU; running on "
+                              "the least-loaded one", "gpus": [v.as_dict() for v in verdicts]}
+    print(json.dumps(note), file=sys.stderr, flush=True)
+    lib.append_jsonl(lib.operator_dir(session) / "driver_log.jsonl",
+                     {"time": time.time(), "command": "allow_busy_gpu", **note})
 
 
 # ------------------------------------------------------------- utilities --
@@ -1678,17 +1818,26 @@ def _run_step(args, session: Path, output_root: Path, compute_env: str, head: st
     workers = prepared.workers if prepared else ["tools", "triposg", "partfield", "solver"]
     # A background paint (start_paint_ahead) ends before any step that would load another model,
     # change the surface or read its colour; the material card's paint is then served from it.
-    paint_wait = (join_paint_ahead(session) if prepared is None
-                  or paint_ahead_conflicts(session, kind, prepared.answer) else 0.0)
-    t_select = time.time()
+    # Until it runs, a stop refunds the step (it was charged before this): the paint join and the
+    # GPU choice are both under _stoppable.
     try:
-        gpu = select_gpu(args, output_root, gpu_step, workers, compute_env,
-                         prepared.need_mib if prepared else 0)
-    except NoIdleGPU as exc:
+        with _stoppable():
+            paint_wait = (join_paint_ahead(session) if prepared is None
+                          or paint_ahead_conflicts(session, kind, prepared.answer) else 0.0)
+            t_select = time.time()
+            gpu = select_gpu(args, output_root, gpu_step, workers, compute_env,
+                             prepared.need_mib if prepared else 0)
+            if _STOPPED_WAITING:
+                raise _StopSignal()
+    except (NoIdleGPU, _StopSignal) as caught:
+        exc = caught if isinstance(caught, NoIdleGPU) else StoppedWhileWaiting(
+            "stopped before the step ran (waiting for the background paint or a GPU); nothing was run", [])
         summary = {"ok": False, "session_id": args.session_id, "error": str(exc),
                    "gpus": [v.as_dict() for v in exc.verdicts],
-                   "hint": "nothing was run; wait and retry, or ask the user before using "
-                           "--gpu N or --allow-busy-gpu"}
+                   "hint": ("nothing was run, and the attempt is not counted"
+                            if isinstance(exc, StoppedWhileWaiting) else
+                            "nothing was run; wait and retry, or ask the user before using "
+                            "--gpu N or --allow-busy-gpu")}
         if show:
             emit(summary)
         return summary
@@ -1967,6 +2116,9 @@ def cmd_solve_backend(args) -> None:
         try:
             gpu = select_gpu(args, output_root, True, ["solver"], compute_env)
         except NoIdleGPU as exc:
+            if charged["counted"]:
+                # nothing ran (no idle GPU, or stopped while waiting): the solve is not spent
+                refund_attempt(session, "solve", {"solve_backend": args.backend, "max_iters": args.max_iters})
             emit({"ok": False, "error": str(exc), "gpus": [v.as_dict() for v in exc.verdicts],
                   "hint": "nothing was run"})
             return
@@ -19603,6 +19755,11 @@ def solve_fallback(args, session: Path, error: str, plan: dict[str, Any] | None 
         argv = ["--output-root", str(args.output_root), "--gpu", str(getattr(args, "gpu", "auto"))]
         if getattr(args, "allow_busy_gpu", False):
             argv.append("--allow-busy-gpu")
+        # the command's own GPU limits, not the parser's defaults
+        for flag, attribute in (("--gpu-wait", "gpu_wait"), ("--max-foreign-mib", "max_foreign_mib"),
+                                ("--max-util", "max_util")):
+            if getattr(args, attribute, None) is not None:
+                argv += [flag, str(getattr(args, attribute))]
         argv += ["solve-backend", args.session_id, "--backend", name]
         if iters:
             argv += ["--max-iters", str(iters)]
@@ -20081,7 +20238,21 @@ def load_env_keys() -> list[str]:
 def main(argv: list[str] | None = None) -> None:
     args = parser().parse_args(argv)
     load_env_keys()
-    args.func(args)
+    import threading
+    handled = threading.current_thread() is threading.main_thread()
+    if handled:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            _STOP_PREVIOUS[signum] = signal.getsignal(signum)
+            signal.signal(signum, _forward_stop)
+    try:
+        args.func(args)
+    finally:
+        if handled:
+            for signum, handler in _STOP_PREVIOUS.items():
+                signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+    if _STOPPED_WAITING:
+        # stopped while waiting for a GPU: the command printed its ok:false and refunded
+        raise SystemExit(128 + _STOPPED_WAITING[0])
 
 
 if __name__ == "__main__":
