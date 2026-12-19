@@ -647,6 +647,27 @@ def parity_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, fine_level:
     return _coalesce(rows, cols, ws, coarse.n_nodes)
 
 
+def _galerkin_pattern_keys(keys: torch.Tensor, n_fine: int, P: BsrMatrix, n_coarse: int) -> torch.Tensor:
+    """Coarse keys ``I * n_coarse + J`` of Pᵀ X P for the fine blocks ``keys``
+    (``i * n_fine + j``): every pair of a column of P's row i and one of its
+    row j.  Sorted and unique."""
+    pr, pc, _ = bsr_to_torch(P)
+    deg = torch.bincount(pr, minlength=n_fine)
+    off = torch.cumsum(deg, 0) - deg
+    i, j = keys // n_fine, keys % n_fine
+    di, dj = deg[i], deg[j]
+    cnt = di * dj
+    total = int(cnt.sum())
+    if total == 0:
+        return torch.empty(0, dtype=torch.int64, device=keys.device)
+    e = torch.repeat_interleave(torch.arange(keys.numel(), device=keys.device), cnt)
+    local = torch.arange(total, device=keys.device) - torch.repeat_interleave(torch.cumsum(cnt, 0) - cnt, cnt)
+    a, b = local // dj[e], local % dj[e]
+    I = pc[off[i[e]] + a]
+    J = pc[off[j[e]] + b]
+    return torch.unique(I * n_coarse + J)
+
+
 def coarse_pattern(cut: OctreeCut):
     """Block pattern ``(rows, cols)`` of the condensed stiffness on ``cut``.
 
@@ -994,6 +1015,8 @@ class _Level:
         self.cheb = None
         self.minv = None
         self.ritz = None  # top Ritz vector of D⁻¹A (Lanczos warm start)
+        self.base_keys = None  # sorted keys of coarse_pattern(cut)
+        self.galerkin_extra = 0  # blocks beyond it (Galerkin images of contact couplings)
         # work vectors
         self.b = self.x = self.r = self.d = None
 
@@ -1031,7 +1054,9 @@ class GMGHierarchy:
         self._timings = {}
         self._values_ready = False
         self._ext_stream = None
-        self._graph = None  # captured V-cycle (None: capture on next use; False: off)
+        # captured V-cycle halves (down, up) around the eager coarse solve
+        # (None: capture on next use; False: off)
+        self._graph = None
 
     # -- topology -----------------------------------------------------------
     def setup_topology(self, cut: OctreeCut, free_mask, constraint_groups=None):
@@ -1245,14 +1270,31 @@ class GMGHierarchy:
         So the coarse pattern is predicted from the coarse cut instead: the
         node pairs of each coarse element, expanded through the coarse
         hanging constraints, plus the diagonal.  This is exact for any
-        element-local bilinear form (elasticity, Nitsche terms).
+        element-local bilinear form (elasticity, Nitsche terms).  Blocks of
+        the fine matrix outside that pattern (e.g. contact Hessians Eᵀ H E
+        whose pair couples vertices of two leaves) add their Galerkin image
+        Pᵀ X P to the coarse pattern, level by level (``_extra_keys``,
+        ``_galerkin_pattern_keys``); without it the masked product drops
+        those entries and the coarse matrix is not Pᵀ A P (not even positive
+        semi-definite in general).
         """
         scalar, vec, mat, tdt = _types(self._precision)
         dev = self.device
         for i in range(len(self.levels) - 1):
             f, c = self.levels[i], self.levels[i + 1]
+            extra = self._extra_keys(f)
             f.AP = bsr_mm(f.A, f.P)
             rows, cols = coarse_pattern(c.cut)
+            c.base_keys = rows * c.n + cols
+            c.galerkin_extra = 0
+            if extra.numel():
+                # Fine blocks outside the element pattern (e.g. contact
+                # couplings across leaves): their Galerkin image R E P, else
+                # the masked product drops it.
+                ck = _galerkin_pattern_keys(extra, f.n, f.P, c.n)
+                keys = torch.unique(torch.cat([c.base_keys, ck]))
+                c.galerkin_extra = int(keys.numel() - c.base_keys.numel())
+                rows, cols = keys // c.n, keys % c.n
             c.A = bsr_from_torch(c.n, c.n, rows, cols, None, mat, dev)
             rows, cols, _ = bsr_to_torch(c.A)
             key = rows * c.n + cols
@@ -1264,6 +1306,29 @@ class GMGHierarchy:
                 raise RuntimeError("coarse pattern is not structurally symmetric")
             c.diag_idx = wp.from_torch(diag.to(torch.int32).contiguous(), dtype=wp.int32)
             c.tpos = wp.from_torch(tpos.to(torch.int32).contiguous(), dtype=wp.int32)
+
+    @staticmethod
+    def _extra_keys(lev: _Level) -> torch.Tensor:
+        """Keys ``row * n + col`` of ``lev.A``'s blocks outside the element
+        pattern of its cut (``coarse_pattern``): none for an element-local
+        form; contact couplings across leaves on the fine level and their
+        Galerkin images on coarser ones."""
+        base = getattr(lev, "base_keys", None)
+        if base is None:
+            r, c = coarse_pattern(lev.cut)
+            base = lev.base_keys = r * lev.n + c
+        rows, cols, _ = bsr_to_torch(lev.A)
+        keys = rows * lev.n + cols
+        if base.numel() == 0:
+            return keys
+        pos = torch.searchsorted(base, keys).clamp(max=base.numel() - 1)
+        ex = keys[base[pos] != keys]
+        # Blocks of a node with no free component (hanging slaves, fixed
+        # nodes) are zero in the projected matrix: only free pairs count.
+        live = lev.free.reshape(lev.n, -1).any(dim=1).to(ex.device)
+        ex = ex[live[ex // lev.n] & live[ex % lev.n]]
+        # both orientations: a coarse pattern must be structurally symmetric
+        return torch.unique(torch.cat([ex, (ex % lev.n) * lev.n + ex // lev.n])) if ex.numel() else ex
 
     def _setup_smoother(self, lev: _Level):
         scalar, vec, mat, tdt = _types(self._precision)
@@ -1317,8 +1382,9 @@ class GMGHierarchy:
 
         The first call on a level starts from a random vector and runs
         ``lanczos_steps`` steps.  Later calls (new values, same topology)
-        start from the previous top Ritz vector ``y`` (``r₀ = D y``, so the
-        first Lanczos vector is ``y``) and run ``lanczos_warm_steps`` steps.
+        start from the previous top Ritz vector mixed with a fixed random
+        vector ``y`` (``r₀ = D y``, so the first Lanczos vector is ``y``) and
+        run ``lanczos_warm_steps`` steps.
         """
         dev = self.device
         scalar, vec, mat, tdt = _types(self._precision)
@@ -1328,7 +1394,20 @@ class GMGHierarchy:
         steps = max(1, min(steps, 3 * lev.n))
         keep = o.lanczos_warm_steps > 0 and diag is not None
         if warm:
-            y = wp.from_torch(lev.ritz.to(tdt).contiguous(), dtype=vec)
+            # The previous top Ritz vector plus, at equal norm, a fixed random
+            # vector.  On a contact tangent the top mode of D⁻¹A is localised
+            # at the contact; when the contact moves, a run started from the
+            # old Ritz vector alone explores only the old contact's
+            # neighbourhood and returns the old, smaller λmax (the V-cycle
+            # then loses definiteness).  The random part reaches every mode,
+            # and a localised top mode is well separated, so a few steps find it.
+            g = torch.Generator(device="cpu").manual_seed(o.seed + 7919 + lev.level)
+            rnd = torch.randn(lev.n, 3, generator=g, dtype=torch.float64).to(self.torch_device)
+            if lev.free is not None:
+                rnd = rnd * lev.free.reshape(lev.n, 3).to(rnd)
+            rt = lev.ritz.to(torch.float64)
+            mix = rt / rt.norm().clamp_min(1e-300) + rnd / rnd.norm().clamp_min(1e-300)
+            y = wp.from_torch(mix.to(tdt).contiguous(), dtype=vec)
             r = wp.empty_like(y)
             wp.launch(_k_blockmv, dim=lev.n, inputs=[r, diag, y], device=dev)
         else:
@@ -1424,8 +1503,9 @@ class GMGHierarchy:
         lev.minv = L
         lev.b_flat = wp.to_torch(_flat_view(lev.b, scalar))
         lev.x_flat = wp.to_torch(_flat_view(lev.x, scalar))
-        # float64 work vectors, so the coarse solve allocates nothing (it is
-        # captured into the V-cycle's CUDA graph)
+        # float64 work vectors of the coarse solve.  cholesky_solve still
+        # allocates (column-major copies of L and b), so the coarse solve stays
+        # outside the V-cycle's CUDA graphs (``vcycle``).
         lev.b64 = torch.zeros(lev.b_flat.numel(), 1, dtype=torch.float64, device=L.device)
         lev.y64 = torch.zeros_like(lev.b64)
 
@@ -1459,33 +1539,39 @@ class GMGHierarchy:
         if final_residual:
             bsr_mv(lev.A, d, r, alpha=-1.0, beta=1.0)
 
-    def _cycle(self, i: int):
-        """V-cycle on level ``i``: reads ``levels[i].b``, writes ``levels[i].x``."""
-        lev = self.levels[i]
-        dev = self.device
-        if i == len(self.levels) - 1:
-            self._coarse_solve(lev)
-            return
-        c = self.levels[i + 1]
-        wp.copy(lev.r, lev.b)
-        self._smooth(lev, lev.x, lev.r, zero_init=True, final_residual=True)
-        bsr_mv(lev.R, lev.r, c.b, alpha=1.0, beta=0.0)
-        self._cycle(i + 1)
-        bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
-        wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
-        bsr_mv(lev.A, lev.d, lev.r, alpha=-1.0, beta=1.0)
-        self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
+    def _down(self):
+        """First half of the V-cycle: pre-smoothing on each level and the
+        restriction of its residual, from ``levels[0].b`` to the coarsest
+        level's ``b``."""
+        for i in range(len(self.levels) - 1):
+            lev, c = self.levels[i], self.levels[i + 1]
+            wp.copy(lev.r, lev.b)
+            self._smooth(lev, lev.x, lev.r, zero_init=True, final_residual=True)
+            bsr_mv(lev.R, lev.r, c.b, alpha=1.0, beta=0.0)
 
-    def _vcycle_body(self):
-        """``levels[0].x = M⁻¹ levels[0].b`` (fixed rows: block Jacobi)."""
+    def _up(self):
+        """Second half: prolongation of each coarse correction and
+        post-smoothing, up to ``levels[0].x`` (fixed rows: block Jacobi)."""
+        dev = self.device
+        for i in range(len(self.levels) - 2, -1, -1):
+            lev, c = self.levels[i], self.levels[i + 1]
+            bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
+            wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
+            bsr_mv(lev.A, lev.d, lev.r, alpha=-1.0, beta=1.0)
+            self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
         lev0 = self.levels[0]
-        self._cycle(0)
         if lev0.dinv is not None:
             wp.launch(
                 _k_fixed_out, dim=lev0.n,
-                inputs=[lev0.x, lev0.b, lev0.dinv, lev0.free_vec, lev0.fixed_vec], device=self.device,
+                inputs=[lev0.x, lev0.b, lev0.dinv, lev0.free_vec, lev0.fixed_vec], device=dev,
             )
         # a single-level hierarchy is a direct solve of K, fixed rows included
+
+    def _vcycle_body(self):
+        """``levels[0].x = M⁻¹ levels[0].b``, launched op by op."""
+        self._down()
+        self._coarse_solve(self.levels[-1])
+        self._up()
 
     def vcycle(self, r: wp.array, z: wp.array):
         """``z = M⁻¹ r`` with one V-cycle (``z`` and ``r`` may be f32 or f64)."""
@@ -1500,17 +1586,36 @@ class GMGHierarchy:
         if self.opts.cuda_graph and dev.is_cuda and self._graph is not False:
             if self._graph is None:
                 # The V-cycle is some 15 small launches per level; on small
-                # meshes their launch cost dominates, so it is captured once
-                # per update_values (the Chebyshev coefficients are baked in)
-                # and replayed.  Any capture failure falls back to launching.
+                # meshes their launch cost dominates, so its two halves are
+                # captured once per update_values (the Chebyshev coefficients
+                # are baked in) and replayed.  Any capture failure falls back
+                # to launching.
+                #
+                # The coarse solve between them runs eagerly: it is torch's
+                # cholesky_solve, which allocates column-major copies of the
+                # factor and the right-hand side from torch's caching
+                # allocator and frees after the call.  Captured, the graph
+                # kept writing those copies (n² doubles) at addresses torch
+                # had freed: into whatever tensor torch put there next, or,
+                # once ``torch.cuda.empty_cache`` (an octree build of another
+                # body) had returned them to the driver, into unmapped memory.
+                # Two coupled systems stepped alternately crashed so (an
+                # illegal address at the first V-cycle of the first system
+                # after the second was built, reported by the next bsr_mm).
                 try:
                     with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
-                        self._vcycle_body()
-                    self._graph = cap.graph
+                        self._down()
+                    g_down = cap.graph
+                    with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
+                        self._up()
+                    self._graph = (g_down, cap.graph)
                 except Exception:  # noqa: BLE001
                     self._graph = False
             if self._graph is not False:
-                wp.capture_launch(self._graph)
+                g_down, g_up = self._graph
+                wp.capture_launch(g_down)
+                self._coarse_solve(self.levels[-1])
+                wp.capture_launch(g_up)
             else:
                 self._vcycle_body()
         else:
@@ -1717,6 +1822,7 @@ def make_cache(field):
         "timings": {},
         "last": {},
         "history": [],
+        "light_retries": 0,  # light updates a solve had to redo fully
     }
 
 
@@ -1875,6 +1981,7 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                 break
             # a light update (stale λmax / coarse factor) did not do: refresh fully, retry
             _log(cache, "[GMG] light update insufficient; full update and retry")
+            cache["light_retries"] = cache.get("light_retries", 0) + 1
             if not update(cache, K, full=True):
                 return None
         if err is not None:

@@ -217,6 +217,57 @@ def test_rap_equals_dense_reference(cuts, name, skip, coarsening):
         assert torch.equal(Ac[fixed], torch.eye(Ac.shape[0], dtype=torch.float64)[fixed])
 
 
+@pytest.mark.parametrize("name", ["uniform_d4", "face_d5", "corner_d6"])
+@pytest.mark.parametrize("coarsening", ["clamp", "family"])
+def test_rap_exact_with_couplings_across_elements(cuts, name, coarsening):
+    """Blocks outside the element pattern (as a contact Hessian Eᵀ H E
+    coupling vertices of two leaves adds to K) reach every coarse level:
+    A_c = Pᵀ A P exactly, and the V-cycle stays SPD.  Before, the coarse
+    pattern was the element pattern only and the masked product dropped
+    their Galerkin images (A_c off, even indefinite)."""
+    from core.gmg import bsr_from_torch, bsr_to_torch
+
+    s = box_system(cuts[name], device=DEV, fixed_face="x1")
+    K = s["K"]
+    n = K.nrow
+    rows, cols, vals = bsr_to_torch(K)
+    free_node = s["free"].all(dim=1)
+    idx = torch.nonzero(free_node).squeeze(1)
+    g = torch.Generator().manual_seed(7)
+    a = idx[torch.randint(len(idx), (40,), generator=g)]
+    b = idx[torch.randint(len(idx), (40,), generator=g)]
+    keep = a != b
+    a, b = a[keep], b[keep]
+    stiff = 10.0 * vals.abs().max()
+    nrm = torch.nn.functional.normalize(torch.randn(len(a), 3, generator=g, dtype=torch.float64), dim=1)
+    S = stiff * nrm[:, :, None] * nrm[:, None, :]  # PSD springs between far nodes
+    er = torch.cat([rows, a, b, a, b])
+    ec = torch.cat([cols, a, b, b, a])
+    ev = torch.cat([vals, S, S, -S, -S])
+    K2 = bsr_from_torch(n, n, er, ec, ev, K.values.dtype, DEV)
+    base = set((rows * n + cols).tolist())
+    assert any(int(x) not in base for x in (a * n + b)), "no coupling outside the element pattern"
+    h = _hierarchy(dict(s, K=K2), coarsening=coarsening)
+    extra = 0
+    for i in range(len(h.levels) - 1):
+        f, c = h.levels[i], h.levels[i + 1]
+        A, P = _bsr_dense(f.A), _bsr_dense(f.P)
+        ref = P.T @ A @ P + torch.diag((~c.free).reshape(-1).to(torch.float64))
+        err = (_bsr_dense(c.A) - ref).abs().max().item() / ref.abs().max().item()
+        assert err < 1e-13, (name, i, err)
+        extra += c.galerkin_extra
+    assert extra > 0
+    gen = torch.Generator().manual_seed(3)
+    free = s["free"].to(torch.float64)
+    for _ in range(3):
+        u = torch.randn(n, 3, generator=gen, dtype=torch.float64) * free
+        v = torch.randn(n, 3, generator=gen, dtype=torch.float64) * free
+        Vu = _apply_v(h, wp.from_torch(u.contiguous(), dtype=wp.vec3d))
+        Vv = _apply_v(h, wp.from_torch(v.contiguous(), dtype=wp.vec3d))
+        assert (u * Vu).sum().item() > 0
+        assert abs((Vu * v).sum().item() - (u * Vv).sum().item()) < 1e-10 * (Vu.norm() * v.norm()).item()
+
+
 @pytest.mark.parametrize("name", ["uniform_d4", "face_d5", "edge_d5", "corner_weak_d6"])
 @pytest.mark.parametrize("coarsening", ["clamp", "family"])
 def test_galerkin_equals_rediscretization(cuts, name, coarsening):
@@ -360,6 +411,76 @@ def test_depth_sweep_uniform_beam_gpu():
     assert its[8] <= 1.15 * its[5], its
 
 
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+def test_vcycle_graph_writes_no_freed_torch_memory_gpu():
+    """The captured V-cycle writes only memory its hierarchy owns.
+
+    The coarse solve is torch's cholesky_solve, which allocates column-major
+    copies of the factor and the right-hand side.  Captured into the V-cycle's
+    CUDA graph, every replay rewrote those copies at addresses torch had freed
+    after the capture: into tensors allocated there later, or, once
+    ``torch.cuda.empty_cache`` (an octree build) had returned the blocks to
+    the driver, into unmapped memory, the illegal address that killed two
+    coupled bodies stepped alternately.  Here the freed blocks are refilled
+    with sentinels between two V-cycles, then released, and a second hierarchy
+    alternates with the first; every V-cycle must stay what it was."""
+    dev = "cuda:0"
+    systems = []
+    for fixed in ("x0", "x1"):
+        cut = box_cut(depth=5, device=dev)
+        s = box_system(cut, device=dev, fixed_face=fixed)
+        h = GMGHierarchy(GMGOptions(coarse_max_dofs=1500), device=dev)
+        h.setup_topology(cut, s["free"])
+        h.update_values(s["K"])
+        systems.append((s, h))
+    s, h = systems[0]
+    nc = 3 * h.levels[-1].n
+    assert nc * nc * 8 > 1 << 20  # the factor's copy is a large block (375 dofs: 1.1 MB)
+    r = wp.clone(s["b"])
+    z = wp.zeros_like(r)
+    torch.cuda.synchronize()
+    h.vcycle(r, z)  # captures
+    wp.synchronize()
+    assert h._graph not in (None, False)
+    z0 = wp.to_torch(z).clone()
+    # on Warp's stream, where the coarse solve's torch work runs (torch's cache
+    # hands a freed block only to the stream it was freed on)
+    with h._torch_stream():
+        sentinels = [torch.full((n,), 12345.0, dtype=torch.float64, device=dev) for n in (nc * nc, nc, nc * nc, nc)]
+    torch.cuda.synchronize()
+    h.vcycle(r, z)  # replays
+    wp.synchronize()
+    hit = [i for i, t in enumerate(sentinels) if bool((t != 12345.0).any())]
+    assert not hit, f"the V-cycle replay wrote into torch tensors allocated after its capture: {hit}"
+    assert torch.equal(wp.to_torch(z), z0)
+    # torch's free blocks back to the driver (AdaptiveBody's octree builds call
+    # empty_cache): a replay into them was the illegal address of the crash
+    del sentinels
+    torch.cuda.empty_cache()
+    h.vcycle(r, z)
+    wp.synchronize()
+    assert torch.equal(wp.to_torch(z), z0)
+    # two hierarchies stepped alternately, light updates in between: every
+    # V-cycle equals the uncaptured one
+    refs = []
+    for s_i, h_i in systems:
+        zr = wp.zeros_like(s_i["b"])
+        h_i.opts.cuda_graph = False
+        h_i.vcycle(s_i["b"], zr)
+        h_i.opts.cuda_graph = True
+        refs.append(wp.to_torch(zr).clone())
+    for _ in range(3):
+        for (s_i, h_i), ref in zip(systems, refs):
+            h_i.update_values(s_i["K"], light=True)
+            with h_i._torch_stream():
+                junk = torch.randn(nc * nc, dtype=torch.float64, device=dev)  # noqa: F841 (reuses freed blocks)
+            zi = wp.zeros_like(s_i["b"])
+            h_i.vcycle(s_i["b"], zi)
+            wp.synchronize()
+            err = (wp.to_torch(zi) - ref).abs().max().item() / ref.abs().max().item()
+            assert err < 1e-12, err
+
+
 # ---------------------------------------------------------------------------
 # Stage C5b: trimmed cuts, fixed rows, Lanczos warm start
 # ---------------------------------------------------------------------------
@@ -442,6 +563,54 @@ def test_lanczos_warm_start(cuts):
         assert abs(a - b) / a < 0.03, (lam_cold, lam_warm)
     _, its_warm, res = solve_gmg(s["K"], s["b"], h, tol=1e-8)
     assert res < 2e-8 and abs(its_warm - its_cold) <= 1
+
+
+def _with_contact_block(s, elem, k=1e3):
+    """K + k (w wᵀ ⊗ n nᵀ) on the corners of one element: a contact vertex
+    inside it pressed along n (Eᵀ H E of a vertex-plane pair), the top mode
+    of D⁻¹A (λ ≈ 8 against elasticity's few)."""
+    from core.gmg import bsr_from_torch, bsr_to_torch
+
+    K = s["K"]
+    n = K.nrow
+    rows, cols, vals = bsr_to_torch(K)
+    nodes = s["cut"].elements[elem].long()
+    free = s["free"].all(dim=1)[nodes]
+    nodes = nodes[free]
+    w = torch.full((nodes.numel(),), 1.0 / nodes.numel(), dtype=torch.float64)
+    nn = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
+    blk = k * vals.abs().max() * nn[:, None] * nn[None, :] * nodes.numel() ** 2
+    a = nodes[:, None].expand(-1, nodes.numel()).reshape(-1)
+    b = nodes[None, :].expand(nodes.numel(), -1).reshape(-1)
+    ww = (w[:, None] * w[None, :]).reshape(-1)
+    K2 = bsr_from_torch(n, n, torch.cat([rows, a]), torch.cat([cols, b]),
+                        torch.cat([vals, ww[:, None, None] * blk]), K.values.dtype, DEV)
+    return dict(s, K=K2)
+
+
+def test_lanczos_warm_start_finds_a_moved_contact_mode(cuts):
+    """A contact that moves (a body leaves one contact and lands elsewhere)
+    moves the top mode of D⁻¹A, which is localised at the contact.  A warm
+    Lanczos run started from the old Ritz vector alone explores only its
+    neighbourhood and returned the old, smaller λmax (the V-cycle then lost
+    definiteness: "V-cycle not positive definite; re-estimating λmax").  The
+    warm start now mixes the Ritz vector with a fixed random vector."""
+    s = box_system(cuts["uniform_d4"], device=DEV, fixed_face="x1")
+    ne = int(s["cut"].elements.shape[0])
+    sA = _with_contact_block(s, 0)
+    sB = _with_contact_block(s, ne - 1)
+    h = _hierarchy(sA)
+    h.update_values(sA["K"])  # a warm update on A: its Ritz vector sits on A's corners
+    h.update_values(sB["K"])  # warm, from A's Ritz vector
+    lam_warm = h.levels[0].lam
+    ref = GMGHierarchy(GMGOptions(coarse_max_dofs=200, lanczos_steps=60), device=DEV)
+    ref.setup_topology(sB["cut"], sB["free"])
+    ref.update_values(sB["K"])
+    lam_ref = ref.levels[0].lam
+    print(f"lambda_max warm {lam_warm:.3f}, converged {lam_ref:.3f}")
+    assert lam_warm * h.opts.cheb_hi_factor >= lam_ref, (lam_warm, lam_ref)
+    _, its, res = solve_gmg(sB["K"], sB["b"], h, tol=1e-8)
+    assert res < 2e-8
 
 
 def test_light_update_keeps_lambda_and_coarse_factor(cuts):
