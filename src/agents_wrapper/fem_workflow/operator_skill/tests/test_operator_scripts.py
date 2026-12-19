@@ -2332,6 +2332,12 @@ def test_the_support_motion_is_extended_past_the_outermost_reaction():
     plane = lambda q: np.column_stack([1e-3 + q @ [2e-3, 0, -1e-3], q @ [3e-3, 0, 1e-3], np.zeros(len(q))])
     anchors3 = np.array([[0.1, 0.0, 0.1], [0.9, 0.0, 0.1], [0.5, 0.0, 0.9]])
     assert np.allclose(drive.support_motion(pts, anchors3, plane(anchors3)), plane(pts), atol=1e-12)
+    # Four level feet whose centres differ in height by under a micron: the fit stays in their plane
+    # and does not read the noise as a tilt extended up the body (live run F/1, a stool).
+    feet = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 4e-7], [0.0, 0.1, -3e-7], [0.1, 0.1, 1e-7]])
+    sink = np.array([[0.0, 0.0, -1e-4], [0.0, 0.0, -1.2e-4], [0.0, 0.0, -0.9e-4], [0.0, 0.0, -1.1e-4]])
+    top = np.array([[0.05, 0.05, 0.12]])
+    assert np.linalg.norm(drive.support_motion(top, feet, sink)) < 2e-4
 
 
 def test_the_reference_hold_takes_force_across_the_reactions_but_no_moment(tmp_path, monkeypatch):

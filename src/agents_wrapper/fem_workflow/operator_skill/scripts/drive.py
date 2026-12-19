@@ -11778,9 +11778,16 @@ def support_motion(points, anchors, values):
         basis = np.column_stack([np.ones(len(anchors)), anchors[:, axis]])
         coef, *_ = np.linalg.lstsq(basis, values, rcond=None)
         return np.column_stack([np.ones(len(points)), points[:, axis]]) @ coef
-    basis = np.column_stack([np.ones(len(anchors)), anchors])
+    # Fitted over the directions the patches span only: four level feet span a plane, and a fit in
+    # all three axes reads their sub-micron height differences as a steep tilt, extended up the
+    # body (a stool's 0.4 um spread made its deflection from the supports 3.4 mm against 0.47 mm in
+    # all; live run F/1).  Patches that span all three axes give the same fit as before.
+    centre = anchors.mean(axis=0)
+    _, spans, directions = np.linalg.svd(anchors - centre, full_matrices=False)
+    directions = directions[spans > 0.1 * spans[0]]
+    basis = np.column_stack([np.ones(len(anchors)), (anchors - centre) @ directions.T])
     coef, *_ = np.linalg.lstsq(basis, values, rcond=None)
-    return np.column_stack([np.ones(len(points)), points]) @ coef
+    return np.column_stack([np.ones(len(points)), (points - centre) @ directions.T]) @ coef
 
 
 # What a held region split into pieces means, said without a number to copy into the plan (a
