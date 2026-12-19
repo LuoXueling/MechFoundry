@@ -5789,15 +5789,17 @@ with conversation_panel:
                                 LINEAR_SOLVERS,
                                 index=LINEAR_SOLVERS.index(
                                     stored_solver if stored_solver in LINEAR_SOLVERS
-                                    else "jaxamg"
+                                    else "gmg"
                                 ),
                                 format_func=LINEAR_SOLVER_LABELS.get,
                                 help=(
-                                    "The AMG solve inside each Newton step. JAX-AMG is "
-                                    "the default. pyamgx runs the same AMG but keeps its "
-                                    "last iterate when AMGX stops short, so Newton's "
-                                    "residual decides; try it when JAX-AMG reports a "
-                                    "stalled or ill-conditioned linear solve."
+                                    "The linear solve inside each Newton step. Geometric "
+                                    "multigrid is the default; it falls back to AMG on its "
+                                    "own when a solve fails. JAX-AMG skips multigrid. "
+                                    "pyamgx runs the same AMG but keeps its last iterate "
+                                    "when AMGX stops short, so Newton's residual decides; "
+                                    "try it when JAX-AMG reports a stalled or "
+                                    "ill-conditioned linear solve."
                                 ),
                             )
                         gd_lr = defaults["gd_lr"]
