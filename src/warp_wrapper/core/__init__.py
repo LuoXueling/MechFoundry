@@ -17,6 +17,11 @@ from . import (
     analytical_sdf,
 )  # noqa: F401
 
+# Create each GPU's context here, on one thread. Warp 1.17 creates it on first use without a lock,
+# so the parallel load below raced to do it and segfaulted in libcuda on some cold starts.
+for _device in wp.get_cuda_devices():
+    _device.context
+
 _n_workers = min(max(_os.cpu_count() // 2, 1), 16)
 wp.load_module(recursive=True, max_workers=_n_workers)
 
