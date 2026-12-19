@@ -62,7 +62,7 @@ def log(*args, **kwargs):
 
     # Write to file if specified
     if output_file is not None:
-        with open(output_file, "a") as file:
+        with open(output_file, "a", encoding="utf-8") as file:
             _kwargs.update(dict(file=file))
             if len(args) == 0:
                 print(*args, **_kwargs)
@@ -98,7 +98,7 @@ class FieldLog:
 
     def flush(self):
         if self._pending:
-            with open(self.output_file, "a") as file:
+            with open(self.output_file, "a", encoding="utf-8") as file:
                 file.write("\n".join(self._pending) + "\n")
             self._pending.clear()
 
