@@ -145,3 +145,50 @@ def test_a_built_body_whose_load_sits_by_its_hold_is_marked(tmp_path, monkeypatc
     regions(0.1 * brief)
     monkeypatch.setattr(drive, "body_provenance", lambda s: "triposg")
     assert drive.lever_shortfall(session, plan) is None
+
+
+HOOK = ('## Use\nA coat on a wall hook.\n\nUse table: {"actions": {"A1": {"load": "coat", "state": "working", '
+        '"kind": "weight", "source": "derived: 5 kg x g x 2 x 1", "unit": "N", "direction": [0, -1, 0], '
+        '"enters": "arm", "held": ["wall fastening"]}}, "run": "working"}\n'
+        '## Contacts\n{"wall fastening": {"transmits": "force and moment", "kind": "fastening", "over_m": 0.08, '
+        '"member": "wall plate"}}\n## Load\nthe coat, down\n'
+        '## Size and material\nReal mass: 0.0121 kg\nReal thinnest member: 0.006 m\n'
+        'Real section (arm): rectangle 0.015 x 0.012 m\nGoverning material: PLA, E 2.4e+09 Pa\n'
+        'Real extents: 0.03 x 0.06 x 0.1 m\nLoad path: {"arm": "series", "wall plate": "series"}\n')
+
+
+def test_an_arm_square_off_its_wall_plate_is_not_marked_by_the_series_default(tmp_path, monkeypatch):
+    # run 18 (2026-12-19): a built coat hook, a 0.06 m arm square off a 0.1 m wall plate held on its
+    # back face, was marked "the load sits near its hold" at 0.0403 m against the default lever 0.1 m,
+    # the two members laid end to end along the largest extent.  Its brief, regions and force as run.
+    session = _session(tmp_path, "")
+    (session / "operator" / "brief.md").write_text(HOOK)
+    table, _ = drive.use_table(session / "operator")
+    assert drive.row_lever(table, "A1") == 0.1                 # the default the effects keep
+    assert drive.shortfall_lever(table, "A1") == 0.05          # the check's: the arm's own share
+    plan = {"contacts": {"wall fastening": {"transmits": "force and moment", "regions": ["wall_fastening"]}},
+            "loads": {"A1": {"regions": ["arm_traction"]}},
+            "values": {"neumann_values": {"arm_traction": {"force": [0.0, -98.0665, 0.0]}}}}
+    (session / "boundary_conditions").mkdir()
+
+    def regions(load):
+        lib.write_json(session / "boundary_conditions" / "resolved.json", {"regions": [
+            {"name": "wall_fastening", "category": "dirichlet", "centroid": [0.0148, 0.0499, 0.0], "area": 0.00292},
+            {"name": "arm_traction", "category": "neumann", "centroid": load, "area": 0.00033}]})
+
+    monkeypatch.setattr(drive, "body_provenance", lambda s: "built")
+    regions([0.0149, 0.0318, 0.036])               # 0.0403 m off the hold's centroid, 0.036 m across the force
+    assert drive.lever_shortfall(session, plan) is None
+    assert not any(s.startswith(drive.LEVER_SAID) for s in drive.runner_simplifications(session, plan, []))
+    # a stand-in whose load sits on the plate by its hold is still marked, by its arm across the force
+    regions([0.0149, 0.0318, 0.008])
+    said = drive.lever_shortfall(session, plan)
+    assert said and said.startswith(drive.LEVER_SAID) and "across the force" in said
+    # a load straight below the hold's centroid bends nothing, however far down
+    regions([0.0148, 0.0049, 0.0])
+    assert drive.lever_shortfall(session, plan)
+    # a stated lever_m stays the brief's lever
+    (session / "operator" / "brief.md").write_text(HOOK.replace('"enters": "arm"', '"enters": "arm", "lever_m": 0.1'))
+    regions([0.0149, 0.0318, 0.036])
+    said = drive.lever_shortfall(session, plan)
+    assert said and "against the brief's lever 0.1 m" in said

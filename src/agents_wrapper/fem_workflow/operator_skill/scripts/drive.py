@@ -16492,15 +16492,58 @@ def fem_against_runner(session: Path, declared: dict[str, Any]) -> dict[str, Any
 
 
 # A built stand-in whose load sits by its hold (a strict failure): the case solved no
-# governing bending.  The case's lever (the governing run row's load-region centroid to the nearest
-# held region's centroid) under LEVER_SHARE of the brief's own lever for that row (its lever_m, else
-# the default from the Real extents and the Load path, ``row_lever``) is listed with the verdict's
-# simplifications.  A warning only: nothing is refused.
+# governing bending.  The case's lever is the governing run row's bending arm: the part across the
+# row's applied force (``applied_line``) of its load-region centroid's distance to the nearest held
+# region's centroid (the straight distance when the plan gives no force).  The brief's lever is the
+# row's lever_m when it gives one (authoritative), else ``shortfall_lever``: the default (``row_lever``)
+# no longer than the entry member's own length.  The default puts the Load path's members in series
+# along the largest Real extent, so a two-member path's lever is the whole object; an L is not so
+# laid out, and run 18's coat hook (a 0.06 m arm square off a 0.1 m wall plate, the hold on the
+# plate) was marked at 0.0403 m against that default 0.1 m (2026-12-19).  The case's lever under
+# LEVER_SHARE of the brief's is listed with the verdict's simplifications.  A warning only: nothing
+# is refused.
 LEVER_SHARE = 0.5
 LEVER_SAID = "the load sits near its hold; the governing bending is not represented"
 
 
+def shortfall_lever(table: dict[str, Any], key: str) -> float:
+    """The brief's lever ``lever_shortfall`` holds a row's case to: its ``lever_m`` as given, else
+    the default (``row_lever``) capped at the entry member's own length.  The table gives no member
+    a size of its own (the Real section is a cross-section), so that length is the largest Real
+    extent over the Load path's member count, the equal members the default assumes.  Being a cap,
+    it only takes warnings away: it is the load's own member, however the members turn, where the
+    default lays them end to end (a one-member path, or a row held on its entry member, keeps the
+    default).  Only this check uses it; the effects and the runner's case keep ``row_lever``."""
+    given = table.get("levers", {}).get(key)
+    if given is not None:
+        return float(given)
+    default = row_lever(table, key)
+    members = table.get("members") or {}
+    reach = max(table.get("extents") or [0.0])
+    return min(default, reach / len(members)) if members and reach > 0 else default
+
+
+def applied_line(session: Path, plan: dict[str, Any], names: list[str]):
+    """The unit line of the force the case applies on the regions ``names`` (the runner's
+    TABLE_VALUES forces, else the plan's neumann_values, as ``region_levers`` reads them), or None
+    without one."""
+    import numpy as np
+    forces = (lib.read_json(lib.operator_dir(session) / TABLE_VALUES, {}) or {}).get("forces") or {}
+    named = (plan.get("values") or {}).get("neumann_values") or {}
+    total = np.zeros(3)
+    for n in names:
+        value = forces.get(n)
+        if value is None and isinstance(named.get(n), dict):
+            value = named[n].get("force")
+        if isinstance(value, list) and len(value) == 3 and all(_number(c) is not None for c in value):
+            total += np.asarray(value, dtype=float)
+    norm = float(np.linalg.norm(total))
+    return total / norm if norm > 0 else None
+
+
 def lever_shortfall(session: Path, plan: dict[str, Any]) -> str | None:
+    """LEVER_SAID with the row's numbers when a built body's case lever (its bending arm, across
+    the applied force) is under LEVER_SHARE of the brief's (``shortfall_lever``), else None."""
     import numpy as np
     if body_provenance(session) != "built":
         return None
@@ -16517,17 +16560,19 @@ def lever_shortfall(session: Path, plan: dict[str, Any]) -> str | None:
         names = [n for n in bound.get("regions") or [] if n in by_name]
         if unit == "N m" or not size or not names:
             continue                   # a twist, a row unbound or on the acceleration
-        brief = row_lever(table, key)
+        brief = shortfall_lever(table, key)
         if brief <= 0 or (best is not None and abs(size) * brief <= best[0]):
             continue
         areas = [float(by_name[n].get("area") or 1.0) for n in names]
         at = np.average([np.asarray(by_name[n]["centroid"], dtype=float) for n in names], axis=0, weights=areas)
-        case = min(float(np.linalg.norm(at - h)) for h in held)
-        best = (abs(size) * brief, brief, case, key)
+        gap = min((at - h for h in held), key=lambda g: float(np.linalg.norm(g)))
+        line = applied_line(session, plan, names)
+        case = float(np.linalg.norm(gap if line is None else gap - (gap @ line) * line))
+        best = (abs(size) * brief, brief, case, key, line is not None)
     if best is None or best[2] >= LEVER_SHARE * best[1]:
         return None
-    return (f"{LEVER_SAID} (row {best[3]}: {best[2]:.3g} m from its hold in the case against the brief's lever "
-            f"{best[1]:.3g} m)")
+    return (f"{LEVER_SAID} (row {best[3]}: {best[2]:.3g} m from its hold"
+            f"{' across the force' if best[4] else ''} in the case against the brief's lever {best[1]:.3g} m)")
 
 
 def runner_simplifications(session: Path, declared: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
