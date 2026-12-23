@@ -114,6 +114,16 @@ params = dotdict(
     # (NeoHookean on a degree-1 Tetmesh, float64 solve; costs 10-20 % more GPU memory),
     # float32 for every other field (Nitsche: a recovery step only).  True / False force it.
     tangent_f64=None,
+    # PSD projection of the elastic tangent in the near-void halo.  At quadrature
+    # points with phi below this value, the values-only tangent replaces the
+    # neo-Hookean dP/dF of the volume term by its nearest PSD matrix (negative
+    # eigenvalues clamped to 0, through the SVD of F).  Crushed halo elements
+    # are indefinite under compression, and their phi_floor-scaled inertia does
+    # not mask it.  The residual is unchanged, so solutions are unchanged; only
+    # Newton directions change.  None: off (exact tangent everywhere); "all":
+    # every point (projected Newton, which projects every element).  Not
+    # applied on the fem.integrate fallback or on P1 tets.
+    tangent_psd_phi_threshold=None,
     # Symmetric Jacobi scaling of the assembled system before the Krylov solve.
     # Nitsche penalties on sliver boundary elements push row magnitudes thousands
     # of times above the elastic terms, which stalls CG in single precision; a

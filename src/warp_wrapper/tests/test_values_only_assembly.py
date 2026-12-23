@@ -568,3 +568,140 @@ class TestGaussPoints:
             pts = wp.to_torch(arr)
             assert pts.dtype == t
             assert torch.equal(pts, exact.unsqueeze(0).expand_as(pts))
+
+
+# ---------------------------------------------------------------------------
+# PSD projection of the halo tangent (tangent_psd_phi_threshold)
+# ---------------------------------------------------------------------------
+def _psd_assemble(s, amp=0.15):
+    """K's (keys, values) at a compressive smooth u, and the assembler."""
+    from core.fast_assembly import values_only_tangent
+
+    _set_smooth_u(s, amp=amp)
+    vot = values_only_tangent(s)
+    assert vot is not None, getattr(s, "_values_only_logged", None)
+    K = vot.assemble(s)
+    keys, vals = _keys_and_values(K)
+    return keys, vals.clone(), K, vot
+
+
+def _psd_nodes(vot, conn, rag=None):
+    """Nodes of the elements that hold a point with a PSD slot."""
+    e = torch.nonzero((wp.to_torch(vot.psd_slot).reshape(-1, 8) >= 0).any(dim=1)).squeeze(1)
+    if rag is not None and vot._psd_rslot_t is not None and vot._psd_rslot_t.numel():
+        re = wp.to_torch(rag.elem).long()[vot._psd_rslot_t.long() >= 0]
+        e = torch.unique(torch.cat([e, re]))
+    return torch.unique(conn[e.long()].reshape(-1).long())
+
+
+def _check_psd_field(K_off, K_on, vot, conn, rag=None):
+    """The body is untouched, the halo changed, K_on - K_off is PSD."""
+    (ko, vo, Ko), (kn, vn, Kn) = K_off, K_on
+    assert torch.equal(ko, kn)
+    assert vot.psd_points > 0
+    assert int((wp.to_torch(vot.psd_rec) >= 0).sum()) > 0, "no compressed halo point was indefinite"
+    nodes = _psd_nodes(vot, conn, rag)
+    halo = torch.zeros(Ko.nrow, dtype=torch.bool, device=ko.device)
+    halo[nodes.to(ko.device)] = True
+    r, c = ko // Ko.ncol, ko % Ko.ncol
+    body = ~(halo[r] & halo[c])
+    assert body.any()
+    assert torch.equal(vo[body], vn[body]), "a block away from the halo changed"
+    assert not torch.equal(vo[~body], vn[~body])
+    # every point adds w_vol * (nearest PSD - dP/dF), w_vol >= 0
+    if Kn.scalar_type == wp.float64:
+        D = bsr_copy(Kn)
+        bsr_axpy(Ko, D, alpha=-1.0, beta=1.0)
+        g = torch.Generator(device="cpu").manual_seed(0)
+        for _ in range(4):
+            x = torch.randn(Kn.nrow, 3, generator=g, dtype=torch.float64).cuda()
+            y = wp.zeros(Kn.nrow, dtype=wp.vec3d, device="cuda")
+            bsr_mv(D, wp.from_torch(x, dtype=wp.vec3d), y, alpha=1.0, beta=0.0)
+            q = float((x * wp.to_torch(y)).sum())
+            assert q >= -1e-12 * float(torch.linalg.norm(x) * torch.linalg.norm(wp.to_torch(y)))
+
+
+def check_element_mask(make, rag=False):
+    """The element-mask hook's checks, for a solver factory *make(**params)*."""
+    off = _psd_assemble(make())[:3]
+    every = _psd_assemble(make(tangent_psd_phi_threshold="all"))[1]
+    s = make()
+    n = int(s._prev_octree_elements.shape[0])
+    s.tangent_psd_element_mask = torch.ones(n, dtype=torch.bool, device="cuda")
+    assert torch.equal(_psd_assemble(s)[1], every)
+    # the elements of the halo points below 0.2 (some compressed ones are indefinite)
+    t = make(tangent_psd_phi_threshold=0.2)
+    vot = _psd_assemble(t)[3]
+    sel = (wp.to_torch(vot.psd_slot).reshape(-1, 8) >= 0).any(dim=1)
+    if rag:
+        sel[wp.to_torch(vot.rag.elem).long()[vot._psd_rslot_t.long() >= 0]] = True
+    state = {"mask": sel}
+    s = make()
+    s.tangent_psd_element_mask = lambda: state["mask"]
+    on = _psd_assemble(s)
+    _check_psd_field(off, on[:3], on[3], s._prev_octree_elements, rag=on[3].rag if rag else None)
+    state["mask"] = torch.zeros(n, dtype=torch.bool, device="cuda")
+    assert torch.equal(_psd_assemble(s)[1], off[1])
+
+
+class TestPSDProjection:
+    def test_point_tangent(self):
+        """The projected 9x9 dP/dF is the eigenvalue-clamped one (PSD) at
+        compressed F, and is not touched where dP/dF is PSD."""
+        from core.fast_assembly import psd_point_tangent
+
+        rng = np.random.default_rng(3)
+
+        def rot():
+            q, _ = np.linalg.qr(rng.standard_normal((3, 3)))
+            return q * np.sign(np.linalg.det(q))
+
+        Fs = [rot() @ np.diag(s) @ rot().T for s in ([0.5, 0.6, 0.7], [0.3, 0.9, 1.0], [0.4, 0.4, 0.4], [1.2, 1.1, 1.05])]
+        Fs += [np.eye(3) + 0.5 * rng.standard_normal((3, 3)) for _ in range(60)]
+        Fs = np.array([F for F in Fs if np.linalg.det(F) > 0.05])
+        mu, kappa = 3.0, 7.0
+        C = psd_point_tangent(Fs, mu, kappa, project=False)
+        Cp = psd_point_tangent(Fs, mu, kappa, project=True)
+        n_indef = 0
+        for c, cp in zip(C, Cp):
+            sc = np.abs(c).max()
+            assert np.abs(c - c.T).max() <= 1e-12 * sc
+            w, Q = np.linalg.eigh(c)
+            clamp = (Q * np.maximum(w, 0.0)) @ Q.T
+            assert np.abs(cp - clamp).max() <= 1e-12 * sc
+            assert np.linalg.eigvalsh(0.5 * (cp + cp.T)).min() >= -1e-12 * sc
+            if w.min() < -1e-9 * sc:
+                n_indef += 1
+            elif w.min() > 1e-9 * sc:
+                assert np.array_equal(c, cp)
+        assert n_indef >= 3  # the uniformly compressed F at least
+
+    @pytest.mark.parametrize("f64", [False, True])
+    def test_off_bit_identical_and_body_unchanged(self, tmp, octree, f64):
+        """None (off) and a threshold no point falls below give the same K
+        bit for bit; with a threshold, only blocks of halo elements change,
+        and by a PSD matrix."""
+        off = _psd_assemble(_solver(tmp, octree, tangent_f64=f64))[:3]
+        none = _psd_assemble(_solver(tmp, octree, tangent_f64=f64, tangent_psd_phi_threshold=0.0))
+        assert none[3].psd_points == 0
+        assert torch.equal(off[1], none[1])
+        s = _solver(tmp, octree, tangent_f64=f64, tangent_psd_phi_threshold=0.2)
+        on = _psd_assemble(s)
+        _check_psd_field(off, on[:3], on[3], s._prev_octree_elements)
+
+    def test_all_points(self, tmp, octree):
+        """"all" gives every point a slot (projected Newton everywhere); K
+        changes only where dP/dF is not PSD, with the same pattern."""
+        off = _psd_assemble(_solver(tmp, octree, tangent_f64=True))[:3]
+        s = _solver(tmp, octree, tangent_f64=True, tangent_psd_phi_threshold="all")
+        on = _psd_assemble(s)
+        vot = on[3]
+        assert vot.psd_points == 8 * int(s._prev_octree_elements.shape[0])
+        assert int((wp.to_torch(vot.psd_rec) >= 0).sum()) > 0
+        assert torch.equal(off[0], on[0]) and not torch.equal(off[1], on[1])
+
+    def test_element_mask(self, tmp, octree):
+        """``tangent_psd_element_mask``: every element is "all" bit for bit;
+        a subset changes only its elements' blocks, by a PSD matrix; a
+        callable is read at every assembly (an empty mask is off)."""
+        check_element_mask(lambda **kw: _solver(tmp, octree, tangent_f64=True, **kw))
