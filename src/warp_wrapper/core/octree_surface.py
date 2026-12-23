@@ -1389,13 +1389,19 @@ class SurfaceMesh:
     vertex: ``point * 3 + axis``, with ``point`` the C-order index of the
     edge's lower end in the cube lattice padded by one point on each side
     (``(2^D + 3)^3`` points; identical edges get identical keys in any cut of
-    the same depth).
+    the same depth).  ``verts_lattice [V, 3]`` float64 are the same vertices
+    in the cut's finest-lattice units, as marching cubes computed them (its
+    float32 coordinates minus the pad, held exactly), for locating them in a
+    cut without undoing the frame map: ``verts`` is ``frame.origin +
+    verts_lattice * spacing`` (None in a ``SurfaceMesh`` built without
+    them).
     """
 
     verts: torch.Tensor
     faces: torch.Tensor
     vert_edge_key: torch.Tensor
     topology: SurfaceTopology
+    verts_lattice: Optional[torch.Tensor] = None
 
 
 def extract_finest_surface(cut, outside: Optional[float] = None, hier=None) -> SurfaceMesh:
@@ -1421,8 +1427,9 @@ def extract_finest_surface(cut, outside: Optional[float] = None, hier=None) -> S
         outside = OUTSIDE_FACTOR * N * float(sp_h.max())
     sp = sparse_lattice_surface(ijk, sdf, el, (N + 1,) * 3, outside, pad=1)
     org = torch.tensor(cut.frame.origin, dtype=torch.float64, device=cut.device)
-    verts = org + (sp.verts_idx.to(torch.float64) - 1.0) * sp_h
+    lat = sp.verts_idx.to(torch.float64) - 1.0
+    verts = org + lat * sp_h
     topo = surface_topology(sp.faces, verts)
     topo.notes["coarse_crossings"] = sp.coarse_crossings
     topo.notes["sparse"] = sp.stats
-    return SurfaceMesh(verts, sp.faces, sp.edge_key, topo)
+    return SurfaceMesh(verts, sp.faces, sp.edge_key, topo, lat)

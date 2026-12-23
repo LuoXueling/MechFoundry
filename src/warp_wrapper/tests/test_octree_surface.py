@@ -580,6 +580,23 @@ def test_extract_finest_surface_of_a_cut():
     assert torch.equal(surf.faces, f)
     assert float((surf.verts - v.double()).abs().max()) < 1e-5 * 2.0 / 64 * 64
     assert bool((surf.vert_edge_key[1:] > surf.vert_edge_key[:-1]).all())
+    # lattice coordinates: the marching-cubes float32 values, verts is built
+    # from them, and each vertex lies on the lattice edge its key names
+    # (lower end + t along the axis; the other two to float32 rounding)
+    lat = surf.verts_lattice
+    assert lat.dtype == torch.float64 and lat.shape == surf.verts.shape
+    assert torch.equal(lat.float().double(), lat)
+    org = torch.tensor(cut.frame.origin, dtype=torch.float64)
+    sp = torch.tensor(cut.frame.spacing, dtype=torch.float64)
+    assert torch.equal(surf.verts, org + lat * sp)
+    n = (1 << cut.depth) + 3
+    point, axis = surf.vert_edge_key // 3, surf.vert_edge_key % 3
+    lower = torch.stack([point // (n * n), (point // n) % n, point % n], dim=1) - 1
+    t = lat - lower.double()
+    along = t.gather(1, axis.view(-1, 1)).squeeze(1)
+    t.scatter_(1, axis.view(-1, 1), 0.0)
+    assert float(t.abs().max()) < 1e-6 * n
+    assert bool(((along >= 0) & (along <= 1)).all())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
