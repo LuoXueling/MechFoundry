@@ -818,16 +818,17 @@ def element_pair_keys(el: torch.Tensor, n_nodes: int, slave_table, keep_slaves: 
     cnt = torch.zeros(max(M, 1), dtype=torch.int64, device=dev)
     size = torch.zeros(max(M, 1), dtype=torch.int32, device=dev)
     wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
     parts = []
     if M:
-        wp.launch(_k_elem_sets, dim=M, device=wdev, inputs=[
+        wp.launch(_k_elem_sets, dim=M, device=wdev, stream=stream, inputs=[
             _wt(el.long().contiguous(), wp.int64), _wt(srow, wp.int64), _wt(smast, wp.int64), _wt(sw, wp.float64),
             int(slave_table is not None), int(bool(keep_slaves)), _wt(sets, wp.int64), _wt(size, wp.int32),
             _wt(cnt, wp.int64)])
         off = torch.cumsum(cnt[:M], 0) - cnt[:M]
         total = int(cnt[:M].sum())
         keys = torch.empty(max(total, 1), dtype=torch.int64, device=dev)
-        wp.launch(_k_elem_pairs, dim=M, device=wdev, inputs=[
+        wp.launch(_k_elem_pairs, dim=M, device=wdev, stream=stream, inputs=[
             _wt(sets, wp.int64), _wt(size, wp.int32), _wt(off.contiguous(), wp.int64), n, _wt(keys, wp.int64)])
         parts.append(keys[:total])
     if diag:
@@ -2021,13 +2022,15 @@ def _want_light(cache) -> bool:
     return last <= first + max(2, first // 4)
 
 
-def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None):
+def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None, raise_errors: bool = False):
     """New tangent values: build the hierarchy if needed, then ``update_values``.
 
     Light updates (``GMGHierarchy.update_values(light=True)``) are used while
     ``_want_light`` allows; ``full=True`` forces a full one, ``lanczos_steps``
-    a full one with cold λmax estimates of that many steps.  Never raises: a
-    failure disables GMG for this mesh and the solves use the fallback backend.
+    a full one with cold λmax estimates of that many steps.  A failure
+    disables GMG for this mesh and the solves use the fallback backend; with
+    ``raise_errors`` it is raised instead and the mesh keeps GMG (no float64
+    retry), for a caller that counts it as the failure of one solve.
     """
     if cache is None or cache.get("disabled"):
         return False
@@ -2050,6 +2053,9 @@ def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None):
         cache["timings"]["update_detail"] = dict(h._timings)
         return True
     except Exception as e:  # noqa: BLE001 - every GMG failure falls back
+        if raise_errors:
+            cache["force_full"] = True
+            raise
         h = cache.get("hierarchy")
         if h is not None and h._precision == "f32" and h.opts.precision is None:
             # A float32 Galerkin product can lose positive (semi-)definiteness
@@ -2138,15 +2144,21 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                     return None
                 continue
             if isinstance(err, IndefinitePreconditioner) and not escalated:
-                # K is SPD, so a Chebyshev interval missed λmax of D⁻¹A: the
+                # If K is SPD, a Chebyshev interval missed λmax of D⁻¹A: the
                 # Ritz value of a short Lanczos run fell short of it by more
                 # than cheb_hi_factor.  Re-estimate with a converged run, retry.
+                # If that run fails (K itself indefinite: non-positive
+                # curvature), this solve fails with the original error, as
+                # without the re-estimate; the mesh keeps GMG.
                 escalated = True
                 steps = 4 * h.opts.lanczos_steps
                 _log(cache, f"[GMG] V-cycle not positive definite; re-estimating λmax "
                             f"with {steps} cold Lanczos steps and retrying")
-                if not update(cache, K, lanczos_steps=steps):
-                    return None
+                try:
+                    update(cache, K, lanczos_steps=steps, raise_errors=True)
+                except Exception as e2:  # noqa: BLE001
+                    _log(cache, f"[GMG] λmax re-estimate failed ({type(e2).__name__}: {e2})")
+                    break
                 continue
             break
         if err is not None:

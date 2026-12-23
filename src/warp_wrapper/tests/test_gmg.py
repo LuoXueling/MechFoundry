@@ -660,3 +660,48 @@ def test_indefinite_vcycle_reestimates_lambda(cuts):
     assert cache["last"]["converged"] and cache["last"]["true_rel"] < 2e-8
     for a, b in zip(lam, [lev.lam for lev in h.levels[:-1]]):
         assert b >= 0.97 * a, (lam, [lev.lam for lev in h.levels[:-1]])
+
+
+def test_failed_lambda_reestimate_fails_one_solve_only(cuts):
+    """An indefinite K: the V-cycle is indefinite and the λmax re-estimate
+    fails too (non-positive curvature in Lanczos).  That solve falls back with
+    the original IndefinitePreconditioner logged (the evidence the
+    float64-tangent retry looks for), and the mesh keeps GMG: no float64
+    hierarchy retry, not disabled, the next update a full one."""
+    import re
+
+    import core.gmg as gm
+
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s)
+    h._lanczos_lambda_max = lambda lev, diag=None, steps=None: 0.5 * lev.lam
+    for lev in h.levels[:-1]:
+        h._setup_smoother(lev)
+    del h._lanczos_lambda_max
+    h._graph = None
+    upd = h.update_values
+
+    def failing_update(K, light=False, lanczos_steps=None):
+        if lanczos_steps is not None:
+            raise RuntimeError("GMG level 0: non-positive curvature in Lanczos (matrix not SPD)")
+        return upd(K, light=light, lanczos_steps=lanczos_steps)
+
+    h.update_values = failing_update
+    log = []
+
+    class _Field:
+        def log(self, msg):
+            log.append(msg)
+
+    field = _Field()
+    cache = dict(field_ref=lambda: field, hierarchy=h, options={}, tol=1e-8, maxiter=200,
+                 fallback="amgx", refresh_every=8, disabled=None, update_count=1, K_outer=None,
+                 timings={}, last={}, history=[])
+    precision = h.opts.precision
+    assert gm.solve(s["K"], s["b"], cache) is None
+    assert not cache["disabled"] and cache["force_full"]
+    assert h.opts.precision == precision and "precision" not in cache["options"]
+    # models.GMG_INDEFINITE (src/agents_wrapper/fem_workflow/models.py)
+    evidence = re.compile(r"\[GMG\] (?:solve failed|disabled on this mesh) \(.*?"
+                          r"(?:not positive (?:semi-)?definite|non-positive diagonal)")
+    assert any(evidence.search(m) for m in log), log

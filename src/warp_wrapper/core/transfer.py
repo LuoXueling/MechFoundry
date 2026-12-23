@@ -1310,7 +1310,8 @@ def interp_rows(cut: OctreeCut, u: torch.Tensor) -> InterpRows:
     err = torch.zeros(1, dtype=torch.int32, device=dev)
     if P and cut.n_elems:
         e_in = torch.full((P,), -2, dtype=torch.int64, device=dev)
-        wp.launch(_k_interp_rows, dim=P, device=wdev, inputs=_cut_arrays(cut)["args"] + [
+        stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+        wp.launch(_k_interp_rows, dim=P, device=wdev, stream=stream, inputs=_cut_arrays(cut)["args"] + [
             _w(u, wp.vec3d), _w(e_in, wp.int64), 1, _w(cols, wp.int64), _w(ws, wp.float64), _w(cnt, wp.int32),
             _w(elem, wp.int64), _w(err, wp.int32)])
     return InterpRows(elem[:P], cols[:P], ws[:P], cnt[:P], err)

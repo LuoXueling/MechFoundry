@@ -480,6 +480,26 @@ def test_lattice_extent_equals_node_reductions():
     assert _lattice_extent(d, torch.as_tensor(d["nodes"], dtype=torch.float32)) is None
 
 
+def test_moved_nodes_do_not_use_the_stale_cut():
+    """A caller that moves the nodes but keeps the cut reference (same counts
+    and frame): ``_lattice_extent`` returns None (the node reductions are
+    used) and ``exact_node_positions`` does not return the cut's positions."""
+    from core.abstract_field import _lattice_extent
+    from core.octree_cut import exact_node_positions, referenced_cut
+
+    for name, d in _keyed_dicts().items():
+        fr = LatticeFrame.from_dict(d["frame"])
+        nodes = torch.as_tensor(d["nodes"]).clone()
+        h = torch.tensor(fr.spacing, dtype=nodes.dtype)
+        nodes[:, 0] += 3.0 * h[0]  # a rigid shift of three finest cells: every node still on the lattice
+        moved = dict(d, nodes=nodes)
+        assert referenced_cut(moved) is not None, name
+        assert _lattice_extent(moved, nodes.to(torch.float32)) is None, name
+        pos = exact_node_positions(moved)
+        if pos is not None:
+            assert (pos - nodes.to(pos.dtype)).abs().max() <= 1e-3 * float(h.max()), name
+
+
 # ---------------------------------------------------------------------------
 # Region requests
 # ---------------------------------------------------------------------------
@@ -692,21 +712,42 @@ def _ref_point_cells(t, pts, dilate):
     return torch.unique(morton_encode(c[ok], L))
 
 
-def test_point_cells_without_host_read():
-    """The point-set codes (repeats and int64-max sentinels allowed) are the
-    unique codes of the old construction, and ``meets`` gives the same."""
+def _ref_point_hits(t, pts, dilate):
+    """The number of (point, cell) hits of ``_ref_point_cells`` before its
+    ``unique``."""
+    L = max(t.level, 0)
+    s = float(1 << (t.depth - L))
+    n = 1 << L
+    u = t.frame.to_lattice(pts)
+    r = dilate / t.sp
+    a = (torch.ceil((u - r) / s) - 1).clamp(0, n - 1).long()
+    b = torch.floor((u + r) / s).clamp(0, n - 1).long()
+    k = int((b - a + 1).max())
+    off = torch.stack(torch.meshgrid(*(torch.arange(k),) * 3, indexing="ij"), -1).reshape(-1, 3)
+    c = a.unsqueeze(1) + off.unsqueeze(0)
+    ok = (c <= b.unsqueeze(1)).all(-1)
+    lo = c.to(torch.float64) * s
+    gap = torch.clamp(torch.maximum(lo - u.unsqueeze(1), u.unsqueeze(1) - (lo + s)), min=0)
+    ok &= (gap * t.sp).norm(dim=-1) <= dilate * (1 + 1e-12) + 1e-300
+    return int(ok.sum())
+
+
+def test_point_cells_without_window_read():
+    """The point-set codes (repeats allowed) are the unique codes of the old
+    construction, no more of them than the old construction's hits (no
+    filler for window cells that miss), and ``meets`` gives the same."""
     depth = 6
     hier = _hier("sphere", depth)
     fr = hier.frame
     L = fr.domain_length
     g = torch.Generator().manual_seed(2)
     pts = (torch.rand(40, 3, generator=g, dtype=torch.float64) - 0.5) * L
-    big = torch.iinfo(torch.long).max
     for level, dilate in ((6, 0.0), (5, 0.03 * L), (4, 0.2 * L), (3, 0.0), (6, 0.11 * L)):
         t = OC._RegionTest(LevelRequest(PointSet(pts), level, dilate=dilate), fr, depth, "cpu")
         got = t.codes
         assert bool((got[1:] >= got[:-1]).all())
-        assert torch.equal(torch.unique(got[got != big]), _ref_point_cells(t, pts, dilate))
+        assert torch.equal(torch.unique(got), _ref_point_cells(t, pts, dilate))
+        assert got.numel() <= _ref_point_hits(t, pts, dilate), (level, dilate)
         for l in range(0, t.level + 1):
             q = torch.arange(8**l)
             assert torch.equal(t.meets(q, l), OC._prefix_hit(_ref_point_cells(t, pts, dilate), q, t.level - l))

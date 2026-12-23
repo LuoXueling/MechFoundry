@@ -1472,7 +1472,9 @@ def exact_node_positions(d: dict, tol: float = 1e-3) -> Optional[torch.Tensor]:
     lattice point of the frame's cube, and the positions are then computed
     from the lattice coordinates (``LatticeFrame.positions``).  A dictionary
     that references its own cut (``referenced_cut``) gives them from the
-    cut's keys, with no check of the stored positions.  Returns ``None`` when
+    cut's keys when every stored node lies within ``tol`` finest cells of its
+    key's position (one device comparison, one host read); else the frame's
+    search below.  Returns ``None`` when
     the dictionary has no fitting frame (the caller keeps the stored
     positions).
     """
@@ -1484,9 +1486,14 @@ def exact_node_positions(d: dict, tol: float = 1e-3) -> Optional[torch.Tensor]:
         return None
     c = referenced_cut(d)
     if c is not None:
-        # the dictionary's own cut: its keys are the rounded positions in
-        # this frame, so no read-back to check them
-        return c.frame.positions(c.node_ijk)
+        # the dictionary's own cut: its keys should be the rounded positions
+        # in this frame; check that on the device (a caller that moved the
+        # nodes and kept the cut falls through to the search)
+        pos = c.frame.positions(c.node_ijk)
+        sp = torch.tensor(c.frame.spacing, dtype=pos.dtype, device=pos.device)
+        dev = (nodes.to(device=pos.device, dtype=pos.dtype) - pos).abs() / sp
+        if bool(dev.amax() <= tol):
+            return pos
     candidates = []
     if d.get("frame") is not None:
         try:
@@ -2128,10 +2135,10 @@ class _RegionTest:
 
     def _point_cells(self, pts, dilate):
         """Sorted level-``self.level`` codes of cells within ``dilate`` of a
-        point.  Codes may repeat and the array ends with ``int64`` max
-        sentinels (``_prefix_hit`` ignores both), so nothing waits for the
-        device: the window ``k`` per axis is bounded on the host
-        (``2 r / s + 3`` cells) instead of read back."""
+        point.  Codes may repeat (``_prefix_hit`` ignores repeats).  The
+        window ``k`` per axis is bounded on the host (``2 r / s + 3`` cells)
+        instead of read back; each chunk keeps only its hits, so the output
+        holds no more codes than the hits."""
         L = max(self.level, 0)
         s = float(1 << (self.depth - L))
         n = 1 << L
@@ -2148,14 +2155,13 @@ class _RegionTest:
         ).reshape(-1, 3)
         out = []
         chunk = max(1, (1 << 22) // off.shape[0])
-        big = torch.iinfo(torch.long).max
         for i in range(0, pts.shape[0], chunk):
             c = a[i : i + chunk].unsqueeze(1) + off.unsqueeze(0)  # [p, k^3, 3]
             ok = (c <= b[i : i + chunk].unsqueeze(1)).all(-1)
             lo = c.to(torch.float64) * s
             gap = torch.clamp(torch.maximum(lo - u[i : i + chunk].unsqueeze(1), u[i : i + chunk].unsqueeze(1) - (lo + s)), min=0)
             ok &= (gap * self.sp).norm(dim=-1) <= dilate * (1 + 1e-12) + 1e-300
-            out.append(torch.where(ok, morton_encode(c.clamp(0, n - 1), L), big).reshape(-1))
+            out.append(morton_encode(c[ok], L))
         return torch.sort(torch.cat(out))[0]
 
     def meets(self, codes: torch.Tensor, l: int) -> torch.Tensor:
@@ -2872,6 +2878,8 @@ def _dense_leaves(hier, spec: CutSpec):
     D, B = hier.depth, hier.base_level
     dev = hier.device
     wdev = wp.device_from_torch(dev)
+    # torch's stream: the kernels read and write torch tensors in its order
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
     hv = _hier_view(hier)
     sv = _spec_view(hier, spec)
     offs, total = _level_offsets(D)
@@ -2888,7 +2896,7 @@ def _dense_leaves(hier, spec: CutSpec):
     check_bad = 1 if spec.can_coarsen() else 0
     for l in range(D):
         mode, hc, hn, h0, hcl, hp, he = hv.levels[l]
-        wp.launch(_k_split, dim=8**l, device=wdev, inputs=[
+        wp.launch(_k_split, dim=8**l, device=wdev, stream=stream, inputs=[
             l, D, offs[l], offs[l - 1] if l > 0 else 0, wf, wc,
             mode, hc, hn, h0, hcl, hp, he,
             dflt[0], dflt[1], dflt[2], eta_on, eta_tol, 1 if spec.keep_topology else 0, check_bad,
@@ -2897,7 +2905,7 @@ def _dense_leaves(hier, spec: CutSpec):
         mode, hc, hn, h0, _, _, _ = hv.levels[l]
         if l == 0 and B > 0:
             break
-        wp.launch(_k_balance, dim=8**l, device=wdev, inputs=[
+        wp.launch(_k_balance, dim=8**l, device=wdev, stream=stream, inputs=[
             l, offs[l], offs[l - 1] if l > 0 else 0, wf, 1 if l > 0 else 0,
             1 if l >= B else 0, mode, hc, hn, h0, wneed])
     info = torch.cat([bad.long(), need.long(), flags.sum().reshape(1).long()]).tolist()
@@ -2915,7 +2923,7 @@ def _dense_leaves(hier, spec: CutSpec):
     codes = torch.empty(cap, dtype=torch.int64, device=dev)
     lvls = torch.empty(cap, dtype=torch.int32, device=dev)
     count = torch.zeros(1, dtype=torch.int32, device=dev)
-    wp.launch(_k_dense_leaves, dim=total, device=wdev, inputs=[
+    wp.launch(_k_dense_leaves, dim=total, device=wdev, stream=stream, inputs=[
         D, wf, _wt(codes, wp.int64), _wt(lvls, wp.int32), _wt(count, wp.int32), cap])
     n = int(count.item())
     if n != cap:

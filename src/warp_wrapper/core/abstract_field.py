@@ -3686,7 +3686,9 @@ def _lattice_extent(octree, nodes_t):
     lies on the lattice of the smallest leaf size, and the smallest leaf
     spans one such step), so ``npa = (i_max - i_min) / s_min + 1`` (2 for a
     flat axis).  ``domain_lo`` / ``domain_span`` stay the device reductions;
-    ``span_host`` holds the same float32 values on the host.
+    ``span_host`` holds the same float32 values on the host.  The node
+    extremes come back in the same read and must equal the lattice's, else
+    the cut does not describe the nodes (they were moved) and None.
     """
     from .octree_cut import referenced_cut
 
@@ -3694,13 +3696,17 @@ def _lattice_extent(octree, nodes_t):
     if c is None or c.n_nodes == 0 or c.n_elems == 0 or nodes_t.dtype != torch.float32:
         return None
     ijk = c.node_ijk
-    info = torch.cat([ijk.amin(dim=0), ijk.amax(dim=0), c.elem_level.max().reshape(1).long()]).tolist()
-    lo_i, hi_i, lmax = info[:3], info[3:6], int(info[6])
+    lo_t = nodes_t.min(dim=0).values
+    hi_t = nodes_t.max(dim=0).values
+    info = torch.cat([ijk.amin(dim=0).double(), ijk.amax(dim=0).double(),
+                      c.elem_level.max().reshape(1).double(), lo_t.double(), hi_t.double()]).tolist()
+    lo_i, hi_i, lmax = [int(v) for v in info[:3]], [int(v) for v in info[3:6]], int(info[6])
     s_min = 1 << (c.depth - lmax)
     npa = tuple(2 if a == b else (b - a) // s_min + 1 for a, b in zip(lo_i, hi_i))
     fr = c.frame
     lo = np.array([o + float(i) * h for o, i, h in zip(fr.origin, lo_i, fr.spacing)], dtype=np.float32)
     hi = np.array([o + float(i) * h for o, i, h in zip(fr.origin, hi_i, fr.spacing)], dtype=np.float32)
-    lo_t = nodes_t.min(dim=0).values
-    return (npa, lo_t, nodes_t.max(dim=0).values - lo_t, hi - lo)
+    if (np.array(info[7:10], dtype=np.float32) != lo).any() or (np.array(info[10:13], dtype=np.float32) != hi).any():
+        return None
+    return (npa, lo_t, hi_t - lo_t, hi - lo)
 
