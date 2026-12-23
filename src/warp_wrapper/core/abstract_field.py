@@ -170,6 +170,50 @@ def _residual_precision_name(R):
     return "float64" if sc == wp.float64 else "float32"
 
 
+class _LazyMeshCache(dict):
+    """The per-mesh solver cache, with entries built at their first access.
+
+    ``lazy(key, build)`` registers an entry; indexing and ``get`` build it,
+    ``in`` counts it as present.  ``lazy_entry(mc, key)`` returns an entry only if it is built
+    (else None), for arguments that are passed but not used."""
+
+    def lazy(self, key, build):
+        dict.pop(self, key, None)
+        self.__dict__.setdefault("_pending", {})[key] = build
+
+    def _build(self, key):
+        value = self.__dict__["_pending"].pop(key)()
+        dict.__setitem__(self, key, value)
+        return value
+
+    def _pending_has(self, key):
+        return key in self.__dict__.get("_pending", {})
+
+    def __getitem__(self, key):
+        if self._pending_has(key):
+            return self._build(key)
+        return dict.__getitem__(self, key)
+
+    def get(self, key, default=None):
+        if self._pending_has(key):
+            return self._build(key)
+        return dict.get(self, key, default)
+
+    def __contains__(self, key):
+        return self._pending_has(key) or dict.__contains__(self, key)
+
+    def __setitem__(self, key, value):
+        self.__dict__.get("_pending", {}).pop(key, None)
+        dict.__setitem__(self, key, value)
+
+
+def lazy_entry(mc, key):
+    """``mc[key]`` if it is built already, else None (no build)."""
+    if isinstance(mc, _LazyMeshCache) and mc._pending_has(key):
+        return None
+    return mc.get(key)
+
+
 @dataclasses.dataclass
 class NewtonLineSearch:
     """What step() hands its ``_line_search`` hook for one Newton update.
@@ -411,13 +455,19 @@ class AbstractField:
         vecd_type = wp.types.vector(length=self.dim, dtype=_scalar)
         mc = self._mesh_cache
 
-        # Domains and test/trial functions
+        # Domains and test/trial functions.  The boundary side domain and its
+        # test/trial functions are built at their first use (_LazyMeshCache):
+        # the residual and the tangent never integrate over the boundary
+        # sides (Neumann loads are lumped to nodes), and every mesh build
+        # paid for them.
+        if not isinstance(mc, _LazyMeshCache):
+            mc = self._mesh_cache = _LazyMeshCache(mc)
         mc["domain"] = fem.Cells(geometry=self.geo)
-        mc["boundary"] = fem.BoundarySides(self.geo)
         mc["test"] = fem.make_test(space=self.space, domain=mc["domain"])
         mc["trial"] = fem.make_trial(space=self.space, domain=mc["domain"])
-        mc["bd_test"] = fem.make_test(space=self.space, domain=mc["boundary"])
-        mc["bd_trial"] = fem.make_trial(space=self.space, domain=mc["boundary"])
+        mc.lazy("boundary", lambda: fem.BoundarySides(self.geo))
+        mc.lazy("bd_test", lambda: fem.make_test(space=self.space, domain=mc["boundary"]))
+        mc.lazy("bd_trial", lambda: fem.make_trial(space=self.space, domain=mc["boundary"]))
 
         # Solver config
         mc["solver_type"] = str(self.params.get("linear_solver", "cg")).lower()
@@ -1203,8 +1253,8 @@ class AbstractField:
                 R = self._evaluate_residual(
                     mc["domain"],
                     mc["test"],
-                    mc["boundary"],
-                    mc["bd_test"],
+                    lazy_entry(mc, "boundary"),
+                    lazy_entry(mc, "bd_test"),
                     neumann_load=mc["neumann"],
                     body_force=mc["body"],
                 )
@@ -1303,8 +1353,8 @@ class AbstractField:
                 R_tape = self._evaluate_residual(
                     mc["domain"],
                     mc["test"],
-                    mc["boundary"],
-                    mc["bd_test"],
+                    lazy_entry(mc, "boundary"),
+                    lazy_entry(mc, "bd_test"),
                     neumann_load=mc["neumann"],
                     body_force=mc["body"],
                     tape=tape,
@@ -1897,8 +1947,8 @@ class AbstractField:
                 R_trial = self._evaluate_residual(
                     mc["domain"],
                     mc["test"],
-                    mc["boundary"],
-                    mc["bd_test"],
+                    lazy_entry(mc, "boundary"),
+                    lazy_entry(mc, "bd_test"),
                     neumann_load=mc["neumann"],
                     body_force=mc["body"],
                 )
@@ -3392,25 +3442,16 @@ class OctreeField(AbstractField):
                     positions=positions,
                 )
 
-            # Populate affine_constraints from hanging node data (torch int32 on GPU)
+            # Populate affine_constraints from hanging node data (torch int32
+            # on the solver's device, without a round trip through the host)
             self.affine_constraints = []
             edge_h = octree.get("edge_hanging", None)
             if edge_h is not None and len(edge_h) > 0:
-                edge_data = torch.as_tensor(
-                    edge_h.cpu() if hasattr(edge_h, "cpu") else edge_h,
-                    dtype=torch.int32,
-                ).to(
-                    self.device
-                )  # (H_e, 3)
+                edge_data = torch.as_tensor(edge_h).to(device=self.device, dtype=torch.int32)  # (H_e, 3)
                 self.affine_constraints.append((edge_data[:, 0], edge_data[:, 1:], 0.5))
             face_h = octree.get("face_hanging", None)
             if face_h is not None and len(face_h) > 0:
-                face_data = torch.as_tensor(
-                    face_h.cpu() if hasattr(face_h, "cpu") else face_h,
-                    dtype=torch.int32,
-                ).to(
-                    self.device
-                )  # (H_f, 5)
+                face_data = torch.as_tensor(face_h).to(device=self.device, dtype=torch.int32)  # (H_f, 5)
                 self.affine_constraints.append(
                     (face_data[:, 0], face_data[:, 1:], 0.25)
                 )
@@ -3462,9 +3503,15 @@ class OctreeField(AbstractField):
             # Store nodes/elements as GPU tensors for interpolation in load_octree_mesh
             self._prev_octree_nodes = nodes_t
             self._prev_octree_elements = elements_t
-            self._prev_octree_npa = self._infer_full_grid_size(nodes_t)
-            self._domain_lo = nodes_t.min(dim=0).values
-            self._domain_span = nodes_t.max(dim=0).values - self._domain_lo
+            lat = _lattice_extent(octree, nodes_t)
+            if lat is not None:
+                (self._prev_octree_npa, self._domain_lo, self._domain_span,
+                 self._domain_span_host) = lat
+            else:
+                self._prev_octree_npa = self._infer_full_grid_size(nodes_t)
+                self._domain_lo = nodes_t.min(dim=0).values
+                self._domain_span = nodes_t.max(dim=0).values - self._domain_lo
+                self._domain_span_host = None
 
             # Reset solver tracking state (matches parent _build_mesh_state)
             self.residual_history = []
@@ -3489,6 +3536,20 @@ class OctreeField(AbstractField):
             # Fall back to grid-based parent (no affine constraints)
             self.affine_constraints = []
             super()._build_mesh_state()
+
+    def _min_element_size_from_span(self):
+        """``min(span / (npa - 1))`` in float32, as a Python float (the finest
+        leaf edge of the mesh; ``NitscheNeoHookean`` sets
+        ``_min_element_size`` from it).  On the host when the span came from
+        the lattice (``_lattice_extent``): the same float32 operations."""
+        npa = list(self._prev_octree_npa)
+        host = getattr(self, "_domain_span_host", None)
+        if host is not None:
+            q = host / np.maximum(np.asarray(npa, dtype=np.float32) - np.float32(1), np.float32(1))
+            return float(q.min())
+        span = self._domain_span
+        npa_t = torch.tensor(npa, dtype=span.dtype, device=span.device)
+        return float((span / (npa_t - 1).clamp(min=1)).min())
 
     @staticmethod
     def _infer_full_grid_size(nodes_t):
@@ -3609,3 +3670,37 @@ class OctreeField(AbstractField):
 
         if old_state is not None:
             self._interpolate_displacement(*old_state)
+
+
+def _lattice_extent(octree, nodes_t):
+    """``(npa, domain_lo, domain_span, span_host)`` of a mesh dictionary from
+    its referenced cut's integer lattice, with one host read, or None (no
+    referenced cut: the caller uses ``_infer_full_grid_size`` and the node
+    extremes, which read every node coordinate back).
+
+    The values equal those formulas bit for bit: ``nodes.min/max`` along an
+    axis is the float32 position of the extreme lattice coordinate (positions
+    rise with the coordinate and rounding to float32 is monotone), computed
+    with the frame's float64 arithmetic and rounded once; the smallest
+    spacing between distinct coordinates is the smallest leaf (every corner
+    lies on the lattice of the smallest leaf size, and the smallest leaf
+    spans one such step), so ``npa = (i_max - i_min) / s_min + 1`` (2 for a
+    flat axis).  ``domain_lo`` / ``domain_span`` stay the device reductions;
+    ``span_host`` holds the same float32 values on the host.
+    """
+    from .octree_cut import referenced_cut
+
+    c = referenced_cut(octree)
+    if c is None or c.n_nodes == 0 or c.n_elems == 0 or nodes_t.dtype != torch.float32:
+        return None
+    ijk = c.node_ijk
+    info = torch.cat([ijk.amin(dim=0), ijk.amax(dim=0), c.elem_level.max().reshape(1).long()]).tolist()
+    lo_i, hi_i, lmax = info[:3], info[3:6], int(info[6])
+    s_min = 1 << (c.depth - lmax)
+    npa = tuple(2 if a == b else (b - a) // s_min + 1 for a, b in zip(lo_i, hi_i))
+    fr = c.frame
+    lo = np.array([o + float(i) * h for o, i, h in zip(fr.origin, lo_i, fr.spacing)], dtype=np.float32)
+    hi = np.array([o + float(i) * h for o, i, h in zip(fr.origin, hi_i, fr.spacing)], dtype=np.float32)
+    lo_t = nodes_t.min(dim=0).values
+    return (npa, lo_t, nodes_t.max(dim=0).values - lo_t, hi - lo)
+

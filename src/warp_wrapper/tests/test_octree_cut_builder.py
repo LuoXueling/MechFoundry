@@ -13,6 +13,8 @@
 * Producers with ``octree_cut_request=CutSpec.legacy()`` return today's mesh,
   and ShapeOptTrimmed passes its ``octree_cut_request`` to both of its
   outer-octree builders.
+* The split sets by Warp kernels on dense masks give the host loops' cut bit
+  for bit (``test_dense_builder_equals_host_loops``).
 * Region requests (box, sphere, point set, surface patch, cell mask; min and
   max; class filters; defaults; eta): the leaves honour the request, the cut
   is 26-neighbour 2:1 balanced, its leaves partition the cube, and
@@ -420,6 +422,64 @@ def test_physical_scaling_keeps_cut_reference():
     assert torch.equal(c.node_keys, b["node_keys"])
 
 
+def _keyed_dicts():
+    """Mesh dictionaries that reference their own cut: f32 and f64
+    positions, a cut request, trimmed, clipped, scaled to physical units."""
+    from core.remeshing import scale_octree_nodes_to_physical
+
+    grid, anchors, _ = C1A._octree_input("bunny", 6)
+    src = {"grid_sdf": grid, "existing_anchors": anchors, "frame": LatticeFrame.centered_cube(2.0, 6).to_dict()}
+    eps = 0.5 * 2.0 / 2**6
+    out = {
+        "legacy_f32": CutSpec().apply_to(src, position_mode="f32", sdf_key="sdf"),
+        "legacy_f64": CutSpec().apply_to(src, position_mode="f64", sdf_key="sdf"),
+        "coarsened": CutSpec(default_inside=2, epsilon=eps).apply_to(src, position_mode="f32", sdf_key="sdf"),
+        "trimmed": CutSpec(default_inside=3, epsilon=eps, trim=TrimSpec(eps)).apply_to(
+            src, position_mode="f32", sdf_key="sdf"),
+        "clipped": CutSpec(clip_bbox=((-0.3, -0.9, -0.2), (0.5, 0.1, 0.9))).apply_to(
+            src, position_mode="f32", sdf_key="sdf"),
+    }
+    out["physical"] = scale_octree_nodes_to_physical(
+        out["coarsened"], torch.tensor([0.5, 0.25, 0.125], dtype=torch.float64),
+        torch.tensor([-1.0, 0.5, 0.0], dtype=torch.float64))
+    return out
+
+
+def test_lattice_extent_equals_node_reductions():
+    """``_lattice_extent`` (grid size and span from the referenced cut's
+    lattice, one host read) gives what the node reductions and
+    ``_infer_full_grid_size`` give, bit for bit, and so the same minimum
+    element size; ``exact_node_positions`` from the cut's keys equals the
+    positions rounded to the frame."""
+    import numpy as np
+
+    from core.abstract_field import OctreeField, _lattice_extent
+    from core.octree_cut import exact_node_positions, referenced_cut
+
+    class _F:
+        _min_element_size_from_span = OctreeField._min_element_size_from_span
+
+    for name, d in _keyed_dicts().items():
+        assert referenced_cut(d) is not None, name
+        nodes_t = torch.as_tensor(d["nodes"], dtype=torch.float32)
+        npa, lo, span, host = _lattice_extent(d, nodes_t)
+        assert npa == OctreeField._infer_full_grid_size(nodes_t), name
+        lo0 = nodes_t.min(dim=0).values
+        span0 = nodes_t.max(dim=0).values - lo0
+        assert torch.equal(lo, lo0) and torch.equal(span, span0), name
+        assert np.array_equal(host, span0.numpy()) and host.dtype == np.float32, name
+        a, b = _F(), _F()
+        a._prev_octree_npa, a._domain_span, a._domain_span_host = npa, span, host
+        b._prev_octree_npa, b._domain_span, b._domain_span_host = npa, span0, None
+        assert a._min_element_size_from_span() == b._min_element_size_from_span(), name
+        fr = LatticeFrame.from_dict(d["frame"])
+        ijk, _ = fr.ijk_from_positions(torch.as_tensor(d["nodes"]), 1e-3)
+        assert torch.equal(exact_node_positions(d), fr.positions(ijk)), name
+    # without the cut reference: the node reductions
+    d = {k: v for k, v in _keyed_dicts()["legacy_f32"].items() if k != "octree_cut"}
+    assert _lattice_extent(d, torch.as_tensor(d["nodes"], dtype=torch.float32)) is None
+
+
 # ---------------------------------------------------------------------------
 # Region requests
 # ---------------------------------------------------------------------------
@@ -610,6 +670,161 @@ def test_trim_spec_and_invariants_after_trim():
     full = build_cut(hier, CutSpec(default_inside=3, epsilon=eps))
     assert cut.n_elems < full.n_elems
     assert set(cut.leaf_keys.tolist()) <= set(full.leaf_keys.tolist())
+
+
+def _ref_point_cells(t, pts, dilate):
+    """``_RegionTest._point_cells`` before it dropped its host read: the
+    window per axis read back, the codes unique."""
+    L = max(t.level, 0)
+    s = float(1 << (t.depth - L))
+    n = 1 << L
+    u = t.frame.to_lattice(pts)
+    r = dilate / t.sp
+    a = (torch.ceil((u - r) / s) - 1).clamp(0, n - 1).long()
+    b = torch.floor((u + r) / s).clamp(0, n - 1).long()
+    k = int((b - a + 1).max())
+    off = torch.stack(torch.meshgrid(*(torch.arange(k),) * 3, indexing="ij"), -1).reshape(-1, 3)
+    c = a.unsqueeze(1) + off.unsqueeze(0)
+    ok = (c <= b.unsqueeze(1)).all(-1)
+    lo = c.to(torch.float64) * s
+    gap = torch.clamp(torch.maximum(lo - u.unsqueeze(1), u.unsqueeze(1) - (lo + s)), min=0)
+    ok &= (gap * t.sp).norm(dim=-1) <= dilate * (1 + 1e-12) + 1e-300
+    return torch.unique(morton_encode(c[ok], L))
+
+
+def test_point_cells_without_host_read():
+    """The point-set codes (repeats and int64-max sentinels allowed) are the
+    unique codes of the old construction, and ``meets`` gives the same."""
+    depth = 6
+    hier = _hier("sphere", depth)
+    fr = hier.frame
+    L = fr.domain_length
+    g = torch.Generator().manual_seed(2)
+    pts = (torch.rand(40, 3, generator=g, dtype=torch.float64) - 0.5) * L
+    big = torch.iinfo(torch.long).max
+    for level, dilate in ((6, 0.0), (5, 0.03 * L), (4, 0.2 * L), (3, 0.0), (6, 0.11 * L)):
+        t = OC._RegionTest(LevelRequest(PointSet(pts), level, dilate=dilate), fr, depth, "cpu")
+        got = t.codes
+        assert bool((got[1:] >= got[:-1]).all())
+        assert torch.equal(torch.unique(got[got != big]), _ref_point_cells(t, pts, dilate))
+        for l in range(0, t.level + 1):
+            q = torch.arange(8**l)
+            assert torch.equal(t.meets(q, l), OC._prefix_hit(_ref_point_cells(t, pts, dilate), q, t.level - l))
+
+
+def _dense_cases(name, depth, eps, L):
+    """Specs for the dense-versus-host comparison."""
+    lo, hi = (-0.5 * L, -0.5 * L, -0.5 * L), (-0.42 * L, -0.4 * L, -0.38 * L)
+    whole = Box((-L, -L, -L), (L, L, L))
+    pts = torch.tensor([[-0.45 * L, -0.45 * L, 0.0], [0.47 * L, 0.0, -0.46 * L]], dtype=torch.float64)
+    v = torch.tensor([[-0.5 * L, -0.5 * L, -0.5 * L], [-0.2 * L, -0.5 * L, -0.5 * L],
+                      [-0.5 * L, -0.2 * L, -0.5 * L]], dtype=torch.float64)
+    return {
+        "box_sphere": CutSpec(requests=[LevelRequest(Box(lo, hi), depth - 1),
+                                        LevelRequest(Sphere((0.45 * L,) * 3, 0.04 * L), depth)], epsilon=eps),
+        "points": CutSpec(requests=[LevelRequest(PointSet(pts), depth)], epsilon=eps),
+        "points_dilate": CutSpec(requests=[LevelRequest(PointSet(pts[:1]), depth - 1, dilate=0.05 * L)],
+                                 epsilon=eps),
+        "patch": CutSpec(requests=[LevelRequest(SurfacePatch(v, torch.tensor([[0, 1, 2]])), depth)], epsilon=eps),
+        "mask": CutSpec(requests=[LevelRequest(CellMask(torch.tensor([0, 511]), 3), depth - 1)], epsilon=eps),
+        "defaults": CutSpec(default_inside=2, default_outside=2, epsilon=eps),
+        "defaults_mixed": CutSpec(default_inside=3, default_outside=1, epsilon=eps),
+        "max_inside": CutSpec(requests=[LevelRequest(whole, 3, mode="max", on="inside")], epsilon=eps),
+        "min_beats_max": CutSpec(requests=[LevelRequest(whole, 4, mode="max", on="outside"),
+                                           LevelRequest(Sphere((0.45 * L,) * 3, 0.01 * L), depth - 1,
+                                                        on="outside")], epsilon=eps),
+        "on_band": CutSpec(requests=[LevelRequest(Box(lo, (0.0, 0.0, 0.0)), depth, on="band")], epsilon=eps),
+        "on_cross": CutSpec(requests=[LevelRequest(whole, depth - 2, on="cross")], epsilon=eps),
+        "mask_max": CutSpec(requests=[LevelRequest(CellMask(torch.tensor([3, 4, 200]), 3), 3, mode="max",
+                                                   on="outside")], epsilon=eps),
+        "eta": CutSpec(eta_tol=0.0),
+        "eta_mid": CutSpec(eta_tol=1e-3, default_inside=2, epsilon=eps),
+        "no_topology": CutSpec(default_inside=1, default_outside=1, keep_topology=False, epsilon=eps),
+        "trim": CutSpec(default_inside=3, epsilon=eps, trim=TrimSpec(eps)),
+        "clip": CutSpec(default_outside=2, epsilon=eps, clip_bbox=((-0.3 * L,) * 3, (0.3 * L,) * 3)),
+    }
+
+
+_CUT_FIELDS = ("node_keys", "elements", "elem_level", "elem_code", "edge_hanging", "face_hanging", "node_sdf",
+               "keep_elem")
+
+
+def _assert_same_cut(a, b, what):
+    for f in _CUT_FIELDS:
+        x, y = getattr(a, f), getattr(b, f)
+        if x is None or y is None:
+            assert x is None and y is None, (what, f)
+            continue
+        assert x.dtype == y.dtype and torch.equal(x, y), (what, f)
+
+
+def _dense_vs_host(names, depth, device, monkeypatch):
+    n = 0
+    for name in names:
+        eps = _eps(name, depth)
+        L = C1A._octree_input(name, depth)[2]
+        for case, spec in _dense_cases(name, depth, eps, L).items():
+            hier = _hier(name, depth, device=device)
+            hier_h = _hier(name, depth, device=device)
+            assert OC.dense_supported(hier, spec)
+            try:
+                host_err = None
+                with monkeypatch.context() as m:
+                    m.setattr(OC, "dense_supported", lambda *a: False)
+                    host = build_cut(hier_h, spec)
+            except (ValueError, MissingCellsError) as e:
+                host_err = e
+            if host_err is not None:
+                with pytest.raises(type(host_err)):
+                    build_cut(hier, spec)
+                continue
+            calls = []
+            real = OC._dense_leaves
+            with monkeypatch.context() as m:
+                m.setattr(OC, "_dense_leaves", lambda h, s: calls.append(1) or real(h, s))
+                dense = build_cut(hier, spec)
+            assert calls, (name, case)
+            _assert_same_cut(dense, host, (name, case))
+            n += 1
+    return n
+
+
+def test_dense_builder_equals_host_loops(monkeypatch):
+    """``build_cut``'s split sets by the Warp kernels on dense masks give the
+    host loops' cut bit for bit, for every kind of request, class filter,
+    default, eta and topology rule, with clipping and trimming; a spec the
+    host rejects is rejected (band coarsening), and a cut that grows the
+    hierarchy takes the host loops (the same cut)."""
+    n = _dense_vs_host(["sphere", "bunny", "torus"], 6, "cpu", monkeypatch)
+    assert n >= 30
+    # growth: the kernels report it and the host loops grow the hierarchy
+    depth = 7
+    L = C1A._octree_input("sphere", depth)[2]
+    spec = CutSpec(requests=[LevelRequest(Sphere((0.0, 0.0, 0.0), 0.01 * L), 6, on="inside")],
+                   epsilon=_eps("sphere", depth))
+    hier = _hier("sphere", depth)
+    out = []
+    real = OC._dense_leaves
+    monkeypatch.setattr(OC, "_dense_leaves", lambda h, s: out.append(real(h, s)) or out[-1])
+    grown = build_cut(hier, spec)
+    assert out == [None]
+    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(OC, "dense_supported", lambda *a: False)
+        host = build_cut(_hier("sphere", depth), spec)
+    _assert_same_cut(grown, host, "growth")
+    # the request-level checks of the host path
+    with pytest.raises(ValueError, match="finer than the depth"):
+        build_cut(_hier("sphere", 6), CutSpec(requests=[LevelRequest(Box((0,) * 3, (1,) * 3), 7)],
+                                             epsilon=_eps("sphere", 6)))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+def test_dense_builder_equals_host_loops_gpu(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA")
+    assert _dense_vs_host(["sphere", "bunny"], 7, "cuda", monkeypatch) >= 20
 
 
 # ---------------------------------------------------------------------------

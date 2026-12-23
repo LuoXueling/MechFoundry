@@ -373,6 +373,36 @@ def test_vtu_writer_takes_rebuilt_mesh_at_next_use():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_boundary_entries_are_built_at_first_use():
+    """The mesh cache builds the boundary side domain and its test/trial
+    functions at their first access; a solve does not need them, and the
+    residual is the same with them built and passed."""
+    import warp.fem as fem
+    from core.abstract_field import _LazyMeshCache, lazy_entry
+
+    tmp = tempfile.mkdtemp()
+    try:
+        n0, e0 = make_uniform_hex_mesh(2, 2, 2, [0.0, 0.0, 0.0], [1.0, 0.6, 0.4])
+        s = OctreeNeoHookean(
+            "tests.examples.three_d_affine_shear.config",
+            override_params={"output_root": tmp, "device": "cpu", "octree_mesh": {"nodes": n0, "elements": e0}},
+        )
+        mc = s._mesh_cache
+        assert isinstance(mc, _LazyMeshCache)
+        s.step()
+        assert lazy_entry(mc, "boundary") is None and lazy_entry(mc, "bd_test") is None
+        R0 = wp.to_torch(s._evaluate_residual(mc["domain"], mc["test"], None, None)).clone()
+        assert "bd_trial" in mc and lazy_entry(mc, "bd_trial") is None
+        bd_test = mc["bd_test"]  # builds "boundary" too
+        assert isinstance(lazy_entry(mc, "boundary"), fem.BoundarySides) and lazy_entry(mc, "bd_test") is bd_test
+        R1 = wp.to_torch(s._evaluate_residual(mc["domain"], mc["test"], mc["boundary"], bd_test))
+        assert torch.equal(R0, R1)
+        s.load_octree_mesh(n0, e0, interpolate=False)
+        assert lazy_entry(s._mesh_cache, "boundary") is None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_interpolation_warm_start():
     """Test: displacement interpolation from coarse to fine octree mesh."""
     tmp = tempfile.mkdtemp()

@@ -865,11 +865,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         # domain_length / 2**depth: the octree dict need not carry the cube
         # side (ShapeOptTrimmed never sets it), and log2 of a clipped or
         # trimmed mesh's node count can fall a level short of the depth.
-        span = self._domain_span
-        npa_t = torch.tensor(
-            list(self._prev_octree_npa), dtype=span.dtype, device=span.device
-        )
-        min_element_size = float((span / (npa_t - 1).clamp(min=1)).min())
+        min_element_size = self._min_element_size_from_span()
         self._min_element_size = min_element_size
 
         epsilon = float(self.params.phase_field_epsilon)

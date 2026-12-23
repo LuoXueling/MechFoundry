@@ -5,7 +5,9 @@ Four parts, in this order: the keyed leaf mesher (leaves to the hex mesh that
 the hanging-node invariant check of a solver mesh, and the octree cut (keyed
 leaf meshes, the legacy adapter, clamp and locate, the cut builder).  Torch,
 except the Warp versions of the Morton functions (``_part1by2_w``,
-``_compact1by2_w``, ``_morton_w``) that kernels elsewhere use.
+``_compact1by2_w``, ``_morton_w``) and the cut builder's split sets, which
+run as Warp kernels on dense per-level masks (section "The builder on the
+GPU").
 
 Leaf mesher for 2:1-balanced octrees on a cubic lattice (torch only)
 --------------------------------------------------------------------
@@ -1052,6 +1054,56 @@ def _check_tables_torch(rep, edge, face, n_examples):
         rep.example_bad_slaves = tmp.example_bad_slaves
 
 
+def _check_by_masks(rep, edge, face, elements, nodes) -> bool:
+    """The counts of ``check_hanging_invariants`` from node masks and
+    scatter-min/max, with one host read (every mesh build runs the check).
+    Returns False on a violation; the caller then runs the sorted-set
+    version, which also gives examples."""
+    nodes_t = torch.as_tensor(nodes)
+    elems = torch.as_tensor(elements, device=nodes_t.device).long()
+    dev = elems.device
+    n = int(nodes_t.shape[0])
+    if edge is not None and face is not None:
+        face = face.to(edge.device)
+    ts = [t for t in (edge, face) if t is not None]
+    slaves = torch.cat([t[:, 0] for t in ts]).to(dev).long()
+    masters = torch.cat([t[:, 1:].reshape(-1) for t in ts]).to(dev).long()
+    cnt = torch.zeros(n, dtype=torch.int32, device=dev)
+    cnt.index_add_(0, slaves, torch.ones_like(slaves, dtype=torch.int32))
+    is_master = torch.zeros(n, dtype=torch.bool, device=dev)
+    is_master[masters] = True
+    stats = [(cnt > 1).sum(), (is_master & (cnt > 0)).sum()]
+    if edge is not None and face is not None:
+        se = torch.zeros(n, dtype=torch.bool, device=dev)
+        se[edge[:, 0].to(dev).long()] = True
+        sf = torch.zeros(n, dtype=torch.bool, device=dev)
+        sf[face[:, 0].to(dev).long()] = True
+        stats.append((se & sf).sum())
+    else:
+        stats.append(torch.zeros((), dtype=torch.int64, device=dev))
+    if elems.numel():
+        lev = element_levels(nodes_t, elems)
+        idx = elems.reshape(-1)
+        lv8 = lev.long().repeat_interleave(8)
+        lo = torch.full((n,), 1 << 30, dtype=torch.int64, device=dev).scatter_reduce(0, idx, lv8, "amin")
+        hi = torch.full((n,), -1, dtype=torch.int64, device=dev).scatter_reduce(0, idx, lv8, "amax")
+        jump = torch.where(hi >= 0, hi - lo, torch.zeros_like(hi))
+        stats += [jump.max(), (jump > 1).sum()]
+    else:
+        stats += [torch.zeros((), dtype=torch.int64, device=dev)] * 2
+    multi, mis, both, mj, viol = torch.stack([x.long() for x in stats]).tolist()
+    if multi or mis or viol:
+        return False
+    rep.slaves_with_multiple_rows = multi
+    rep.masters_that_are_slaves = mis
+    rep.slaves_in_both_tables = both
+    rep.n_nodes = n
+    rep.n_elements = int(elems.shape[0])
+    rep.max_vertex_level_jump = mj
+    rep.vertex_balance_violations = viol
+    return True
+
+
 def check_hanging_invariants(
     edge_hanging=None, face_hanging=None, elements=None, nodes=None, n_examples=5
 ) -> InvariantReport:
@@ -1067,6 +1119,12 @@ def check_hanging_invariants(
     rep.n_edge_rows = int(edge.shape[0]) if edge is not None else 0
     rep.n_face_rows = int(face.shape[0]) if face is not None else 0
     tables = [t for t in (edge, face) if t is not None]
+    # Tables on the GPU with the mesh: the counts from node masks (one host
+    # read); on a violation the sorted sets below, which give examples.
+    if (tables and tables[0].is_cuda and elements is not None and nodes is not None
+            and _check_by_masks(rep, edge, face, elements, nodes)):
+        rep.seconds = time.perf_counter() - t0
+        return rep
     if tables and tables[0].is_cuda:
         _check_tables_torch(rep, edge, face, n_examples)
     elif tables:
@@ -1412,9 +1470,11 @@ def exact_node_positions(d: dict, tol: float = 1e-3) -> Optional[torch.Tensor]:
     ``domain_length`` entry at the depth that the smallest node spacing gives.
     It is used only if every node lies within ``tol`` finest cells of a
     lattice point of the frame's cube, and the positions are then computed
-    from the lattice coordinates (``LatticeFrame.positions``).  Returns
-    ``None`` when the dictionary has no fitting frame (the caller keeps the
-    stored positions).
+    from the lattice coordinates (``LatticeFrame.positions``).  A dictionary
+    that references its own cut (``referenced_cut``) gives them from the
+    cut's keys, with no check of the stored positions.  Returns ``None`` when
+    the dictionary has no fitting frame (the caller keeps the stored
+    positions).
     """
     nodes = d.get("nodes")
     if nodes is None:
@@ -1422,6 +1482,11 @@ def exact_node_positions(d: dict, tol: float = 1e-3) -> Optional[torch.Tensor]:
     nodes = torch.as_tensor(nodes)
     if nodes.ndim != 2 or nodes.shape[1] != 3 or nodes.shape[0] == 0:
         return None
+    c = referenced_cut(d)
+    if c is not None:
+        # the dictionary's own cut: its keys are the rounded positions in
+        # this frame, so no read-back to check them
+        return c.frame.positions(c.node_ijk)
     candidates = []
     if d.get("frame") is not None:
         try:
@@ -2062,7 +2127,11 @@ class _RegionTest:
         return torch.cat([v, pts]), spacing
 
     def _point_cells(self, pts, dilate):
-        """Sorted level-``self.level`` codes of cells within ``dilate`` of a point."""
+        """Sorted level-``self.level`` codes of cells within ``dilate`` of a
+        point.  Codes may repeat and the array ends with ``int64`` max
+        sentinels (``_prefix_hit`` ignores both), so nothing waits for the
+        device: the window ``k`` per axis is bounded on the host
+        (``2 r / s + 3`` cells) instead of read back."""
         L = max(self.level, 0)
         s = float(1 << (self.depth - L))
         n = 1 << L
@@ -2072,20 +2141,22 @@ class _RegionTest:
         r = dilate / self.sp
         a = (torch.ceil((u - r) / s) - 1).clamp(0, n - 1).long()
         b = torch.floor((u + r) / s).clamp(0, n - 1).long()
-        k = int((b - a + 1).max())
+        r_host = max(float(dilate) / h for h in self.frame.spacing)
+        k = min(int(math.floor(2.0 * r_host / s)) + 3, n)
         off = torch.stack(
             torch.meshgrid(*(torch.arange(k, device=self.device),) * 3, indexing="ij"), -1
         ).reshape(-1, 3)
         out = []
         chunk = max(1, (1 << 22) // off.shape[0])
+        big = torch.iinfo(torch.long).max
         for i in range(0, pts.shape[0], chunk):
             c = a[i : i + chunk].unsqueeze(1) + off.unsqueeze(0)  # [p, k^3, 3]
             ok = (c <= b[i : i + chunk].unsqueeze(1)).all(-1)
             lo = c.to(torch.float64) * s
             gap = torch.clamp(torch.maximum(lo - u[i : i + chunk].unsqueeze(1), u[i : i + chunk].unsqueeze(1) - (lo + s)), min=0)
             ok &= (gap * self.sp).norm(dim=-1) <= dilate * (1 + 1e-12) + 1e-300
-            out.append(morton_encode(c[ok], L))
-        return torch.unique(torch.cat(out))
+            out.append(torch.where(ok, morton_encode(c.clamp(0, n - 1), L), big).reshape(-1))
+        return torch.sort(torch.cat(out))[0]
 
     def meets(self, codes: torch.Tensor, l: int) -> torch.Tensor:
         if self.kind == "box":
@@ -2183,10 +2254,7 @@ def _on_mask(on, cls, prot):
 # ---------------------------------------------------------------------------
 
 
-def _split_sets(hier, spec: CutSpec) -> Dict[int, torch.Tensor]:
-    """Top-down split sets of ``spec`` (before balancing)."""
-    D = hier.depth
-    dev = hier.device
+def _check_spec_levels(spec: CutSpec, D: int):
     for r in spec.requests:
         if int(r.level) > D:
             raise ValueError(f"request level {r.level} is finer than the depth {D}")
@@ -2194,6 +2262,13 @@ def _split_sets(hier, spec: CutSpec) -> Dict[int, torch.Tensor]:
         v = getattr(spec, name)
         if v is not None and not 0 <= int(v) <= D:
             raise ValueError(f"{name}={v} outside [0, {D}]")
+
+
+def _split_sets(hier, spec: CutSpec) -> Dict[int, torch.Tensor]:
+    """Top-down split sets of ``spec`` (before balancing)."""
+    D = hier.depth
+    dev = hier.device
+    _check_spec_levels(spec, D)
     prot = _protected(hier)
     tests = [_RegionTest(r, hier.frame, D, dev) for r in spec.requests]
     mins = [(t, r) for t, r in zip(tests, spec.requests) if r.mode == "min"]
@@ -2358,6 +2433,496 @@ def _leaves(S, depth, device):
     return torch.cat(codes), torch.cat(levels)
 
 
+# ---------------------------------------------------------------------------
+# The builder on the GPU: split sets in dense per-level masks
+# ---------------------------------------------------------------------------
+#
+# Level ``l < D`` of the cube has ``8**l`` cells, so the split set of a level
+# fits in a byte array (all levels below ``D = 7``: 0.3 MB; ``D = 9``: 19 MB;
+# deeper cuts take the host path).  ``_k_split`` decides one level top down
+# from its parent level (the rules of ``_split_sets``, the region tests of
+# ``_RegionTest.meets``), ``_k_balance`` marks the 26-neighbour parents bottom
+# up (``_balance``) and counts the split cells the hierarchy has not split
+# (``_grow``), and ``_k_dense_leaves`` lists the leaves (present and unsplit
+# cells) of all levels in one launch.  Two host reads per cut.  A cut that
+# needs hierarchy growth, ``grow="forbid"``, more than ``MAX_REQUESTS``
+# requests or a depth above ``MAX_DENSE_DEPTH`` takes the host loops.
+
+MAX_DENSE_DEPTH = 9  # 8**8 bytes per level at most (19 MB over all levels)
+MAX_REQUESTS = 16  # requests passed by value to the split kernel (more: host path)
+
+_RINT = wp.types.matrix(shape=(MAX_REQUESTS, 8), dtype=wp.int32)
+_RFLT = wp.types.matrix(shape=(MAX_REQUESTS, 7), dtype=wp.float64)
+
+_KIND_BOX, _KIND_CODES = 0, 1
+_MODE_MIN, _MODE_MAX = 0, 1
+
+
+@wp.func
+def _lower_bound_w(a: wp.array(dtype=wp.int64), lo: int, hi: int, q: wp.int64) -> int:
+    l = int(lo)
+    h = int(hi)
+    while l < h:
+        mid = (l + h) >> 1
+        if a[mid] < q:
+            l = mid + 1
+        else:
+            h = mid
+    return l
+
+
+@wp.func
+def _find_w(a: wp.array(dtype=wp.int64), lo: int, hi: int, q: wp.int64) -> int:
+    p = _lower_bound_w(a, lo, hi, q)
+    if p < hi:
+        if a[p] == q:
+            return p
+    return -1
+
+
+@wp.func
+def _meets_w(
+    j: int, code: wp.int64, l: int, D: int, rint: _RINT, rflt: _RFLT,
+    rcodes: wp.array(dtype=wp.int64), sp: wp.vec3d,
+) -> int:
+    """``_RegionTest.meets`` for request ``j`` and one cell."""
+    if rint[j, 0] == 0:  # box / sphere
+        s = wp.float64(wp.int64(1) << wp.int64(D - l))
+        x = wp.float64(_compact1by2_w(code >> wp.int64(2))) * s
+        y = wp.float64(_compact1by2_w(code >> wp.int64(1))) * s
+        z = wp.float64(_compact1by2_w(code)) * s
+        gx = wp.max(wp.max(rflt[j, 0] - (x + s), x - rflt[j, 3]), wp.float64(0.0)) * sp[0]
+        gy = wp.max(wp.max(rflt[j, 1] - (y + s), y - rflt[j, 4]), wp.float64(0.0)) * sp[1]
+        gz = wp.max(wp.max(rflt[j, 2] - (z + s), z - rflt[j, 5]), wp.float64(0.0)) * sp[2]
+        d = wp.sqrt(gx * gx + gy * gy + gz * gz)
+        if d <= rflt[j, 6]:
+            return 1
+        return 0
+    ml = rint[j, 4]
+    c0 = rint[j, 6]
+    c1 = rint[j, 7]
+    if c1 <= c0:
+        return 0
+    if rint[j, 5] == 1 and l > ml:  # mask: ancestor at the mask level in the set
+        anc = code >> wp.int64(3 * (l - ml))
+        if _find_w(rcodes, c0, c1, anc) >= 0:
+            return 1
+        return 0
+    if l > ml:
+        return 0
+    k = wp.int64(3 * (ml - l))
+    p = _lower_bound_w(rcodes, c0, c1, code << k)
+    if p >= c1:
+        p = c1 - 1
+    if (rcodes[p] >> k) == code:
+        return 1
+    return 0
+
+
+@wp.func
+def _on_ok_w(on: int, c: int, p: int) -> int:
+    """``_on_mask`` for one cell (``on`` indexes ``_ON``)."""
+    if on == 0:
+        return 1
+    if on == 1:
+        return p
+    if on == 2:
+        if (c & (8 | 16)) != 0:
+            return 1
+        return 0
+    if on == 3:
+        if (c & 1) != 0 and p == 0:
+            return 1
+        return 0
+    if (c & 2) != 0 and p == 0:
+        return 1
+    return 0
+
+
+@wp.func
+def _off_w(l: int) -> wp.int64:
+    """Offset of level ``l`` in the flat mask array: (8**l - 1) / 7."""
+    return ((wp.int64(1) << wp.int64(3 * l)) - wp.int64(1)) / wp.int64(7)
+
+
+@wp.kernel(enable_backward=False)
+def _k_split(
+    l: int, D: int, off_l: wp.int64, off_p: wp.int64,
+    split: wp.array(dtype=wp.uint8), cls_d: wp.array(dtype=wp.uint8),
+    hmode: int, hcode: wp.array(dtype=wp.int64), hn: int,
+    hchild0: wp.array(dtype=wp.int32), hcls: wp.array(dtype=wp.uint8),
+    hprot: wp.array(dtype=wp.uint8), heta: wp.array(dtype=wp.float32),
+    d_band: int, d_in: int, d_out: int,
+    eta_on: int, eta_tol: wp.float32, keep_top: int, check_bad: int,
+    nreq: int, rint: _RINT, rflt: _RFLT,
+    rcodes: wp.array(dtype=wp.int64), sp: wp.vec3d,
+    bad: wp.array(dtype=wp.int32),
+):
+    # One thread per cell of level l: ``_split_sets``' decision for the cell
+    # (unsplit when its parent is unsplit), and its class for the children.
+    i = wp.tid()
+    code = wp.int64(i)
+    t = off_l + code
+    inh = int(0)
+    if l > 0:
+        pp = off_p + (code >> wp.int64(3))
+        if split[pp] == wp.uint8(0):
+            split[t] = wp.uint8(0)
+            cls_d[t] = wp.uint8(0)
+            return
+        inh = int(cls_d[pp]) & 3
+    exists = int(0)
+    legacy = int(0)
+    c = inh
+    p = int(0)
+    eta = wp.float32(0.0)
+    idx = int(-1)
+    if hmode == 0:
+        idx = i
+    elif hmode == 1:
+        idx = _find_w(hcode, 0, hn, code)
+    if idx >= 0:
+        exists = 1
+        if hchild0[idx] >= 0:
+            legacy = 1
+        c = int(hcls[idx])
+        p = int(hprot[idx])
+        eta = heta[idx]
+    want = legacy
+    in_c = int(0)
+    if (c & 1) != 0 and p == 0:
+        in_c = 1
+    if p == 1 and d_band >= 0:
+        want = int(l < d_band)
+    if in_c == 1 and d_in >= 0:
+        want = int(l < d_in)
+    if p == 0 and in_c == 0 and d_out >= 0:
+        want = int(l < d_out)
+    force = int(0)
+    for j in range(nreq):
+        if _on_ok_w(rint[j, 3], c, p) == 1:
+            if rint[j, 1] == 1:  # max
+                if rint[j, 2] == l:
+                    if _meets_w(j, code, l, D, rint, rflt, rcodes, sp) == 1:
+                        want = 0
+            else:  # min
+                if rint[j, 2] > l:
+                    if _meets_w(j, code, l, D, rint, rflt, rcodes, sp) == 1:
+                        force = 1
+    if eta_on == 1 and exists == 1:
+        if eta > eta_tol:
+            force = 1
+    if keep_top == 1 and (c & 16) != 0:
+        force = 1
+    if force == 1:
+        want = 1
+    if check_bad == 1 and p == 1 and legacy == 1 and want == 0:
+        wp.atomic_add(bad, l, 1)
+    split[t] = wp.uint8(want)
+    cls_d[t] = wp.uint8(c)
+
+
+@wp.kernel(enable_backward=False)
+def _k_balance(
+    l: int, off_l: wp.int64, off_m: wp.int64, split: wp.array(dtype=wp.uint8),
+    mark: int, grow_check: int, hmode: int, hcode: wp.array(dtype=wp.int64), hn: int,
+    hchild0: wp.array(dtype=wp.int32), need: wp.array(dtype=wp.int32),
+):
+    # One thread per cell of level l: a split cell marks the parents of its
+    # 26 neighbours split (``_balance``; level l - 1), and counts itself when
+    # the hierarchy has not split it (``_grow``).
+    i = wp.tid()
+    code = wp.int64(i)
+    if split[off_l + code] == wp.uint8(0):
+        return
+    if grow_check == 1:
+        idx = int(-1)
+        if hmode == 0:
+            idx = i
+        elif hmode == 1:
+            idx = _find_w(hcode, 0, hn, code)
+        ok = int(0)
+        if idx >= 0:
+            if hchild0[idx] >= 0:
+                ok = 1
+        if ok == 0:
+            wp.atomic_add(need, l, 1)
+    if mark == 0:
+        return
+    top = (wp.int64(1) << wp.int64(l - 1)) - wp.int64(1)
+    x = _compact1by2_w(code >> wp.int64(2))
+    y = _compact1by2_w(code >> wp.int64(1))
+    z = _compact1by2_w(code)
+    px = x >> wp.int64(1)
+    py = y >> wp.int64(1)
+    pz = z >> wp.int64(1)
+    ax = px - wp.int64(1)
+    vx = int(px != wp.int64(0))
+    if (x & wp.int64(1)) != wp.int64(0):
+        ax = px + wp.int64(1)
+        vx = int(px != top)
+    ay = py - wp.int64(1)
+    vy = int(py != wp.int64(0))
+    if (y & wp.int64(1)) != wp.int64(0):
+        ay = py + wp.int64(1)
+        vy = int(py != top)
+    az = pz - wp.int64(1)
+    vz = int(pz != wp.int64(0))
+    if (z & wp.int64(1)) != wp.int64(0):
+        az = pz + wp.int64(1)
+        vz = int(pz != top)
+    for a in range(2):
+        if a == 1 and vx == 0:
+            continue
+        cx = px
+        if a == 1:
+            cx = ax
+        for b in range(2):
+            if b == 1 and vy == 0:
+                continue
+            cy = py
+            if b == 1:
+                cy = ay
+            for e in range(2):
+                if e == 1 and vz == 0:
+                    continue
+                cz = pz
+                if e == 1:
+                    cz = az
+                split[off_m + _morton_w(cx, cy, cz)] = wp.uint8(1)
+
+
+@wp.kernel(enable_backward=False)
+def _k_dense_leaves(
+    D: int, flags: wp.array(dtype=wp.uint8), codes: wp.array(dtype=wp.int64), lvls: wp.array(dtype=wp.int32),
+    count: wp.array(dtype=wp.int32), cap: int,
+):
+    # One thread per cell of levels 0..D-1: a present (parent split, or the
+    # root) unsplit cell is a leaf; a split cell of level D - 1 adds its 8
+    # children (level D).  Unordered: ``leaves_to_mesh`` sorts.
+    t = wp.int64(wp.tid())
+    l = int(0)
+    while l + 1 < D and t >= _off_w(l + 1):
+        l = l + 1
+    code = t - _off_w(l)
+    present = int(1)
+    if l > 0:
+        present = int(flags[_off_w(l - 1) + (code >> wp.int64(3))])
+    if present == 0:
+        return
+    if flags[t] == wp.uint8(0):
+        k = int(wp.atomic_add(count, 0, 1))
+        if k < cap:
+            codes[k] = code
+            lvls[k] = l
+    elif l == D - 1:
+        k = int(wp.atomic_add(count, 0, 8))
+        ch = code << wp.int64(3)
+        for c in range(8):
+            if k < cap:
+                codes[k] = ch
+                lvls[k] = D
+            k = k + 1
+            ch = ch + wp.int64(1)
+
+
+def _level_offsets(D: int):
+    """Offsets of levels 0..D-1 in the flat mask array, and its length."""
+    offs, o = [], 0
+    for l in range(D):
+        offs.append(o)
+        o += 8**l
+    return offs, o
+
+
+def _wt(t, dtype):
+    """Kernel argument for a contiguous torch tensor."""
+    return wp.from_torch(t, dtype=dtype)
+
+
+class _HierView:
+    """Warp views of the hierarchy arrays the split kernel reads, per level
+    (cached on the hierarchy while its levels and classes are unchanged)."""
+
+    def __init__(self, hier):
+        D, B = hier.depth, hier.base_level
+        dev = hier.device
+        prot = _protected(hier)
+        self.levels = {}
+        self._keep = []
+        dummy_i64 = torch.zeros(1, dtype=torch.int64, device=dev)
+        dummy_i32 = torch.zeros(1, dtype=torch.int32, device=dev)
+        dummy_u8 = torch.zeros(1, dtype=torch.uint8, device=dev)
+        dummy_f32 = torch.zeros(1, dtype=torch.float32, device=dev)
+        for l in range(D):
+            if l <= B:
+                lev = hier.level(l)
+                mode = 0
+            else:
+                lev = hier.levels.get(l)
+                mode = 1 if (lev is not None and lev.n > 0) else 2
+            if mode == 2:
+                arrs = (dummy_i64, 0, dummy_i32, dummy_u8, dummy_u8, dummy_f32)
+            else:
+                code = lev.code.long().contiguous() if mode == 1 else dummy_i64
+                arrs = (code, lev.n, lev.child0.to(torch.int32).contiguous(), lev.cls.to(torch.uint8).contiguous(),
+                        prot[l].to(torch.uint8).contiguous(), lev.eta.to(torch.float32).contiguous())
+            self._keep.append(arrs)
+            self.levels[l] = (
+                mode,
+                _wt(arrs[0], wp.int64),
+                int(arrs[1]),
+                _wt(arrs[2], wp.int32),
+                _wt(arrs[3], wp.uint8),
+                _wt(arrs[4], wp.uint8),
+                _wt(arrs[5], wp.float32),
+            )
+
+
+def _hier_view_key(hier):
+    return (id(hier.levels), hier.epsilon, tuple((l, int(lev.n), id(lev.cls)) for l, lev in hier.levels.items()),
+            id(getattr(hier, "_c1c_protected", (None, None))[1]), tuple(sorted(hier._implicit)))
+
+
+def _hier_view(hier) -> _HierView:
+    cached = getattr(hier, "_c1c_dense_view", None)
+    if cached is not None and cached[0] == _hier_view_key(hier):
+        return cached[1]
+    view = _HierView(hier)
+    # the key after building: _protected and level() may have filled caches
+    hier._c1c_dense_view = (_hier_view_key(hier), view)
+    return view
+
+
+@dataclass
+class _SpecView:
+    nreq: int
+    rint: object
+    rflt: object
+    rcodes: object
+    sp: object
+    keep: tuple
+
+
+def _spec_view(hier, spec: CutSpec) -> _SpecView:
+    """The requests of ``spec`` as kernel parameters (passed by value) and one
+    device array of sorted codes (point and mask sets; ``_RegionTest``
+    prepares the point sets on the device without a host read)."""
+    D = hier.depth
+    dev = hier.device
+    fr = hier.frame
+    ints, flts, codes = [], [], []
+    c = 0
+    for r in spec.requests:
+        mode = {"min": _MODE_MIN, "max": _MODE_MAX}[r.mode]
+        on = _ON.index(r.on)
+        reg = r.region
+        f = [0.0] * 7
+        if isinstance(reg, (Box, Sphere)):
+            # host float64 arithmetic, the same as LatticeFrame.to_lattice
+            if isinstance(reg, Box):
+                lo = [(float(v) - o) / h for v, o, h in zip(reg.lo, fr.origin, fr.spacing)]
+                hi = [(float(v) - o) / h for v, o, h in zip(reg.hi, fr.origin, fr.spacing)]
+                lo, hi = [min(a, b) for a, b in zip(lo, hi)], [max(a, b) for a, b in zip(lo, hi)]
+                rad = 0.0
+            else:
+                lo = [(float(v) - o) / h for v, o, h in zip(reg.center, fr.origin, fr.spacing)]
+                hi = list(lo)
+                rad = float(reg.radius)
+            f = lo + hi + [(rad + float(r.dilate)) * (1 + 1e-12)]
+            ints.append([_KIND_BOX, mode, int(r.level), on, 0, 0, 0, 0])
+        else:
+            if isinstance(reg, CellMask):
+                cc = torch.sort(torch.as_tensor(reg.codes, device=dev).long().reshape(-1))[0]
+                ml, is_mask = int(reg.level), 1
+            else:
+                t = _RegionTest(r, fr, D, dev)
+                cc, ml, is_mask = t.codes.reshape(-1).long(), int(t.level), 0
+            n = int(cc.numel())
+            ints.append([_KIND_CODES, mode, int(r.level), on, ml, is_mask, c, c + n])
+            codes.append(cc)
+            c += n
+        flts.append(f)
+    nreq = len(ints)
+    ints += [[0] * 8] * (MAX_REQUESTS - nreq)
+    flts += [[0.0] * 7] * (MAX_REQUESTS - nreq)
+    tc = torch.cat(codes).contiguous() if codes else torch.zeros(1, dtype=torch.int64, device=dev)
+    if tc.numel() == 0:
+        tc = torch.zeros(1, dtype=torch.int64, device=dev)
+    sp = wp.vec3d(*[float(v) for v in fr.spacing])
+    return _SpecView(nreq, _RINT(*[v for row in ints for v in row]), _RFLT(*[v for row in flts for v in row]),
+                     _wt(tc, wp.int64), sp, (tc,))
+
+
+def dense_supported(hier, spec: Optional[CutSpec], grow: str = "interp_far") -> bool:
+    """Whether ``build_cut`` forms the split sets of ``spec`` in the dense
+    kernels (else the host loops)."""
+    if spec is None or spec.is_legacy_leaves() or grow != "interp_far":
+        return False
+    if hier.depth > MAX_DENSE_DEPTH or hier.depth < 1:
+        return False
+    return len(spec.requests) <= MAX_REQUESTS
+
+
+def _dense_leaves(hier, spec: CutSpec):
+    """``(codes, levels)`` of the cut of ``spec`` from the dense masks (steps
+    1-3 of ``build_cut``), or None when the hierarchy must grow (the host
+    path grows it).  Raises like ``_split_sets`` for band cells the spec
+    would coarsen."""
+    D, B = hier.depth, hier.base_level
+    dev = hier.device
+    wdev = wp.device_from_torch(dev)
+    hv = _hier_view(hier)
+    sv = _spec_view(hier, spec)
+    offs, total = _level_offsets(D)
+    flags = torch.empty(total, dtype=torch.uint8, device=dev)
+    cls_d = torch.empty(total, dtype=torch.uint8, device=dev)
+    bad = torch.zeros(D, dtype=torch.int32, device=dev)
+    need = torch.zeros(D, dtype=torch.int32, device=dev)
+    wf, wc = _wt(flags, wp.uint8), _wt(cls_d, wp.uint8)
+    wbad, wneed = _wt(bad, wp.int32), _wt(need, wp.int32)
+    dflt = [-1 if v is None else int(v) for v in (spec.default_band, spec.default_inside, spec.default_outside)]
+    eta_on = 1 if spec.eta_tol is not None else 0
+    # float32, as the host path compares the float32 eta with it
+    eta_tol = float(torch.tensor(float(spec.eta_tol) if eta_on else 0.0, dtype=torch.float32))
+    check_bad = 1 if spec.can_coarsen() else 0
+    for l in range(D):
+        mode, hc, hn, h0, hcl, hp, he = hv.levels[l]
+        wp.launch(_k_split, dim=8**l, device=wdev, inputs=[
+            l, D, offs[l], offs[l - 1] if l > 0 else 0, wf, wc,
+            mode, hc, hn, h0, hcl, hp, he,
+            dflt[0], dflt[1], dflt[2], eta_on, eta_tol, 1 if spec.keep_topology else 0, check_bad,
+            sv.nreq, sv.rint, sv.rflt, sv.rcodes, sv.sp, wbad])
+    for l in range(D - 1, -1, -1):
+        mode, hc, hn, h0, _, _, _ = hv.levels[l]
+        if l == 0 and B > 0:
+            break
+        wp.launch(_k_balance, dim=8**l, device=wdev, inputs=[
+            l, offs[l], offs[l - 1] if l > 0 else 0, wf, 1 if l > 0 else 0,
+            1 if l >= B else 0, mode, hc, hn, h0, wneed])
+    info = torch.cat([bad.long(), need.long(), flags.sum().reshape(1).long()]).tolist()
+    nbad = info[:D]
+    if any(nbad):
+        lv = [l for l, n in enumerate(nbad) if n]
+        raise ValueError(
+            f"the cut request would coarsen {sum(nbad)} band or crossing cells (levels {lv}).  "
+            "Restrict coarsening requests with "
+            "on='inside' or on='outside', or keep default_band=None."
+        )
+    if any(info[D:2 * D]):
+        return None
+    cap = 7 * int(info[-1]) + 1  # leaves of an octree with that many split cells
+    codes = torch.empty(cap, dtype=torch.int64, device=dev)
+    lvls = torch.empty(cap, dtype=torch.int32, device=dev)
+    count = torch.zeros(1, dtype=torch.int32, device=dev)
+    wp.launch(_k_dense_leaves, dim=total, device=wdev, inputs=[
+        D, wf, _wt(codes, wp.int64), _wt(lvls, wp.int32), _wt(count, wp.int32), cap])
+    n = int(count.item())
+    if n != cap:
+        raise RuntimeError(f"dense cut: {n} leaves, expected {cap}")
+    return codes, lvls.long()
+
+
 def build_cut(hier, spec: Optional[CutSpec] = None, *, grow: str = "interp_far") -> OctreeCut:
     """Build a cut of a ``HierarchicalOctree`` (stage C1c).
 
@@ -2374,7 +2939,10 @@ def build_cut(hier, spec: Optional[CutSpec] = None, *, grow: str = "interp_far")
       2. Raise ``ValueError`` if a band
          cell that the extractor split would stay unsplit.
       3. One bottom-up 26-neighbour 2:1 balance pass, so no master node is a
-         slave (``_balance``).
+         slave (``_balance``).  Steps 1-3 run as Warp kernels on dense
+         per-level masks (``_dense_leaves``, the same rules, the same cut)
+         up to depth ``MAX_DENSE_DEPTH``; the host loops remain for deeper
+         cuts, ``grow="forbid"`` and cuts that grow the hierarchy.
       4. Grow the hierarchy where the cut is finer than the envelope:
          ``grow="interp_far"`` (default; interior cells far from the band,
          ``ensure_level``'s policy, raises ``MissingCellsError`` elsewhere)
@@ -2403,9 +2971,18 @@ def build_cut(hier, spec: Optional[CutSpec] = None, *, grow: str = "interp_far")
                 "a cut request that can coarsen needs the phase-field epsilon (CutSpec.epsilon "
                 "or the hierarchy's) to protect the band"
             )
-        S = _balance(_split_sets(hier, spec), D, dev)
-        _grow(hier, S, grow, eps)
-        codes, levels = _leaves(S, D, dev)
+        dense = None
+        if dense_supported(hier, spec, grow):
+            # split sets and balance in Warp kernels on dense per-level
+            # masks; None when the hierarchy must grow (the host loops)
+            _check_spec_levels(spec, D)
+            dense = _dense_leaves(hier, spec)
+        if dense is not None:
+            codes, levels = dense
+        else:
+            S = _balance(_split_sets(hier, spec), D, dev)
+            _grow(hier, S, grow, eps)
+            codes, levels = _leaves(S, D, dev)
 
     def sdf_lookup(ijk):
         return hier.sdf_at_keys(node_key(ijk, D))
