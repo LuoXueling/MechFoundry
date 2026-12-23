@@ -579,3 +579,46 @@ def test_capped_chunks_same_solution(tmp_path):
                for c in b._nitsche_chunks)
     ua, ub = a.u.dof_values.numpy(), b.u.dof_values.numpy()
     assert np.linalg.norm(ua - ub) <= 1e-5 * np.linalg.norm(ua)
+
+
+def _cpu_sphere_subcell_solver(tmp, **extra):
+    """A small sphere with sub-cell quadrature on the CPU (no CUDA needed)."""
+    from tests.test_octree_mesh import make_uniform_hex_mesh
+    from core.nitsche_field import NitscheNeoHookean
+
+    n = 8
+    nodes, el = make_uniform_hex_mesh(n, n, n, [-1, -1, -1], [1, 1, 1])
+    nodes = torch.as_tensor(nodes, dtype=torch.float32)
+
+    def sdf(p):
+        return p.norm(dim=-1) - 0.6
+
+    params = {
+        "output_root": tmp, "device": "cpu",
+        "octree_mesh": {"nodes": nodes, "elements": torch.as_tensor(el).long(),
+                        "sdf": sdf(nodes), "domain_length": 2.0},
+        "phase_field_epsilon": 0.5 * 2.0 / n,
+        "geometric_func": lambda p: sdf(p.float()).unsqueeze(-1),
+        "dirichlet_bcs_dict": {(lambda x, y, z: z < -0.3): 0.0},
+        "neumann_bcs_dict": {(lambda x, y, z: z > 0.3): (0.0, 0.0, -0.02)},
+        **_OVERRIDES,
+        "cg_backend_assembled": "native",
+    }
+    params.update(extra)
+    return NitscheNeoHookean(CONFIG, override_params=params)
+
+
+@pytest.mark.parametrize("force_chunked", [None, True])
+def test_subcell_quadrature_on_cpu(tmp_path, force_chunked):
+    """The sub-cell builder runs without CUDA (its dispatch budget queried
+    free VRAM unconditionally), and a rebuild on the Gauss path drops the
+    previous sub-cell chunks."""
+    s = _cpu_sphere_subcell_solver(str(tmp_path), _force_chunked=force_chunked)
+    assert s._boundary_elem_indices.numel() > 0
+    assert s._qp_uses_child
+    assert (len(s._nitsche_chunks) > 1) == bool(force_chunked)
+    s.params["geometric_func"] = None
+    s._rebuild_nitsche_state()
+    assert s._nitsche_chunks == []
+    assert not s._boundary_only_qps
+
