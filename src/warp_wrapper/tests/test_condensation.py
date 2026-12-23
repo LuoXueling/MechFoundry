@@ -174,3 +174,27 @@ def test_master_slave_mesh_breaks_inplace_condensation():
     K = _random_K(octree, wp.float64, "cpu")
     rel, _, _ = _condensed_vs_dense(octree, K, "cpu")
     assert rel > 1e-3
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("mesh", sorted(MESHES))
+def test_extended_pattern_from_element_sets_equals_search(mesh, device):
+    """With ``conn`` (K holds every corner pair of every element, as the
+    values-only set-up's ``element_pattern``), ``extend_bsr_pattern`` builds
+    the extended pattern from each element's corners and the masters of its
+    slave corners.  It equals the search for missing entries bit for bit:
+    pattern, scatter map and scattered values."""
+    from core.gmg import bsr_to_torch
+
+    octree = _octree(mesh, device)
+    groups, _ = harness.constraint_groups(octree, device=device)
+    conn = wp.from_torch(octree["elements"].to(dtype=torch.int32, device=device).contiguous(), dtype=wp.int32)
+    K = _random_K(octree, wp.float64, device)
+    Ks, ms, ns = extend_bsr_pattern(K, groups, K.values.dtype, device)
+    Kc, mc, nc = extend_bsr_pattern(K, groups, K.values.dtype, device, conn=conn)
+    assert (ms is None) == (mc is None) and ns == nc
+    assert ms is not None or mesh != "two_sites_d4"
+    if ms is not None:
+        assert torch.equal(wp.to_torch(ms), wp.to_torch(mc))
+        for a, b in zip(bsr_to_torch(Ks), bsr_to_torch(Kc)):
+            assert torch.equal(a, b)

@@ -414,3 +414,33 @@ def test_state_rebuilt_after_remesh(tmp):
     st2 = s._mesh_cache["values_only_residual"]
     assert st2 is not st1 and st2.n_elem == s.geo.cell_count() != st1.n_elem
     assert rel <= TOL_F64
+
+
+def test_affine_cell_check_runs_once_per_mesh(monkeypatch):
+    """The tangent pattern and the residual both check that the cells are
+    parallelepipeds; the check runs once per mesh (geometry, connectivity
+    and positions arrays) and still rejects a non-affine mesh."""
+    import warp.fem as fem
+
+    import core.fast_assembly as fa
+    from tests.test_octree_mesh import make_uniform_hex_mesh
+
+    def hexmesh(nodes, elements):
+        return fem.Hexmesh(hex_vertex_indices=wp.array(elements, dtype=wp.int32, device="cpu"),
+                           positions=wp.array(nodes, dtype=wp.vec3d, device="cpu"))
+
+    nodes, elements = make_uniform_hex_mesh(2, 2, 2, [0.0, 0.0, 0.0], [1.0, 0.6, 0.4])
+    geo = hexmesh(nodes, elements)
+    conn = fa.cell_connectivity(geo)
+    reads = []
+    to_torch = fa.wp.to_torch
+    monkeypatch.setattr(fa.wp, "to_torch", lambda a, *k, **kw: (reads.append(a), to_torch(a, *k, **kw))[1])
+    fa._check_affine_cells(geo, conn)
+    n_first = len(reads)
+    fa._check_affine_cells(geo, conn)
+    assert n_first > 0 and len(reads) == n_first
+    bent = nodes.copy()
+    bent[13] += (0.05, 0.0, 0.0)  # the centre node: its eight cells are no longer affine
+    geo_b = hexmesh(bent, elements)
+    with pytest.raises(fa.PatternError):
+        fa._check_affine_cells(geo_b, fa.cell_connectivity(geo_b))

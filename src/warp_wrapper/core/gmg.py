@@ -139,6 +139,8 @@ __all__ = [
     "family_prolongation_triplets",
     "bsr_to_torch",
     "bsr_from_torch",
+    "bsr_from_compact",
+    "element_pair_keys",
     # MechFoundry glue
     "make_cache",
     "update",
@@ -454,6 +456,11 @@ def _k_neighbor_finer(
 # ---------------------------------------------------------------------------
 
 
+def _wt(t, dtype):
+    """Kernel argument for a contiguous torch tensor."""
+    return wp.from_torch(t, dtype=dtype)
+
+
 def _types(precision: str):
     if precision == "f64":
         return wp.float64, wp.vec3d, wp.mat33d, torch.float64
@@ -496,6 +503,24 @@ def bsr_from_torch(nrow, ncol, rows, cols, vals, block_type, device) -> BsrMatri
     c = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32)
     v = None if vals is None else wp.from_torch(vals.contiguous(), dtype=block_type)
     bsr_set_from_triplets(A, r, c, v, prune_numerical_zeros=False)
+    return A
+
+
+def bsr_from_compact(nrow, ncol, offsets, cols, vals, block_type, device) -> BsrMatrix:
+    """BSR matrix with the given compact arrays (rows' columns ascending and
+    unique, as ``bsr_set_from_triplets`` leaves them): ``offsets [nrow + 1]``
+    and ``cols [nnz]`` torch integer tensors, ``vals`` torch blocks
+    ``[nnz, br, bc]`` or None (zeros).  No sort, no host read: the arrays are
+    the matrix's own (int32 copies)."""
+    A = bsr_zeros(nrow, ncol, block_type, device=device)
+    nnz = int(cols.numel())
+    A.offsets = wp.from_torch(offsets.to(torch.int32).contiguous(), dtype=wp.int32)
+    A.columns = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32) if nnz else A.columns
+    if vals is not None and nnz:
+        A.values = wp.from_torch(vals.contiguous(), dtype=block_type)
+    else:
+        A.values = wp.zeros(nnz, dtype=block_type, device=device)
+    A.notify_nnz_changed(nnz=nnz)
     return A
 
 
@@ -680,6 +705,117 @@ def _galerkin_pattern_keys(keys: torch.Tensor, n_fine: int, P: BsrMatrix, n_coar
     I = pc[off[i[e]] + a]
     J = pc[off[j[e]] + b]
     return torch.unique(I * n_coarse + J)
+
+
+_SET_W = 40  # 8 corners + 8 x 4 masters
+
+
+@wp.func
+def _set_add(sets: wp.array2d(dtype=wp.int64), e: int, n: int, c: wp.int64) -> int:
+    p = n
+    for i in range(n):
+        if p == n and sets[e, i] >= c:
+            p = i
+    if p < n:
+        if sets[e, p] == c:
+            return n
+    k = n
+    while k > p:
+        sets[e, k] = sets[e, k - 1]
+        k -= 1
+    sets[e, p] = c
+    return n + 1
+
+
+@wp.kernel(enable_backward=False)
+def _k_elem_sets(
+    el: wp.array2d(dtype=wp.int64),
+    srow: wp.array(dtype=wp.int64),
+    smast: wp.array2d(dtype=wp.int64),
+    sw: wp.array2d(dtype=wp.float64),
+    has_s: int,
+    keep_slaves: int,
+    sets: wp.array2d(dtype=wp.int64),
+    size: wp.array(dtype=wp.int32),
+    cnt: wp.array(dtype=wp.int64),
+):
+    # One thread per element: its corners with every hanging slave replaced
+    # by its masters (keep_slaves 0), or the corners plus the masters of the
+    # slave corners (keep_slaves 1); sorted, unique.
+    e = wp.tid()
+    n = int(0)
+    for k in range(8):
+        c = el[e, k]
+        h = int(-1)
+        if has_s != 0:
+            h = int(srow[c])
+        if h < 0 or keep_slaves != 0:
+            n = _set_add(sets, e, n, c)
+        if h >= 0:
+            for j in range(4):
+                if sw[h, j] != wp.float64(0.0):
+                    n = _set_add(sets, e, n, smast[h, j])
+    size[e] = n
+    cnt[e] = wp.int64(n * n)
+
+
+@wp.kernel(enable_backward=False)
+def _k_elem_pairs(
+    sets: wp.array2d(dtype=wp.int64),
+    size: wp.array(dtype=wp.int32),
+    off: wp.array(dtype=wp.int64),
+    n_nodes: wp.int64,
+    keys: wp.array(dtype=wp.int64),
+):
+    e = wp.tid()
+    m = size[e]
+    o = int(off[e])
+    for i in range(m):
+        for j in range(m):
+            keys[o + i * m + j] = sets[e, i] * n_nodes + sets[e, j]
+
+
+def element_pair_keys(el: torch.Tensor, n_nodes: int, slave_table, keep_slaves: bool, diag: bool = False):
+    """Sorted unique block keys ``row * n + col`` of every pair of nodes of an
+    element's set: its corners with hanging slaves replaced by their masters
+    (``keep_slaves`` False: the condensed stiffness), or its corners and the
+    masters of its slave corners (True: the stiffness pattern extended for
+    the condensation ``C^T K C``, ``condensation.extend_bsr_pattern``); with
+    ``diag`` also every ``(i, i)``.  One thread per element builds its set
+    (``_k_elem_sets``), one writes its pairs; then one sort.  Two host reads.
+    ``slave_table``: ``transfer._slave_table``'s ``(slave_row, masters,
+    weights)`` or None."""
+    dev = el.device
+    M = int(el.shape[0])
+    n = int(n_nodes)
+    if slave_table is None:
+        srow = torch.full((1,), -1, dtype=torch.int64, device=dev)
+        smast = torch.zeros((1, 4), dtype=torch.int64, device=dev)
+        sw = torch.zeros((1, 4), dtype=torch.float64, device=dev)
+    else:
+        srow, smast, sw = (t.contiguous() for t in slave_table)
+    sets = torch.empty((max(M, 1), _SET_W), dtype=torch.int64, device=dev)
+    cnt = torch.zeros(max(M, 1), dtype=torch.int64, device=dev)
+    size = torch.zeros(max(M, 1), dtype=torch.int32, device=dev)
+    wdev = wp.device_from_torch(dev)
+    parts = []
+    if M:
+        wp.launch(_k_elem_sets, dim=M, device=wdev, inputs=[
+            _wt(el.long().contiguous(), wp.int64), _wt(srow, wp.int64), _wt(smast, wp.int64), _wt(sw, wp.float64),
+            int(slave_table is not None), int(bool(keep_slaves)), _wt(sets, wp.int64), _wt(size, wp.int32),
+            _wt(cnt, wp.int64)])
+        off = torch.cumsum(cnt[:M], 0) - cnt[:M]
+        total = int(cnt[:M].sum())
+        keys = torch.empty(max(total, 1), dtype=torch.int64, device=dev)
+        wp.launch(_k_elem_pairs, dim=M, device=wdev, inputs=[
+            _wt(sets, wp.int64), _wt(size, wp.int32), _wt(off.contiguous(), wp.int64), n, _wt(keys, wp.int64)])
+        parts.append(keys[:total])
+    if diag:
+        ar = torch.arange(n, device=dev, dtype=torch.int64)
+        parts.append(ar * n + ar)
+    if not parts:
+        return torch.empty(0, dtype=torch.int64, device=dev)
+    return torch.unique(torch.cat(parts) if len(parts) > 1 else parts[0])
 
 
 def coarse_pattern(cut: OctreeCut):

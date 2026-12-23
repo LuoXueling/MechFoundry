@@ -3298,6 +3298,16 @@ class AbstractField:
         return self.u.dof_values.numpy().copy()
 
 
+def _octree_mesh_info(nodes_t, elements_t):
+    """``VTUWriter`` mesh info of an octree hex mesh (host copies)."""
+    return {
+        "dim": 3,
+        "points": nodes_t.cpu(),
+        "cells": elements_t.cpu(),
+        "cell_types": np.full(elements_t.shape[0], 12, dtype=np.uint8),
+    }
+
+
 class OctreeField(AbstractField):
     """AbstractField subclass for octree hex meshes with hanging nodes.
 
@@ -3305,6 +3315,29 @@ class OctreeField(AbstractField):
     constraints) from sdf2octree and populates affine_constraints
     for the base class to handle constraint enforcement.
     """
+
+    @property
+    def vtu_writer(self):
+        """The VTU writer, re-initialised for the current mesh.
+
+        A mesh rebuild only records the new mesh; the writer takes it here,
+        at its first use after the rebuild (a save, or a read of its mesh),
+        so a run that rebuilds the mesh often copies the mesh to
+        the host once per save instead of once per rebuild.
+        """
+        d = self.__dict__
+        if "_vtu_writer" not in d:
+            raise AttributeError("vtu_writer")
+        pending = d.get("_vtu_pending")
+        if pending is not None:
+            d["_vtu_pending"] = None
+            d["_vtu_writer"].reinit(_octree_mesh_info(*pending))
+        return d["_vtu_writer"]
+
+    @vtu_writer.setter
+    def vtu_writer(self, writer):
+        self.__dict__["_vtu_pending"] = None
+        self.__dict__["_vtu_writer"] = writer
 
     @_prof.timed("octree_mesh_state")
     def _build_mesh_state(self):
@@ -3392,19 +3425,16 @@ class OctreeField(AbstractField):
             self.neumann_bcs = []
             self.load_boundary_conditions()
 
-            # VTU writer (bypass extract_mesh_info_from_warp which only handles grids)
-            mesh_info = {
-                "dim": 3,
-                "points": nodes_t.cpu(),
-                "cells": elements_t.cpu(),
-                "cell_types": np.full(elements_t.shape[0], 12, dtype=np.uint8),
-            }
-            if hasattr(self, "vtu_writer") and self.vtu_writer is not None:
-                self.vtu_writer.reinit(mesh_info)
+            # VTU writer (bypass extract_mesh_info_from_warp which only handles
+            # grids).  An existing writer takes the new mesh at its next use
+            # (the ``vtu_writer`` property), not here.
+            if self.__dict__.get("_vtu_writer") is not None:
+                self._vtu_pending = (nodes_t, elements_t)
             else:
                 async_io = getattr(self.params, "async_io", False)
                 self.vtu_writer = VTUWriter(
-                    self.path, mesh_info, async_io=async_io, log=self.log
+                    self.path, _octree_mesh_info(nodes_t, elements_t),
+                    async_io=async_io, log=self.log
                 )
 
             # Pre-populate mesh_cache so compute_node_gradients works

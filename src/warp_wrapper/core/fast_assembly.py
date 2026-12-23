@@ -1489,7 +1489,13 @@ def _gather_lists(conn, K):
 
 
 def _check_affine_cells(geo, conn):
-    """Raise unless every cell is a parallelepiped (constant Jacobian)."""
+    """Raise unless every cell is a parallelepiped (constant Jacobian).
+
+    Checked once per mesh: the tangent pattern and the residual both ask for
+    the same geometry, connectivity and positions arrays."""
+    key = (id(conn), id(geo.positions))
+    if getattr(geo, "_mf_affine_checked", None) == key:
+        return
     pos = wp.to_torch(geo.positions).to(torch.float64)
     c = wp.to_torch(conn).long()
     p = pos[c]  # (E, 8, 3)
@@ -1509,6 +1515,10 @@ def _check_affine_cells(geo, conn):
     tol = 1e-5 if geo.positions.dtype == wp.vec3 else 1e-10
     if bool((dev > tol * h.clamp(min=1e-30)).any().item()):
         raise PatternError("non-affine cells (the kernel assumes a constant Jacobian)")
+    try:
+        geo._mf_affine_checked = key
+    except AttributeError:
+        pass
 
 
 def cell_connectivity(geo):
@@ -1580,7 +1590,10 @@ class TangentPattern:
                     mc["K_extended"],
                     mc["scatter_mapping"],
                     mc["actual_nnz_std"],
-                ) = extend_bsr_pattern(K, field._constraint_groups, block_type, field.device)
+                ) = extend_bsr_pattern(
+                    K, field._constraint_groups, block_type, field.device,
+                    conn=conn if isinstance(geo, fem.Hexmesh) else None,
+                )
                 mc["extended_differs"] = mc["scatter_mapping"] is not None
         elif mc["has_cond"] and mc["K_extended"] is None:
             raise PatternError("K exists without its extended pattern")

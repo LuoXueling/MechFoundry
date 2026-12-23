@@ -587,8 +587,34 @@ def _build_scatter_mapping(K_std, K_ext):
     return mapping_wp, actual_nnz_std
 
 
+def _slave_table_from_groups(constraint_groups, n, torch_device):
+    """``(slave_row [n], masters [H, 4], weights [H, 4])`` from MechFoundry
+    constraint groups (edge rows padded with weight 0), or None without
+    groups: ``slave_row[i]`` is node i's row, -1 for a node that is not a
+    hanging slave."""
+    import torch
+
+    if not constraint_groups:
+        return None
+    srow = torch.full((n,), -1, dtype=torch.int64, device=torch_device)
+    ms, ws, h0 = [], [], 0
+    for g in constraint_groups:
+        sl = wp.to_torch(g["slave"]).to(torch.int64)
+        m = torch.stack([wp.to_torch(x).to(torch.int64) for x in g["masters"]], dim=1)
+        k = m.shape[1]
+        w = torch.full((m.shape[0], 4), float(g["weight"]), dtype=torch.float64, device=torch_device)
+        if k == 2:
+            m = torch.cat([m, m], dim=1)
+            w[:, 2:] = 0.0
+        srow[sl] = torch.arange(h0, h0 + sl.numel(), device=torch_device)
+        h0 += sl.numel()
+        ms.append(m)
+        ws.append(w)
+    return srow, torch.cat(ms), torch.cat(ws)
+
+
 @_timed("extend_pattern")
-def extend_bsr_pattern(K, constraint_groups, block_type, device):
+def extend_bsr_pattern(K, constraint_groups, block_type, device, conn=None):
     """Extend BSR sparsity to include all entries needed for C^T*K*C.
 
     Analogous to deal.ii ``AffineConstraints::condense(SparsityPattern)``.
@@ -596,6 +622,14 @@ def extend_bsr_pattern(K, constraint_groups, block_type, device):
     reused for every Newton iteration.
 
     If no entries are missing, returns ``(K, None, 0)`` unchanged.
+
+    ``conn`` (the element-node array, when ``K`` holds every corner pair of
+    every element, ``fast_assembly.element_pattern``): the extended pattern
+    is then every pair of nodes of an element's corners and the masters of
+    its slave corners (``gmg.element_pair_keys``), which is
+    exactly what the search for missing entries below adds to such a K
+    (first-order fill: a corner j and a master of a slave corner; second
+    order: masters of two slave corners), built in two kernels and one sort.
 
     Returns
     -------
@@ -607,6 +641,23 @@ def extend_bsr_pattern(K, constraint_groups, block_type, device):
         Exact nnz of K (launch dimension for the scatter kernel).
     """
     import torch
+
+    if conn is not None and constraint_groups:
+        from .gmg import bsr_from_compact, element_pair_keys
+
+        tdev = wp.device_to_torch(K.values.device)
+        n = K.nrow
+        table = _slave_table_from_groups(constraint_groups, n, tdev)
+        keys = element_pair_keys(wp.to_torch(conn), n, table, keep_slaves=True)
+        if keys.numel() == K.nnz_sync():
+            return K, None, 0
+        rows = keys // n
+        offs = torch.zeros(n + 1, dtype=torch.int64, device=tdev)
+        offs[1:] = torch.cumsum(torch.bincount(rows, minlength=n), 0)
+        K_ext = bsr_from_compact(n, K.ncol, offs, keys - rows * n, None, block_type, device)
+        scatter_mapping_wp, actual_nnz_std = _build_scatter_mapping(K, K_ext)
+        scatter_to_extended(K, K_ext, scatter_mapping_wp, actual_nnz_std, device)
+        return K_ext, scatter_mapping_wp, actual_nnz_std
 
     missing = _find_missing_condensation_entries(K, constraint_groups)
 
