@@ -150,6 +150,7 @@ __all__ = [
     "exact_node_positions",
     "OctreeCut",
     "CutRef",
+    "referenced_cut",
     "leaves_to_mesh",
     "leaves_from_dense",
     "clamp_cut",
@@ -1131,6 +1132,36 @@ class CutRef:
 
     def __repr__(self):
         return f"CutRef(V={self.cut.n_nodes}, M={self.cut.n_elems})"
+
+
+def referenced_cut(d: dict) -> Optional["OctreeCut"]:
+    """The cut held by a mesh dictionary's ``octree_cut`` entry, if it
+    describes the dictionary's mesh, else None.
+
+    It does when it is a ``CutRef`` with the dictionary's node and element
+    counts, on the nodes' device, without a ``keep_elem`` mask, and the
+    dictionary's ``frame`` entry is the cut's frame.  ``from_octree_dict``
+    then recovers the same frame, keys, levels, codes, element order and
+    hanging rows, so a caller can use this cut instead of deriving them
+    again.  Its ``node_sdf`` need not be the dictionary's SDF entry.
+    """
+    ref = d.get("octree_cut")
+    if not isinstance(ref, CutRef):
+        return None
+    c = ref.cut
+    nodes, elements, fr = d.get("nodes"), d.get("elements"), d.get("frame")
+    if nodes is None or elements is None or fr is None or c.keep_elem is not None:
+        return None
+    if c.n_nodes != len(nodes) or c.n_elems != len(elements):
+        return None
+    if isinstance(nodes, torch.Tensor) and nodes.device != c.device:
+        return None
+    try:
+        if LatticeFrame.from_dict(fr) != c.frame:
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return c
 
 
 @dataclass

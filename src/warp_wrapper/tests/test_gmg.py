@@ -632,3 +632,31 @@ def test_light_update_keeps_lambda_and_coarse_factor(cuts):
     assert res < 2e-8 and its1 <= its0 + 2, (its0, its1)
     h.update_values(s["K"])  # full
     assert not h._timings["light"] and h.levels[-1].minv is not L
+
+
+def test_indefinite_vcycle_reestimates_lambda(cuts):
+    """λmax of D⁻¹A underestimated beyond cheb_hi_factor (a short Lanczos run
+    stopping well below it): the V-cycle is indefinite on an SPD K and PCG
+    raises IndefinitePreconditioner.  The glue's solve re-estimates λmax with
+    a cold, longer Lanczos run and converges, instead of falling back."""
+    import core.gmg as gm
+
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s)
+    lam = [lev.lam for lev in h.levels[:-1]]
+    # Chebyshev intervals far below λmax: a Lanczos estimate of half of it
+    h._lanczos_lambda_max = lambda lev, diag=None, steps=None: 0.5 * lev.lam
+    for lev in h.levels[:-1]:
+        h._setup_smoother(lev)
+    del h._lanczos_lambda_max
+    h._graph = None
+    with pytest.raises(gm.IndefinitePreconditioner):
+        solve_gmg(s["K"], s["b"], h, tol=1e-8)
+    cache = dict(field_ref=lambda: None, hierarchy=h, options={}, tol=1e-8, maxiter=200,
+                 fallback="amgx", refresh_every=8, disabled=None, update_count=1, K_outer=None,
+                 timings={}, last={}, history=[])
+    x = gm.solve(s["K"], s["b"], cache)
+    assert x is not None and not cache["last"].get("failed"), cache["last"]
+    assert cache["last"]["converged"] and cache["last"]["true_rel"] < 2e-8
+    for a, b in zip(lam, [lev.lam for lev in h.levels[:-1]]):
+        assert b >= 0.97 * a, (lam, [lev.lam for lev in h.levels[:-1]])

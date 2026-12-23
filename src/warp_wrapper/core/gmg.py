@@ -67,7 +67,8 @@ _init_solver_cache`` and ``utils.solve_linear_system`` check the capability).
 
 The hierarchy lives in a per-mesh cache dict (``_mesh_cache["gmg_cache"]``),
 built lazily at the first solve on a mesh from
-``OctreeCut.from_octree_dict(params.octree_mesh)`` (the trimmed mesh), the
+``params.octree_mesh`` (the trimmed mesh: its ``octree_cut`` reference when it
+has one, else ``OctreeCut.from_octree_dict``), the
 field's free mask and its hanging-node constraint groups.  ``step()`` calls
 :func:`update` after the Dirichlet projection of every tangent; the adjoint
 receives the same cache dict, so it reuses the tape pass's values.
@@ -118,6 +119,7 @@ from warp.sparse import (
 from .octree_cut import (
     OctreeCut,
     SortedKeySet,
+    referenced_cut,
     clamp_cut,
     leaves_to_mesh,
     morton_decode,
@@ -129,6 +131,7 @@ __all__ = [
     "GMGOptions",
     "GMGHierarchy",
     "solve_gmg",
+    "IndefinitePreconditioner",
     "parity_prolongation_triplets",
     "slave_expansion",
     "coarse_pattern",
@@ -141,6 +144,17 @@ __all__ = [
     "update",
     "solve",
 ]
+
+
+class IndefinitePreconditioner(RuntimeError):
+    """PCG met r·M⁻¹r ≤ 0: the V-cycle is not positive definite.
+
+    On an SPD ``K`` this means a Chebyshev interval missed the top of the
+    spectrum of D⁻¹A (``GMGHierarchy._setup_smoother``): beyond about
+    1.05 × its upper end the smoother's residual polynomial exceeds 1 in
+    magnitude, and the V-cycle loses definiteness.  ``solve`` then
+    re-estimates λmax with a converged Lanczos run and retries.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -1175,7 +1189,8 @@ class GMGHierarchy:
         return self
 
     # -- values -------------------------------------------------------------
-    def update_values(self, K: BsrMatrix, extra=(), light: bool = False):
+    def update_values(self, K: BsrMatrix, extra=(), light: bool = False,
+                      lanczos_steps: Optional[int] = None):
         """Recompute coarse operators, smoother data and the coarse inverse.
 
         ``K`` is the condensed, projected fine matrix.  The symbolic phase
@@ -1189,6 +1204,10 @@ class GMGHierarchy:
         coarse Cholesky factor of the last full update.  The V-cycle stays a
         fixed symmetric preconditioner, slightly less exact; the captured
         CUDA graph stays valid.  Ignored when there is no full update to reuse.
+
+        ``lanczos_steps``: a full update whose λmax estimates start cold
+        (random vector, no seed, no warm Ritz vector) and run this many steps
+        (``solve`` after an ``IndefinitePreconditioner``).
         """
         if not self._topology_ready:
             raise RuntimeError("call setup_topology first")
@@ -1241,12 +1260,14 @@ class GMGHierarchy:
             lev.cheb is not None and lev.dinv is not None for lev in self.levels[:-1]
         ) and getattr(self.levels[-1], "minv", None) is not None
         ts = time.perf_counter()
+        if lanczos_steps is not None:
+            light = False
         if light:
             for lev in self.levels[:-1]:
                 self._invert_blocks(bsr_get_diag(lev.A), lev.dinv)
         else:
             for lev in self.levels[:-1]:
-                self._setup_smoother(lev)
+                self._setup_smoother(lev, steps=lanczos_steps)
         _sync(dev)
         self._timings["smoother_s"] = time.perf_counter() - ts
         tc = time.perf_counter()
@@ -1330,7 +1351,12 @@ class GMGHierarchy:
         # both orientations: a coarse pattern must be structurally symmetric
         return torch.unique(torch.cat([ex, (ex % lev.n) * lev.n + ex // lev.n])) if ex.numel() else ex
 
-    def _setup_smoother(self, lev: _Level):
+    def _setup_smoother(self, lev: _Level, steps: Optional[int] = None):
+        """Block-Jacobi inverses and the Chebyshev interval of one level.
+
+        ``steps``: a cold Lanczos estimate of λmax with that many steps
+        (``update_values``).
+        """
         scalar, vec, mat, tdt = _types(self._precision)
         dev = self.device
         diag = bsr_get_diag(lev.A)
@@ -1338,7 +1364,7 @@ class GMGHierarchy:
             lev.dinv = wp.empty(lev.n, dtype=mat, device=dev)
             lev.ritz = None
         self._invert_blocks(diag, lev.dinv)
-        lam = self._lanczos_lambda_max(lev, diag)
+        lam = self._lanczos_lambda_max(lev, diag, steps=steps)
         o = self.opts
         hi = o.cheb_hi_factor * lam
         lo = o.cheb_lo_ratio * lam
@@ -1377,7 +1403,7 @@ class GMGHierarchy:
         inv[zero] = 0.0
         wp.to_torch(out).copy_(inv.to(wp.to_torch(out).dtype))
 
-    def _lanczos_lambda_max(self, lev: _Level, diag=None) -> float:
+    def _lanczos_lambda_max(self, lev: _Level, diag=None, steps: Optional[int] = None) -> float:
         """Largest eigenvalue of D⁻¹A by CG-Lanczos.
 
         The first call on a level starts from a random vector and runs
@@ -1385,12 +1411,18 @@ class GMGHierarchy:
         start from the previous top Ritz vector mixed with a fixed random
         vector ``y`` (``r₀ = D y``, so the first Lanczos vector is ``y``) and
         run ``lanczos_warm_steps`` steps.
+        ``steps`` given: a cold start with that many steps.
+
+        The Ritz value approaches λmax from below; the Chebyshev interval's
+        factor ``cheb_hi_factor`` covers the usual shortfall.
         """
         dev = self.device
         scalar, vec, mat, tdt = _types(self._precision)
         o = self.opts
-        warm = o.lanczos_warm_steps > 0 and getattr(lev, "ritz", None) is not None and diag is not None
-        steps = o.lanczos_warm_steps if warm else o.lanczos_steps
+        warm = (steps is None and o.lanczos_warm_steps > 0
+                and getattr(lev, "ritz", None) is not None and diag is not None)
+        if steps is None:
+            steps = o.lanczos_warm_steps if warm else o.lanczos_steps
         steps = max(1, min(steps, 3 * lev.n))
         keep = o.lanczos_warm_steps > 0 and diag is not None
         if warm:
@@ -1757,7 +1789,7 @@ def solve_gmg(
             wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
             rz_v, pq_v, rr_v = (float(v) for v in st.numpy())
             if not rz_v > 0.0:
-                raise RuntimeError(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
+                raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
             if not pq_v > 0.0:
                 raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq_v:.3e})")
             rnorm = math.sqrt(max(rr_v, 0.0))
@@ -1774,7 +1806,7 @@ def solve_gmg(
             rz_new = float(wp.utils.array_inner(r, z))
             beta = 0.0 if rz is None else rz_new / rz
         if rz_new <= 0.0:
-            raise RuntimeError(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
+            raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
         if rz is None:
             wp.copy(p, z)
         else:
@@ -1842,7 +1874,12 @@ def _build(cache, K):
     if octree is None:
         raise RuntimeError("GMG needs an octree mesh (params.octree_mesh)")
     t0 = time.perf_counter()
-    cut = OctreeCut.from_octree_dict(octree)
+    # The mesh's own cut when the dictionary carries it (a keyed dictionary,
+    # ``CutSpec.apply_to``), else the keys and levels recovered from the
+    # positions.
+    cut = referenced_cut(octree)
+    if cut is None:
+        cut = OctreeCut.from_octree_dict(octree)
     if cut.n_nodes != K.nrow:
         raise RuntimeError(f"octree cut has {cut.n_nodes} nodes, K has {K.nrow} block rows")
     opts = GMGOptions(**cache["options"])
@@ -1872,11 +1909,12 @@ def _want_light(cache) -> bool:
     return last <= first + max(2, first // 4)
 
 
-def update(cache, K, full: bool = False):
+def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None):
     """New tangent values: build the hierarchy if needed, then ``update_values``.
 
     Light updates (``GMGHierarchy.update_values(light=True)``) are used while
-    ``_want_light`` allows; ``full=True`` forces a full one.  Never raises: a
+    ``_want_light`` allows; ``full=True`` forces a full one, ``lanczos_steps``
+    a full one with cold λmax estimates of that many steps.  Never raises: a
     failure disables GMG for this mesh and the solves use the fallback backend.
     """
     if cache is None or cache.get("disabled"):
@@ -1884,8 +1922,8 @@ def update(cache, K, full: bool = False):
     try:
         h = cache["hierarchy"] or _build(cache, K)
         t0 = time.perf_counter()
-        light = (not full) and _want_light(cache)
-        h.update_values(K, light=light)
+        light = (not full) and lanczos_steps is None and _want_light(cache)
+        h.update_values(K, light=light, lanczos_steps=lanczos_steps)
         light = bool(h._timings.get("light"))
         cache["force_full"] = False
         if light:
@@ -1910,7 +1948,7 @@ def update(cache, K, full: bool = False):
                         "retrying in float64")
             h.opts.precision = "f64"
             cache["options"]["precision"] = "f64"
-            return update(cache, K)
+            return update(cache, K, lanczos_steps=lanczos_steps)
         cache["disabled"] = f"{type(e).__name__}: {e}"
         _log(cache, f"[GMG] disabled on this mesh ({cache['disabled']}); "
                     f"solving with '{cache['fallback']}'")
@@ -1967,7 +2005,8 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
         if tol is None:
             tol = 1e-6 if outer == wp.float64 else 5e-6
         t0 = time.perf_counter()
-        for attempt in (0, 1):
+        escalated = False
+        for attempt in (0, 1, 2):
             info = {}
             err = None
             try:
@@ -1977,13 +2016,27 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                 )
             except RuntimeError as e:
                 err = e
-            if (err is None and info.get("converged")) or attempt == 1 or not cache.get("last_light"):
+            if err is None and info.get("converged"):
                 break
-            # a light update (stale λmax / coarse factor) did not do: refresh fully, retry
-            _log(cache, "[GMG] light update insufficient; full update and retry")
-            cache["light_retries"] = cache.get("light_retries", 0) + 1
-            if not update(cache, K, full=True):
-                return None
+            if attempt == 0 and cache.get("last_light"):
+                # a light update (stale λmax / coarse factor) did not do: refresh fully, retry
+                _log(cache, "[GMG] light update insufficient; full update and retry")
+                cache["light_retries"] = cache.get("light_retries", 0) + 1
+                if not update(cache, K, full=True):
+                    return None
+                continue
+            if isinstance(err, IndefinitePreconditioner) and not escalated:
+                # K is SPD, so a Chebyshev interval missed λmax of D⁻¹A: the
+                # Ritz value of a short Lanczos run fell short of it by more
+                # than cheb_hi_factor.  Re-estimate with a converged run, retry.
+                escalated = True
+                steps = 4 * h.opts.lanczos_steps
+                _log(cache, f"[GMG] V-cycle not positive definite; re-estimating λmax "
+                            f"with {steps} cold Lanczos steps and retrying")
+                if not update(cache, K, lanczos_steps=steps):
+                    return None
+                continue
+            break
         if err is not None:
             raise err
         t_solve = time.perf_counter() - t0
