@@ -58,3 +58,44 @@ def test_f32_sphere_stops_at_floor(tmp_path):
     assert s.newton_iterations < 12
     assert 1e-8 < s.final_relative_residual < 3.5e-4
     assert not s.newton_stopped_early
+
+
+def test_full_step_without_line_search_never_takes_a_non_finite_state():
+    """line_search_enabled=False takes the full Newton step, but one whose
+    residual is not finite (an element inverted at a quadrature point) is
+    halved until it is finite.  Before, the NaN state was accepted and the
+    next iteration raised on its NaN residual.  A finite full step is
+    unchanged."""
+    import math
+
+    from core.abstract_field import NewtonLineSearch
+    from core.utils import dotdict
+
+    class Stub:
+        params = dotdict(line_search_enabled=False, line_search_min_alpha=1e-6)
+
+    def make(limit):
+        state = {"alpha": 0.0, "calls": []}
+
+        def apply(a):
+            state["alpha"] += a
+            state["calls"].append(a)
+            r = float("nan") if state["alpha"] > limit else 1.0 - state["alpha"]
+            return r, r
+
+        def revert(a):
+            state["alpha"] -= a
+
+        ls = NewtonLineSearch(residual_norm=1.0, relative_residual=1.0, abs_tol=0.0, residual_norm_0=1.0,
+                              R=None, du=None, apply=apply, revert=revert, move=None, evaluate=None)
+        return ls, state
+
+    ls, st = make(limit=0.1)  # the full step and the next three halvings are not finite
+    ok, res, rel, a = AbstractField._line_search(Stub(), ls)
+    assert ok and a == 0.0625 and st["alpha"] == 0.0625 and math.isfinite(res)
+    assert st["calls"] == [1.0, 0.5, 0.25, 0.125, 0.0625]
+    ls, st = make(limit=2.0)  # finite full step: taken as before
+    assert AbstractField._line_search(Stub(), ls) == (True, 0.0, 0.0, 1.0) and st["calls"] == [1.0]
+    ls, st = make(limit=-1.0)  # never finite: the search fails with u where it started
+    ok, res, rel, a = AbstractField._line_search(Stub(), ls)
+    assert not ok and a == 0.0 and st["alpha"] == 0.0 and res == 1.0

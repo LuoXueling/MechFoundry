@@ -3207,7 +3207,11 @@ class AbstractField:
 
         Returns (accepted, residual norm, relative residual, alpha).  The
         default is the residual backtracking of ``utils.backtracking_line_search``,
-        or the full step when ``line_search_enabled`` is False.
+        or the full step when ``line_search_enabled`` is False.  A full step
+        whose residual is not finite (an element inverted at a quadrature
+        point, where log J is undefined) is never taken: it is halved until
+        the residual is finite, down to ``line_search_min_alpha``, and the
+        search fails below that.  A finite full step is taken as before.
         """
         if bool(self.params.get("line_search_enabled", True)):
             return backtracking_line_search(
@@ -3220,8 +3224,20 @@ class AbstractField:
                 ls.residual_norm_0,
                 debug_log=ls.debug_log,
             )
-        residual_norm, relative_residual = ls.apply(1.0)
-        return True, residual_norm, relative_residual, 1.0
+        alpha = 1.0
+        min_alpha = float(self.params.get("line_search_min_alpha", 1e-6))
+        residual_norm, relative_residual = ls.apply(alpha)
+        while not math.isfinite(residual_norm):
+            ls.revert(alpha)
+            alpha *= 0.5
+            if alpha < min_alpha:
+                return False, ls.residual_norm, ls.relative_residual, 0.0
+            if ls.debug_log is not None:
+                ls.debug_log(f"      full step not finite; trying alpha={alpha:.3e}")
+            residual_norm, relative_residual = ls.apply(alpha)
+        if alpha < 1.0 and callable(getattr(self, "log", None)):
+            self.log(f"    full step not finite: halved to alpha={alpha:.3e}")
+        return True, residual_norm, relative_residual, alpha
 
     def compute_traction_dirichlet(self, type="PK1"):
         """
