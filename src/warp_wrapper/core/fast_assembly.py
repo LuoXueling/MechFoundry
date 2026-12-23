@@ -116,10 +116,31 @@ bit: an element's points always fall in one batch.  K and R agree
 with ``fem.integrate`` to round-off, as on the 8-point layout.
 ``sharp_volumetric`` and spatial materials still fall back, here as there.
 
+PSD halo tangent (``tangent_psd_phi_threshold``, off by default).  At points
+whose phi is below the threshold (the Nitsche point's phi, else phi at the
+standard Gauss point), and at every point of the elements a caller selects
+through the hook ``field.tangent_psd_element_mask`` (None by default; a bool
+tensor over the elements or a callable returning one, read at each assembly,
+e.g. a region that moves between Newton iterations), the volume
+term's dP/dF is replaced by its nearest PSD matrix.  Crushed near-void halo
+elements make K indefinite: their neo-Hookean tangent is, under compression,
+and their inertia is phi_floor-scaled like their stiffness.  With F = U Sigma
+V^T the tangent in the frame of U, V is block diagonal for the isotropic
+energy (a 3x3 scaling block and three 2x2 pair blocks, Smith et al. 2019),
+so the qp kernels project each block (eig3 and a closed-form 2x2) and store
+the correction compactly (:func:`_psd_struct`) in a slot assigned per point
+once per quadrature (at every assembly with a mask), only where an eigenvalue was
+clamped; the element kernels add its contraction to the volume block.  The
+Nitsche consistency, symmetry and d2P terms keep the exact dP/dF, the residual
+is unchanged, and points above the threshold are never touched.  Off, the
+kernels read and write no correction and K is bit-identical.  The ``fem.integrate``
+fallback and the P1 path do not apply it.
+
 This module is imported lazily from ``step()`` and ``_evaluate_residual``.
 Its kernels are generated on first use and live in their own modules.
 """
 
+import math
 import time
 
 import numpy as np
@@ -249,6 +270,34 @@ def _qp_struct(cd):
     return _QP_STRUCTS[cd]
 
 
+_PSD_STRUCTS = {}
+
+
+def _psd_struct(cd):
+    """Per-point PSD correction of the volume tangent (``tangent_psd_phi_threshold``).
+
+    With F = U diag(sigma) V^T, the neo-Hookean dP/dF in the frame of U, V is
+    block diagonal: a 3x3 "scaling" block on (ii, kk) and, per pair i < j, a
+    2x2 block on (ij, ji).  ``S`` is the 3x3 block's correction and row m of
+    ``P`` the pair m's (dp, dq, dr) (pairs (0,1), (0,2), (1,2)); each is minus
+    the block's negative eigen-part, so dP/dF + correction is the nearest PSD
+    matrix.  ``n`` counts the clamped eigenvalues.
+    """
+    if cd not in _PSD_STRUCTS:
+        mat33c = wp.types.matrix(shape=(3, 3), dtype=cd)
+
+        @wp.struct
+        class PSDCorr:
+            U: mat33c
+            V: mat33c
+            S: mat33c
+            P: mat33c
+            n: wp.int32
+
+        _PSD_STRUCTS[cd] = PSDCorr
+    return _PSD_STRUCTS[cd]
+
+
 _NH_BLOCK_FUNCS = {}
 
 
@@ -338,6 +387,111 @@ def _tangent_kernels(sd, od):
     @wp.func
     def bvol(d: QPData, kappa: cd, x: vec3c, y: vec3c):
         return nh_block(d.F, d.FiT, d.muJ23, d.lnJ, d.I1_3, kappa, x, y)
+
+    PSDCorr = _psd_struct(cd)
+
+    @wp.func
+    def unit3(i: int):
+        v = vec3c()
+        v[i] = _onec
+        return v
+
+    @wp.func
+    def psd_pair(p: cd, q: cd, r: cd):
+        # Minus the negative eigen-part of the symmetric 2x2 [[p, r], [r, q]],
+        # as (dp, dq, dr), and the number of negative eigenvalues.
+        m = _halfc * (p + q)
+        h = _halfc * (p - q)
+        s = wp.sqrt(h * h + r * r)
+        lo = m - s
+        if m + s < _zeroc:
+            return vec3c(-p, -q, -r), 2
+        if lo < _zeroc:
+            # Eigenvector of lo: (r, lo - p) = (r, -h - s), or (lo - q, r) =
+            # (h - s, r), whichever is the longer (s > 0 here).
+            w0 = r
+            w1 = -h - s
+            if h < _zeroc:
+                w0 = h - s
+                w1 = r
+            c = -lo / (w0 * w0 + w1 * w1)
+            return vec3c(c * w0 * w0, c * w1 * w1, c * w0 * w1), 1
+        return vec3c(), 0
+
+    @wp.func
+    def psd_correction(d: QPData, kappa: cd):
+        # dP/dF in the frame of F's SVD (Sigma for F, Sigma^-1 for F^-T, the
+        # invariants of the record): M_JL = nh_block(Sigma, ..., e_J, e_L) holds
+        # C'[(i,J),(k,L)] at [i, k].  The blocks are read off it and each is
+        # projected on its own.
+        U = mat33c()
+        sig = vec3c()
+        V = mat33c()
+        wp.svd3(d.F, U, sig, V)
+        Sg = wp.diag(sig)
+        Si = wp.diag(vec3c(_onec / sig[0], _onec / sig[1], _onec / sig[2]))
+        S = mat33c()
+        for i in range(3):
+            for k in range(3):
+                S[i, k] = nh_block(Sg, Si, d.muJ23, d.lnJ, d.I1_3, kappa, unit3(i), unit3(k))[i, k]
+        c = PSDCorr()
+        c.U = U
+        c.V = V
+        n = int(0)
+        Q = mat33c()
+        lam = vec3c()
+        wp.eig3(_halfc * (S + wp.transpose(S)), Q, lam)
+        dS = mat33c()
+        for m in range(3):
+            if lam[m] < _zeroc:
+                qm = vec3c(Q[0, m], Q[1, m], Q[2, m])
+                dS = dS - lam[m] * wp.outer(qm, qm)
+                n += 1
+        c.S = dS
+        P = mat33c()
+        for m in range(3):
+            i = int(0)
+            j = int(1)
+            if m == 1:
+                j = 2
+            if m == 2:
+                i = 1
+                j = 2
+            Mjj = nh_block(Sg, Si, d.muJ23, d.lnJ, d.I1_3, kappa, unit3(j), unit3(j))
+            Mii = nh_block(Sg, Si, d.muJ23, d.lnJ, d.I1_3, kappa, unit3(i), unit3(i))
+            Mji = nh_block(Sg, Si, d.muJ23, d.lnJ, d.I1_3, kappa, unit3(j), unit3(i))
+            dpq, nn = psd_pair(Mjj[i, i], Mii[j, j], Mji[i, j])
+            P[m, 0] = dpq[0]
+            P[m, 1] = dpq[1]
+            P[m, 2] = dpq[2]
+            n += nn
+        c.P = P
+        c.n = n
+        return c
+
+    @wp.func
+    def psd_block(c: PSDCorr, x: vec3c, y: vec3c):
+        # sum_JL x_J dC[(i,J),(k,L)] y_L of the correction: U B' U^T with B'
+        # the rotated-frame contraction against x' = V^T x, y' = V^T y.
+        xr = wp.transpose(c.V) * x
+        yr = wp.transpose(c.V) * y
+        B = mat33c()
+        for i in range(3):
+            for k in range(3):
+                B[i, k] = xr[i] * c.S[i, k] * yr[k]
+        for m in range(3):
+            i = int(0)
+            j = int(1)
+            if m == 1:
+                j = 2
+            if m == 2:
+                i = 1
+                j = 2
+            B[i, i] = B[i, i] + c.P[m, 0] * xr[j] * yr[j]
+            B[j, j] = B[j, j] + c.P[m, 1] * xr[i] * yr[i]
+            B[i, j] = B[i, j] + c.P[m, 2] * xr[j] * yr[i]
+            B[j, i] = B[j, i] + c.P[m, 2] * xr[i] * yr[j]
+        return c.U * B * wp.transpose(c.U)
 
     @wp.func
     def d2p_dot(d: QPData, kappa: cd, H1: mat33c, H2: mat33c, gp: vec3c, g: vec3c):
@@ -434,6 +588,19 @@ def _tangent_kernels(sd, od):
         d.psiD = to_c3(psiD)
         return d
 
+    @wp.func
+    def psd_point(d: QPData, kappa: cd, slot: int, psd_buf: wp.array(dtype=PSDCorr)):
+        # A point with a PSD slot (phi below tangent_psd_phi_threshold): its
+        # correction goes to psd_buf[slot]; returns the slot, or -1 when dP/dF
+        # is already PSD there (or the point has no slot).
+        if slot < 0:
+            return -1
+        c = psd_correction(d, kappa)
+        if c.n == 0:
+            return -1
+        psd_buf[slot] = c
+        return slot
+
     @wp.kernel(enable_backward=False, module="unique")
     def qp_kernel(
         conn: wp.array2d(dtype=int),
@@ -456,6 +623,11 @@ def _tangent_kernels(sd, od):
         skip_d2p: int,
         out: wp.array(dtype=QPData),
         dmask: wp.array(dtype=wp.int32),
+        psd_on: int,
+        psd_slot: wp.array(dtype=wp.int32),
+        kappa: cd,
+        psd_buf: wp.array(dtype=PSDCorr),
+        psd_rec: wp.array(dtype=wp.int32),
     ):
         # One thread per (element, Gauss point).  With all-zero is_bnd (the
         # ragged layout) only the volume weight is used, and the per-QP
@@ -496,6 +668,8 @@ def _tangent_kernels(sd, od):
             dmask[i] = 1
         else:
             dmask[i] = 0
+        if psd_on != 0:
+            psd_rec[i] = psd_point(d, kappa, int(psd_slot[i]), psd_buf)
 
     @wp.func
     def write_hessian(d: QPData, kappa: cd, g: vec3c, Hb: wp.array2d(dtype=cd), j: int):
@@ -547,11 +721,17 @@ def _tangent_kernels(sd, od):
         skip_d2p: int,
         h: int,
         Hb: wp.array2d(dtype=cd),
+        c: int,
+        psd_buf: wp.array(dtype=PSDCorr),
     ):
         # blk plus one point's contribution to the block of corners (a, b),
         # with reference-to-physical gradients ga, gb and shape values Na, Nb;
-        # h is the point's row in Hb (-1: no d2P term).
-        out = blk + d.w_vol * bvol(d, kappa, ga, gb)
+        # h is the point's row in Hb (-1: no d2P term); c its PSD correction
+        # in psd_buf (-1: none), added to the volume term only.
+        vb = bvol(d, kappa, ga, gb)
+        if c >= 0:
+            vb = vb + psd_block(psd_buf[c], ga, gb)
+        out = blk + d.w_vol * vb
         if d.w_nit != _zeroc:
             Dp = wp.diag(d.psiD)
             cons = Na * (Dp * bvol(d, kappa, d.gp, gb))
@@ -587,15 +767,21 @@ def _tangent_kernels(sd, od):
         skip_d2p: int,
         hidx: wp.array(dtype=wp.int32),
         Hb: wp.array2d(dtype=cd),
+        psd_on: int,
+        psd_rec: wp.array(dtype=wp.int32),
+        psd_buf: wp.array(dtype=PSDCorr),
     ):
         # Element e's contribution to the block (row conn[e,a], col conn[e,b]),
         # summed over its 8 points.
         JiT = to_c33(wp.transpose(wp.inverse(elem_jacobian(pos, conn, e))))
         blk = mat33c()
         for q in range(8):
+            c = int(-1)
+            if psd_on != 0:
+                c = int(psd_rec[8 * e + q])
             blk = point_block(
                 blk, qpd[8 * e + q], JiT * dN[q, a], JiT * dN[q, b], Nv[q, a], Nv[q, b],
-                kappa, sym_sign, skip_d2p, hidx[8 * e + q], Hb,
+                kappa, sym_sign, skip_d2p, hidx[8 * e + q], Hb, c, psd_buf,
             )
         return blk
 
@@ -614,6 +800,9 @@ def _tangent_kernels(sd, od):
         hidx: wp.array(dtype=wp.int32),
         Hb: wp.array2d(dtype=cd),
         Eb: wp.array(dtype=mat33o),
+        psd_on: int,
+        psd_rec: wp.array(dtype=wp.int32),
+        psd_buf: wp.array(dtype=PSDCorr),
     ):
         # One thread per element and corner pair a <= b (36 per element):
         # the element's block for (conn[e,a], conn[e,b]).  The supported
@@ -625,7 +814,8 @@ def _tangent_kernels(sd, od):
         e = t // 36
         p = t - 36 * e
         blk = element_block(
-            e, pair_a[p], pair_b[p], conn, pos, qpd, dN, Nv, kappa, sym_sign, skip_d2p, hidx, Hb
+            e, pair_a[p], pair_b[p], conn, pos, qpd, dN, Nv, kappa, sym_sign, skip_d2p, hidx, Hb,
+            psd_on, psd_rec, psd_buf,
         )
         Eb[t] = mat33o(
             od(blk[0, 0]), od(blk[0, 1]), od(blk[0, 2]),
@@ -710,6 +900,11 @@ def _tangent_kernels(sd, od):
         out: wp.array(dtype=QPData),
         dmask: wp.array(dtype=wp.int32),
         gap: wp.array(dtype=vec3c),
+        psd_on: int,
+        psd_slot: wp.array(dtype=wp.int32),
+        kappa: cd,
+        psd_buf: wp.array(dtype=PSDCorr),
+        psd_rec: wp.array(dtype=wp.int32),
     ):
         # One thread per active point of one segment in the current batch: k
         # is its slot in the segment's per-QP arrays, p its index in the CSR,
@@ -744,6 +939,9 @@ def _tangent_kernels(sd, od):
             gap[p - p0] = wp.cw_mul(d.psiD, to_c3(dlt))
         else:
             dmask[base + p - p0] = 0
+        if psd_on != 0:
+            # psd_slot is indexed by the CSR point.
+            psd_rec[base + p - p0] = psd_point(d, kappa, int(psd_slot[p]), psd_buf)
 
     @wp.kernel(enable_backward=False, module="unique")
     def rag_hessian_kernel(
@@ -779,6 +977,9 @@ def _tangent_kernels(sd, od):
         hidx: wp.array(dtype=wp.int32),
         Hb: wp.array2d(dtype=cd),
         Eb: wp.array(dtype=mat33o),
+        psd_on: int,
+        psd_rec: wp.array(dtype=wp.int32),
+        psd_buf: wp.array(dtype=PSDCorr),
     ):
         # One thread per element e0 + t // 36 of the batch and corner pair
         # a <= b: the 8 Gauss points (records 8 e + q), then the element's
@@ -792,19 +993,25 @@ def _tangent_kernels(sd, od):
         JiT = to_c33(wp.transpose(wp.inverse(elem_jacobian(pos, conn, e))))
         blk = mat33c()
         for q in range(8):
+            c = int(-1)
+            if psd_on != 0:
+                c = int(psd_rec[8 * e + q])
             blk = point_block(
                 blk, qpd[8 * e + q], JiT * dN[q, a], JiT * dN[q, b], Nv[q, a], Nv[q, b],
-                kappa, sym_sign, skip_d2p, hidx[8 * e + q], Hb,
+                kappa, sym_sign, skip_d2p, hidx[8 * e + q], Hb, c, psd_buf,
             )
         for r in range(int(rstart[e]), int(rstart[e + 1])):
             xr = rag_ref[r]
             xi = vec3c(cd(xr[0]), cd(xr[1]), cd(xr[2]))
             sa = q1c(xi, a)
             sb = q1c(xi, b)
+            c = int(-1)
+            if psd_on != 0:
+                c = int(psd_rec[base + r - p0])
             blk = point_block(
                 blk, qpd[base + r - p0],
                 JiT * vec3c(sa[0], sa[1], sa[2]), JiT * vec3c(sb[0], sb[1], sb[2]), sa[3], sb[3],
-                kappa, sym_sign, skip_d2p, hidx[base + r - p0], Hb,
+                kappa, sym_sign, skip_d2p, hidx[base + r - p0], Hb, c, psd_buf,
             )
         Eb[36 * e + p] = mat33o(
             od(blk[0, 0]), od(blk[0, 1]), od(blk[0, 2]),
@@ -812,18 +1019,68 @@ def _tangent_kernels(sd, od):
             od(blk[2, 0]), od(blk[2, 1]), od(blk[2, 2]),
         )
 
+    @wp.kernel(enable_backward=False, module="unique")
+    def psd_probe_kernel(
+        Fs: wp.array(dtype=mat33s),
+        mu: sd,
+        kappa: cd,
+        project: int,
+        out: wp.array3d(dtype=cd),
+    ):
+        # The 9x9 volume tangent C[(i,J),(k,L)] at F (row 3i+J, column 3k+L)
+        # as point_block's volume term sees it, PSD-projected if *project*
+        # (tests: :func:`psd_point_tangent`).
+        t = wp.tid()
+        z = sd(0.0)
+        d = qp_record(
+            Fs[t], mu, sd(1.0), 0, z, z, wp.vec3(), wp.float32(0.0), wp.float32(0.0), wp.vec3(),
+            z, z, z,
+        )
+        c = PSDCorr()
+        if project != 0:
+            c = psd_correction(d, kappa)
+        for J in range(3):
+            for L in range(3):
+                B = bvol(d, kappa, unit3(J), unit3(L))
+                if c.n > 0:
+                    B = B + psd_block(c, unit3(J), unit3(L))
+                for i in range(3):
+                    for k in range(3):
+                        out[t, 3 * i + J, 3 * k + L] = B[i, k]
+
+    _PSD_PROBE_KERNELS[key] = psd_probe_kernel
     _TANGENT_KERNELS[key] = (QPData, qp_kernel, hessian_kernel, element_kernel, gather_kernel)
     _RAGGED_TANGENT_KERNELS[key] = (rag_qp_kernel, rag_hessian_kernel, rag_element_kernel)
     return _TANGENT_KERNELS[key]
 
 
 _RAGGED_TANGENT_KERNELS = {}
+_PSD_PROBE_KERNELS = {}
 
 
 def _ragged_tangent_kernels(sd, od):
     """The ragged-point tangent kernels (built with :func:`_tangent_kernels`)."""
     _tangent_kernels(sd, od)
     return _RAGGED_TANGENT_KERNELS[(sd, od)]
+
+
+def psd_point_tangent(Fs, mu, kappa, project=True, dtype=wp.float64, device="cuda"):
+    """The 9x9 neo-Hookean dP/dF (row 3i+J, column 3k+L) at each F of *Fs*
+    ((n, 3, 3)), with the PSD projection of ``tangent_psd_phi_threshold`` if
+    *project*, as the values-only tangent kernels evaluate it.  For tests."""
+    _tangent_kernels(dtype, dtype)
+    kern = _PSD_PROBE_KERNELS[(dtype, dtype)]
+    mat33 = wp.types.matrix(shape=(3, 3), dtype=dtype)
+    tdt = torch.float64 if dtype == wp.float64 else torch.float32
+    F_t = torch.as_tensor(np.asarray(Fs), dtype=tdt, device=device).reshape(-1, 3, 3).contiguous()
+    n = int(F_t.shape[0])
+    out = wp.zeros((n, 9, 9), dtype=dtype, device=device)
+    wp.launch(
+        kern, dim=n,
+        inputs=[wp.from_torch(F_t, dtype=mat33), dtype(mu), dtype(kappa), 1 if project else 0, out],
+        device=device,
+    )
+    return out.numpy()
 
 
 _RESIDUAL_KERNELS = {}
@@ -1489,7 +1746,13 @@ def _gather_lists(conn, K):
 
 
 def _check_affine_cells(geo, conn):
-    """Raise unless every cell is a parallelepiped (constant Jacobian)."""
+    """Raise unless every cell is a parallelepiped (constant Jacobian).
+
+    Checked once per mesh: the tangent pattern and the residual both ask for
+    the same geometry, connectivity and positions arrays."""
+    key = (id(conn), id(geo.positions))
+    if getattr(geo, "_mf_affine_checked", None) == key:
+        return
     pos = wp.to_torch(geo.positions).to(torch.float64)
     c = wp.to_torch(conn).long()
     p = pos[c]  # (E, 8, 3)
@@ -1509,6 +1772,10 @@ def _check_affine_cells(geo, conn):
     tol = 1e-5 if geo.positions.dtype == wp.vec3 else 1e-10
     if bool((dev > tol * h.clamp(min=1e-30)).any().item()):
         raise PatternError("non-affine cells (the kernel assumes a constant Jacobian)")
+    try:
+        geo._mf_affine_checked = key
+    except AttributeError:
+        pass
 
 
 def cell_connectivity(geo):
@@ -1580,7 +1847,10 @@ class TangentPattern:
                     mc["K_extended"],
                     mc["scatter_mapping"],
                     mc["actual_nnz_std"],
-                ) = extend_bsr_pattern(K, field._constraint_groups, block_type, field.device)
+                ) = extend_bsr_pattern(
+                    K, field._constraint_groups, block_type, field.device,
+                    conn=conn if isinstance(geo, fem.Hexmesh) else None,
+                )
                 mc["extended_differs"] = mc["scatter_mapping"] is not None
         elif mc["has_cond"] and mc["K_extended"] is None:
             raise PatternError("K exists without its extended pattern")
@@ -2086,6 +2356,100 @@ class ValuesOnlyTangent(_QuadratureTables):
         self.hidx = wp.full(pattern.n_elem * 8, -1, dtype=wp.int32, device=field.device)
         self.Hb = wp.zeros((1, 81), dtype=self.cd, device=field.device)
         self._qp_key = None
+        # tangent_psd_phi_threshold state (see _psd_state); length-1 stand-ins
+        # while the option is off.
+        self.PSDCorr = _psd_struct(self.cd)
+        self._psd_key = None
+        self._psd_none = wp.full(1, -1, dtype=wp.int32, device=field.device)
+        self._psd_buf_none = wp.empty(1, dtype=self.PSDCorr, device=field.device)
+
+    def _std_phi(self, field):
+        """phi at the standard Gauss points ((n_elem * 8), float32), as the
+        standard quadrature's weights bake it in."""
+        from .nitsche_field import _TRILINEAR_INTERP_8x8
+
+        el = field._prev_octree_elements.long()
+        if int(el.shape[0]) != self.n_elem:
+            raise PatternError("elements do not match the pattern")
+        phi = field._phi_nodal[el].to(torch.float32)
+        return (phi @ _TRILINEAR_INTERP_8x8.to(device=phi.device).T).reshape(-1)
+
+    def _psd_phi(self, field):
+        """phi at the records' points of the 8-point layout: the Nitsche
+        point's phi at an active point of a boundary element, else
+        :meth:`_std_phi`."""
+        phi = self._std_phi(field)
+        if self._is_bnd_t.any():
+            bnd = self._is_bnd_t.to(torch.bool).repeat_interleave(8)
+            act = wp.to_torch(field._qp_active_wp).reshape(-1) != 0
+            nit = bnd & act
+            phi = torch.where(nit, wp.to_torch(field._phi_qp).reshape(-1).to(torch.float32), phi)
+        return phi
+
+    def _psd_state(self, field, n_rec, rag_phi=None):
+        """(on, slots of the 8-point records, slots of the ragged points,
+        correction buffer, per-record correction index) for
+        ``tangent_psd_phi_threshold`` and ``field.tangent_psd_element_mask``.
+
+        A point whose phi is below the threshold, or of an element the mask
+        selects, gets a slot in the correction buffer; the qp kernels write
+        its correction there when dP/dF is not PSD at it and point the record
+        at it (psd_rec, else -1).  Built once per quadrature and threshold
+        without a mask; with one, at every assembly (the caller may change
+        it between iterations).  *rag_phi* returns the phi of the ragged
+        points (CSR order) for the ragged layout.
+
+        ``field.tangent_psd_element_mask`` (a hook, None by default): a bool
+        tensor over the elements, or a callable returning one (or None), read
+        at each assembly; its elements' points are projected in addition to
+        the threshold's (alone when the threshold is None).
+        """
+        thr = field.params.get("tangent_psd_phi_threshold", None)
+        emask = getattr(field, "tangent_psd_element_mask", None)
+        if callable(emask):
+            emask = emask()
+        if thr is None and emask is None:
+            return 0, self._psd_none, self._psd_none, self._psd_buf_none, self._psd_none
+        if thr == "all":
+            thr = math.inf  # every point (phi <= 1): projected Newton
+        thr = -math.inf if thr is None else float(thr)
+        key = (self._qp_key, thr, id(getattr(field, "_phi_qp", None)), n_rec)
+        if emask is not None or key != self._psd_key:
+            dev = field.device
+            if emask is not None:
+                emask = torch.as_tensor(emask, device=wp.device_to_torch(dev)).to(torch.bool).reshape(-1)
+                if int(emask.numel()) != self.n_elem:
+                    raise ValueError(f"tangent_psd_element_mask: {int(emask.numel())} entries, {self.n_elem} elements")
+            phi = self._psd_phi(field)
+            flag = phi < thr
+            if emask is not None:
+                flag = flag | emask.repeat_interleave(8)
+            slot = torch.cumsum(flag.to(torch.int64), 0) - 1
+            self._psd_slot_t = torch.where(flag, slot, -1).to(torch.int32).contiguous()
+            n_slot = int(flag.sum())
+            self._psd_rslot_t = None
+            if rag_phi is not None:
+                rp = rag_phi()
+                rflag = rp < thr
+                if emask is not None:
+                    rflag = rflag | emask[self.rag._t["elem"].long()]
+                rslot = torch.cumsum(rflag.to(torch.int64), 0) - 1 + n_slot
+                self._psd_rslot_t = torch.where(rflag, rslot, -1).to(torch.int32).contiguous()
+                n_slot += int(rflag.sum())
+            self.psd_slot = wp.from_torch(self._psd_slot_t, dtype=wp.int32)
+            self.psd_rslot = (
+                self._psd_none if self._psd_rslot_t is None or self._psd_rslot_t.numel() == 0
+                else wp.from_torch(self._psd_rslot_t, dtype=wp.int32)
+            )
+            buf = getattr(self, "psd_buf", None)
+            if buf is None or int(buf.shape[0]) < max(n_slot, 1) or emask is None:
+                self.psd_buf = wp.empty(max(n_slot, 1), dtype=self.PSDCorr, device=dev)
+            rec = getattr(self, "psd_rec", None)
+            if rec is None or int(rec.shape[0]) != n_rec:
+                self.psd_rec = wp.full(n_rec, -1, dtype=wp.int32, device=dev)
+            self.psd_points = n_slot
+            self._psd_key = None if emask is not None else key
+        return 1, self.psd_slot, self.psd_rslot, self.psd_buf, self.psd_rec
 
     def _hessian(self, field):
         """Fill hidx / Hb for the Dirichlet-active points (skip_d2P=False)."""
@@ -2133,6 +2497,8 @@ class ValuesOnlyTangent(_QuadratureTables):
         K = pat.target
         pf = float(field._phi_floor)
         thr = float(field.params.get("nitsche_phi_threshold", pf))
+        psd_on, psd_slot, _, psd_buf, psd_rec = self._psd_state(field, pat.n_elem * 8)
+        kappa = self.cd(field.kappa)
         K.values.zero_()
         wp.launch(
             self.qp_kernel,
@@ -2158,6 +2524,11 @@ class ValuesOnlyTangent(_QuadratureTables):
                 skip,
                 self.qpbuf,
                 self.dmask,
+                psd_on,
+                psd_slot,
+                kappa,
+                psd_buf,
+                psd_rec,
             ],
             device=field.device,
         )
@@ -2180,6 +2551,9 @@ class ValuesOnlyTangent(_QuadratureTables):
                 self.hidx,
                 self.Hb,
                 self.Eb,
+                psd_on,
+                psd_rec,
+                psd_buf,
             ],
             device=field.device,
         )
@@ -2229,6 +2603,21 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
         self.hidx = wp.full(n_rec, -1, dtype=wp.int32, device=dev)
         self.gap = wp.zeros(max(self.rag.batch_points, 1), dtype=vec3c, device=dev)
 
+    def _psd_phi(self, field):
+        # The 8-point records hold the volume term only here.
+        return self._std_phi(field)
+
+    def _rag_phi(self, segs):
+        """phi of the ragged points, in CSR order (float32)."""
+        rag = self.rag
+        out = torch.empty(rag.n, dtype=torch.float32, device=rag._t["elem"].device)
+        for seg, (src, dst) in zip(segs, rag.maps):
+            if src.shape[0] == 0:
+                continue
+            ph = wp.to_torch(seg.values["phi_arr"]).reshape(-1).to(torch.float32)
+            out[wp.to_torch(dst).long()] = ph[wp.to_torch(src).long()]
+        return out
+
     def _hessian(self, field, n_cur):
         """hidx / Hb for the Dirichlet-active points of the current batch
         (its n_cur records after the 8-point ones; the Gauss points never
@@ -2276,6 +2665,10 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
         base = 8 * pat.n_elem
         dm = self.dummy
         pos, u = field.geo.positions, field.u.dof_values
+        psd_on, psd_slot, psd_rslot, psd_buf, psd_rec = self._psd_state(
+            field, int(self.qpbuf.shape[0]), rag_phi=lambda: self._rag_phi(segs)
+        )
+        kappa = self.cd(field.kappa)
         K.values.zero_()
         wp.launch(
             self.qp_kernel,
@@ -2285,6 +2678,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                 field._standard_quadrature._weights, dm["w_cor"], dm["f32"], dm["vec3"],
                 dm["f32"], dm["f32"], dm["vec3"], dm["i32"], self.dN_s,
                 sd(field.mu), sd(pf), sd(1.0 - pf), sd(thr), skip, self.qpbuf, self.dmask,
+                psd_on, psd_slot, kappa, psd_buf, psd_rec,
             ],
             device=dev,
         )
@@ -2303,6 +2697,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                         v["u_bar_arr"], v["psi_D_arr"],
                         sd(field.mu), sd(pf), sd(1.0 - pf), sd(thr), skip,
                         self.qpbuf, self.dmask, self.gap,
+                        psd_on, psd_rslot, kappa, psd_buf, psd_rec,
                     ],
                     device=dev,
                 )
@@ -2315,6 +2710,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                     pat.conn, pos, self.qpbuf, self.dN, self.Nv,
                     rag.rstart, rag.ref, base, e0, p0, self._pair_a, self._pair_b,
                     self.cd(field.kappa), self.cd(1.0), skip, self.hidx, self.Hb, self.Eb,
+                    psd_on, psd_rec, psd_buf,
                 ],
                 device=dev,
             )
@@ -2340,6 +2736,7 @@ def values_only_tangent(field):
         reason = mc.get("tangent_pattern_error")
     if reason is not None:
         _log_once(field, f"Values-only tangent not used ({reason}); assembling with fem.integrate")
+        _psd_not_applied(field)
         return None
     try:
         pat = mc.get("tangent_pattern")
@@ -2361,8 +2758,14 @@ def values_only_tangent(field):
         mc["tangent_pattern_error"] = str(exc)
         TangentPattern.invalidate(mc)
         _log_once(field, f"Values-only tangent not used ({exc}); assembling with fem.integrate")
+        _psd_not_applied(field)
         return None
     return vot
+
+
+def _psd_not_applied(field):
+    if field.params.get("tangent_psd_phi_threshold", None) is not None:
+        _log_once(field, "tangent_psd_phi_threshold: not applied on the fem.integrate tangent")
 
 
 # ---------------------------------------------------------------------------

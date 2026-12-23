@@ -103,3 +103,62 @@ def test_adjoint_solution_matches_native(tmp_path, monkeypatch):
     assert c.get("adjoint_values_of") == c.get("values_of") == c["update_count"]
     assert np.abs(b_g).max() > 0 and np.abs(b_g - b_n).max() <= 1e-6 * np.abs(b_n).max()
     assert np.abs(lam_g - lam_n).max() <= 1e-4 * np.abs(lam_n).max()
+
+
+def _keyed_sphere(depth=4, init_depth=2):
+    """The sphere of ``_field`` as a keyed dictionary: ``CutSpec.legacy()``
+    applied to the extractor's output, so it carries ``octree_cut``."""
+    from core.octree_cut import CutSpec, LatticeFrame
+    from core.octree_hierarchy import hierarchical_extraction
+    from tests.test_nitsche_rules_energy import _sphere
+
+    h = 2.0 / 2**depth
+    grid, anchors = hierarchical_extraction(
+        geometric_func=_sphere, init_octree_depth=init_depth, octree_depth=depth, device="cpu",
+        sdf_truncation=2.5 * h,
+    )
+    src = {"grid_sdf": grid, "existing_anchors": anchors, "frame": LatticeFrame.centered_cube(2.0, depth).to_dict()}
+    return CutSpec.legacy().apply_to(src, position_mode="f32", sdf_key="sdf"), h
+
+
+@pytest.mark.parametrize("trim", [False, True])
+def test_gmg_uses_the_mesh_dictionarys_cut(tmp_path, trim, monkeypatch):
+    """A mesh dictionary that carries its own cut (``octree_cut``, kept
+    through trimming) gives GMG its set-up cut; the solve equals the one
+    on the same mesh with the cut recovered from the positions."""
+    import core.gmg as gmg_mod
+    from core.nitsche_field import NitscheNeoHookean
+    from core.octree_cut import OctreeCut, referenced_cut
+
+    seen = []
+
+    def spy(d):
+        c = referenced_cut(d)
+        seen.append(c)
+        return c
+
+    monkeypatch.setattr(gmg_mod, "referenced_cut", spy)
+    keyed, h = _keyed_sphere()
+    plain = {k: v for k, v in keyed.items() if k != "octree_cut"}
+    out = []
+    for i, mesh in enumerate((keyed, plain)):
+        params = dict(
+            output_root=str(tmp_path / str(i)), device="cpu", octree_mesh=mesh, phase_field_epsilon=0.5 * h,
+            dirichlet_bcs_dict={lambda x, y, z: x < -0.3: 0.0},
+            neumann_bcs_dict={lambda x, y, z: x > 0.3: (0.0, -0.05, 0.0)},
+            use_mixed_precision=True, tangent_f64=True, cg_backend_assembled="gmg", async_io=False,
+            output_per_step=0, trim_exterior=trim, gmg_options={"coarse_max_dofs": 200}, **_SOLVE,
+        )
+        s = NitscheNeoHookean("configs.config_nitsche_example", override_params=params)
+        s.forward()
+        _gmg_used(s)
+        out.append(s.u.dof_values.numpy().copy())
+        if i == 0:
+            om = s.params.octree_mesh
+            ref = referenced_cut(om)
+            assert ref is not None and ref.n_nodes == s.space.node_count()
+            rec = OctreeCut.from_octree_dict(om)
+            for k in ("node_keys", "elements", "elem_level", "elem_code", "edge_hanging", "face_hanging"):
+                assert torch.equal(getattr(ref, k).long().cpu(), getattr(rec, k).long().cpu()), k
+    assert seen and seen[0] is not None and seen[-1] is None
+    assert np.array_equal(out[0], out[1])

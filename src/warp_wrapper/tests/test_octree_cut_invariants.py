@@ -182,3 +182,53 @@ def test_matrix_free_guard(monkeypatch):
     off = _bare(NitscheNeoHookean, "off")
     diagnostics.matrix_free_guard(off)
     assert not off._logs
+
+
+_REPORT_FIELDS = ("n_nodes", "n_elements", "n_edge_rows", "n_face_rows", "masters_that_are_slaves",
+                  "slaves_with_multiple_rows", "slaves_in_both_tables", "max_vertex_level_jump",
+                  "vertex_balance_violations")
+
+
+def _mask_cases():
+    """A clean mesh and broken tables: a duplicated row, a master made a
+    slave, a dropped element, no face table, an unbalanced mesh."""
+    o = harness.octree_from_levels(harness.balanced_cell_tensor(5, 2, [(16, 16, 16), (3, 3, 28)]))
+    eh, fh = torch.as_tensor(o["edge_hanging"]), torch.as_tensor(o["face_hanging"])
+    el, x = torch.as_tensor(o["elements"]), torch.as_tensor(o["nodes"])
+    u = harness.octree_from_levels(harness.balanced_cell_tensor(4, 1, [(7, 7, 7)], balance=False))
+    return [(eh, fh, el, x), (torch.cat([eh, eh[:3]]), fh, el, x),
+            (eh, torch.cat([fh, torch.cat([eh[:1, 1:2], fh[:1, 1:]], 1)]), el, x),
+            (eh, fh, el[1:], x), (eh, None, el, x),
+            tuple(torch.as_tensor(u[k]) for k in ("edge_hanging", "face_hanging", "elements", "nodes"))]
+
+
+def test_mask_counts_equal_sorted_sets():
+    """``_check_by_masks`` (node masks and scatter-min/max, the route for
+    tables on the GPU) gives the sorted-set counts on a clean mesh and
+    declines every broken one (the caller then takes the sorted sets)."""
+    from core.octree_cut import InvariantReport, _check_by_masks, _rows
+
+    results = []
+    for eh, fh, el, x in _mask_cases():
+        ref = check_hanging_invariants(eh, fh, el, x)
+        rep = InvariantReport()
+        rep.n_edge_rows = int(eh.shape[0])
+        rep.n_face_rows = int(fh.shape[0]) if fh is not None else 0
+        got = _check_by_masks(rep, _rows(eh, 3), _rows(fh, 5), el, x)
+        if ref.masters_that_are_slaves or ref.slaves_with_multiple_rows or ref.vertex_balance_violations:
+            assert not got
+        else:
+            assert got and [getattr(rep, f) for f in _REPORT_FIELDS] == [getattr(ref, f) for f in _REPORT_FIELDS]
+        results.append(got)
+    assert any(results) and not all(results)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the mask route runs for tables on the GPU")
+def test_gpu_check_equals_host_check():
+    for c in _mask_cases():
+        a = check_hanging_invariants(*[None if t is None else t.cuda() for t in c])
+        b = check_hanging_invariants(*[None if t is None else t.cpu() for t in c])
+        assert [getattr(a, f) for f in _REPORT_FIELDS] == [getattr(b, f) for f in _REPORT_FIELDS]
+        assert a.ok == b.ok
+

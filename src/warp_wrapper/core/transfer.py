@@ -34,7 +34,8 @@ today's mesh dictionaries with the C1a legacy adapter and a shared frame.
 ``PointSampler`` / ``sample_points`` is the point version (save-time sampling
 of surface vertices, field carry-over to arbitrary points).
 
-Torch only; no Warp kernels, nothing runs on import.
+``interp_rows`` builds the same interpolation rows in Warp, one thread per
+point (the GMG family prolongations use it).  Nothing runs on import.
 """
 
 from __future__ import annotations
@@ -44,12 +45,15 @@ from typing import Optional
 import warnings
 
 import torch
+import warp as wp
 
 from .octree_cut import (
     LatticeFrame,
     OctreeCut,
     SortedKeySet,
+    _compact1by2_w,
     _infer_frame,
+    _morton_w,
     morton_decode,
     morton_encode,
     node_key,
@@ -66,6 +70,9 @@ __all__ = [
     "cut_and_order",
     "common_cuts",
     "hanging_from_affine_constraints",
+    "ROW_W",
+    "InterpRows",
+    "interp_rows",
 ]
 
 # VTK hex corner order: corner c sits at offset (CX[c], CY[c], CZ[c]).
@@ -1038,3 +1045,274 @@ def sample_points(cut: OctreeCut, field_values: torch.Tensor, points: torch.Tens
                   coords: str = "frame") -> torch.Tensor:
     """Values of the cut's nodal field (``[V]`` or ``[V, k]``) at ``points``."""
     return PointSampler.build(cut, points, coords=coords).apply(field_values)
+
+
+# ---------------------------------------------------------------------------
+# Interpolation rows in Warp
+# ---------------------------------------------------------------------------
+#
+# One thread per point builds the row the torch path builds with
+# ``_locate_closed``, ``_trilinear_triplets``, ``_fold_slaves`` and
+# ``_coalesced_group``: the trilinear weights of the leaf whose closure holds
+# the point, weights on hanging slaves moved onto their masters, duplicates
+# summed, exact zeros dropped, columns ascending.  Rows live in a padded
+# layout ``cols / w [P, ROW_W]`` with ``cnt [P]`` entries each (8 corners x 4
+# masters at most).  Duplicates are summed in the order they are generated
+# (corner order, then master order); at lattice points every weight is a
+# dyadic rational, so any order gives the same bits as the torch path.
+
+ROW_W = 32
+
+
+@wp.func
+def _ub64(a: wp.array(dtype=wp.int64), lo: int, hi: int, q: wp.int64) -> int:
+    l = int(lo)
+    h = int(hi)
+    while l < h:
+        mid = (l + h) >> 1
+        if a[mid] <= q:
+            l = mid + 1
+        else:
+            h = mid
+    return l
+
+
+@wp.func
+def _cell_leaf(cx: wp.int64, cy: wp.int64, cz: wp.int64, D: int, M: int, zs_sorted: wp.array(dtype=wp.int64),
+               zorder: wp.array(dtype=wp.int64), zs: wp.array(dtype=wp.int64), lvl: wp.array(dtype=wp.int32),
+               has_keep: int, keep: wp.array(dtype=wp.uint8)) -> int:
+    """Active leaf holding the finest cell ``(cx, cy, cz)``, or -1."""
+    top = (wp.int64(1) << wp.int64(D)) - wp.int64(1)
+    if cx < wp.int64(0) or cy < wp.int64(0) or cz < wp.int64(0) or cx > top or cy > top or cz > top:
+        return -1
+    q = _morton_w(cx, cy, cz)
+    pos = _ub64(zs_sorted, 0, M, q) - 1
+    if pos < 0:
+        return -1
+    cand = int(zorder[pos])
+    if q >= zs[cand] + (wp.int64(1) << wp.int64(3 * (D - lvl[cand]))):
+        return -1
+    if has_keep != 0:
+        if keep[cand] == wp.uint8(0):
+            return -1
+    return cand
+
+
+@wp.func
+def _locate_point(u: wp.vec3d, D: int, M: int, zs_sorted: wp.array(dtype=wp.int64), zorder: wp.array(dtype=wp.int64),
+                  zs: wp.array(dtype=wp.int64), lvl: wp.array(dtype=wp.int32), has_keep: int,
+                  keep: wp.array(dtype=wp.uint8)) -> int:
+    """``_locate_closed`` for one point: the upper-side cell first, then, on a
+    face, edge or corner, the other 7 adjacent cells in order."""
+    N = wp.float64(wp.int64(1) << wp.int64(D))
+    z = wp.float64(0.0)
+    if u[0] < z or u[1] < z or u[2] < z or u[0] > N or u[1] > N or u[2] > N:
+        return -1
+    fx = wp.floor(u[0])
+    fy = wp.floor(u[1])
+    fz = wp.floor(u[2])
+    e = _cell_leaf(wp.int64(fx), wp.int64(fy), wp.int64(fz), D, M, zs_sorted, zorder, zs, lvl, has_keep, keep)
+    if e >= 0:
+        return e
+    if fx == u[0] or fy == u[1] or fz == u[2]:
+        ax = wp.int64(wp.ceil(u[0])) - wp.int64(1)
+        ay = wp.int64(wp.ceil(u[1])) - wp.int64(1)
+        az = wp.int64(wp.ceil(u[2])) - wp.int64(1)
+        for o in range(1, 8):
+            cx = wp.int64(fx)
+            cy = wp.int64(fy)
+            cz = wp.int64(fz)
+            if (o >> 2) & 1 == 1:
+                cx = ax
+            if (o >> 1) & 1 == 1:
+                cy = ay
+            if o & 1 == 1:
+                cz = az
+            e2 = _cell_leaf(cx, cy, cz, D, M, zs_sorted, zorder, zs, lvl, has_keep, keep)
+            if e2 >= 0:
+                return e2
+    return -1
+
+
+@wp.func
+def _row_add(cols: wp.array2d(dtype=wp.int64), ws: wp.array2d(dtype=wp.float64), t: int, n: int, c: wp.int64,
+             w: wp.float64) -> int:
+    """Insert ``(c, w)`` into row ``t`` (``n`` entries, columns ascending);
+    an existing column adds ``w``."""
+    p = n
+    for i in range(n):
+        if p == n and cols[t, i] >= c:
+            p = i
+    if p < n:
+        if cols[t, p] == c:
+            ws[t, p] = ws[t, p] + w
+            return n
+    k = n
+    while k > p:
+        cols[t, k] = cols[t, k - 1]
+        ws[t, k] = ws[t, k - 1]
+        k -= 1
+    cols[t, p] = c
+    ws[t, p] = w
+    return n + 1
+
+
+@wp.kernel(enable_backward=False)
+def _k_interp_rows(
+    D: int, M: int, zs_sorted: wp.array(dtype=wp.int64), zorder: wp.array(dtype=wp.int64),
+    zs: wp.array(dtype=wp.int64), lvl: wp.array(dtype=wp.int32), code: wp.array(dtype=wp.int64),
+    el: wp.array2d(dtype=wp.int64), has_keep: int, keep: wp.array(dtype=wp.uint8), has_s: int,
+    srow: wp.array(dtype=wp.int64), smast: wp.array2d(dtype=wp.int64), sw: wp.array2d(dtype=wp.float64),
+    u: wp.array(dtype=wp.vec3d), elem_in: wp.array(dtype=wp.int64), clamp_given: int,
+    cols: wp.array2d(dtype=wp.int64), ws: wp.array2d(dtype=wp.float64), cnt: wp.array(dtype=wp.int32),
+    elem_out: wp.array(dtype=wp.int64), err: wp.array(dtype=wp.int32),
+):
+    """Row of point ``t``: ``elem_in[t]`` -2 locates the point (reference
+    coordinates clamped to the leaf), >= 0 takes that leaf (clamped when
+    ``clamp_given``, else extrapolated), -1 skips the point (its outputs are
+    not written)."""
+    t = wp.tid()
+    e = int(elem_in[t])
+    if e == -1:
+        return
+    clampit = clamp_given
+    if e == -2:
+        e = _locate_point(u[t], D, M, zs_sorted, zorder, zs, lvl, has_keep, keep)
+        clampit = 1
+    elem_out[t] = wp.int64(e)
+    if e < 0:
+        cnt[t] = 0
+        return
+    lv = lvl[e]
+    sc = wp.float64(wp.int64(1) << wp.int64(D - lv))
+    cc = code[e]
+    p = u[t]
+    rx = (p[0] - wp.float64(_compact1by2_w(cc >> wp.int64(2)) << wp.int64(D - lv))) / sc
+    ry = (p[1] - wp.float64(_compact1by2_w(cc >> wp.int64(1)) << wp.int64(D - lv))) / sc
+    rz = (p[2] - wp.float64(_compact1by2_w(cc) << wp.int64(D - lv))) / sc
+    one = wp.float64(1.0)
+    if clampit == 1:
+        rx = wp.clamp(rx, wp.float64(0.0), one)
+        ry = wp.clamp(ry, wp.float64(0.0), one)
+        rz = wp.clamp(rz, wp.float64(0.0), one)
+    n = int(0)
+    for k in range(8):
+        # VTK corner order (_CX, _CY, _CZ)
+        wx = one - rx
+        if ((k ^ (k >> 1)) & 1) == 1:
+            wx = rx
+        wy = one - ry
+        if ((k >> 1) & 1) == 1:
+            wy = ry
+        wz = one - rz
+        if (k >> 2) == 1:
+            wz = rz
+        w = wx * wy * wz
+        if w != wp.float64(0.0):
+            c = el[e, k]
+            h = int(-1)
+            if has_s != 0:
+                h = int(srow[c])
+            if h >= 0:
+                for j in range(4):
+                    ww = w * sw[h, j]
+                    if ww != wp.float64(0.0):
+                        m = smast[h, j]
+                        if srow[m] >= wp.int64(0):
+                            err[0] = 1  # a master that is a slave (invalid cut)
+                        n = _row_add(cols, ws, t, n, m, ww)
+            else:
+                n = _row_add(cols, ws, t, n, c, w)
+    k2 = int(0)
+    for i in range(n):
+        if ws[t, i] != wp.float64(0.0):
+            cols[t, k2] = cols[t, i]
+            ws[t, k2] = ws[t, i]
+            k2 += 1
+    cnt[t] = k2
+
+
+def _nz(t):
+    """A tensor with at least one element (Warp gets a valid pointer)."""
+    return t if t.numel() else torch.zeros((1,) + tuple(t.shape[1:]), dtype=t.dtype, device=t.device)
+
+
+def _w(t, dtype):
+    return wp.from_torch(t, dtype=dtype)
+
+
+def _cut_arrays(cut: OctreeCut):
+    """Kernel arguments of a cut for ``_k_interp_rows`` (cached on the cut)."""
+    def make():
+        zs, zs_sorted = _zs_sorted(cut)
+        keep = cut.keep_elem
+        tab = _slave_table(cut)
+        dev = cut.device
+        if tab is None:
+            srow = torch.full((max(cut.n_nodes, 1),), -1, dtype=torch.long, device=dev)
+            smast = torch.zeros((1, 4), dtype=torch.long, device=dev)
+            sw = torch.zeros((1, 4), dtype=torch.float64, device=dev)
+        else:
+            srow, smast, sw = tab
+            srow, smast, sw = _nz(srow.contiguous()), smast.contiguous(), sw.contiguous()
+        t = dict(
+            zs_sorted=zs_sorted.contiguous(), zorder=cut.zorder.contiguous(), zs=zs.contiguous(),
+            lvl=cut.elem_level.to(torch.int32).contiguous(), code=cut.elem_code.contiguous(),
+            el=cut.elements.long().contiguous(),
+            keep=(keep.to(torch.uint8).contiguous() if keep is not None
+                  else torch.zeros(1, dtype=torch.uint8, device=dev)),
+            srow=srow, smast=smast, sw=sw, has_s=int(tab is not None), has_keep=int(keep is not None))
+        t["args"] = [
+            cut.depth, cut.n_elems, _w(_nz(t["zs_sorted"]), wp.int64), _w(_nz(t["zorder"]), wp.int64),
+            _w(_nz(t["zs"]), wp.int64), _w(_nz(t["lvl"]), wp.int32), _w(_nz(t["code"]), wp.int64),
+            _w(_nz(t["el"]), wp.int64), t["has_keep"], _w(t["keep"], wp.uint8), t["has_s"],
+            _w(t["srow"], wp.int64), _w(t["smast"], wp.int64), _w(t["sw"], wp.float64)]
+        return t
+    return _cached(cut, "warp_rows", make)
+
+
+@dataclass
+class InterpRows:
+    """Rows of ``interp_rows`` (padded layout, see the section comment)."""
+
+    elem: torch.Tensor  # int64 [P], -1: no row
+    cols: torch.Tensor  # int64 [P, ROW_W]
+    w: torch.Tensor  # float64 [P, ROW_W]
+    cnt: torch.Tensor  # int32 [P]
+    err: torch.Tensor  # int32 [1], 1: a hanging master is a slave
+
+    def to_csr(self, n_nnz: Optional[int] = None):
+        """``(indptr, cols, w)``: the rows as a CSR (one host read unless
+        ``n_nnz`` is given)."""
+        cnt = self.cnt.to(torch.int64)
+        P = cnt.numel()
+        indptr = torch.zeros(P + 1, dtype=torch.int64, device=cnt.device)
+        indptr[1:] = torch.cumsum(cnt, 0)
+        nnz = int(indptr[-1]) if n_nnz is None else n_nnz
+        mask = torch.arange(ROW_W, device=cnt.device).unsqueeze(0) < cnt.unsqueeze(1)
+        return indptr, self.cols[mask][:nnz], self.w[mask][:nnz]
+
+
+def interp_rows(cut: OctreeCut, u: torch.Tensor) -> InterpRows:
+    """Interpolation rows of the points ``u [P, 3]`` (float64, the cut's
+    finest-lattice units) in ``cut``: the leaf whose closure holds the point
+    (``_locate_closed``), the trilinear weights, hanging slaves folded into
+    their masters (``_fold_slaves``), duplicates merged (``_coalesce``).
+    Points in no active leaf get no row (``elem`` -1).  No host read."""
+    dev = cut.device
+    wdev = wp.device_from_torch(dev)
+    u = u.to(device=dev, dtype=torch.float64).contiguous()
+    P = u.shape[0]
+    cols = torch.empty((max(P, 1), ROW_W), dtype=torch.int64, device=dev)
+    ws = torch.empty((max(P, 1), ROW_W), dtype=torch.float64, device=dev)
+    cnt = torch.zeros(max(P, 1), dtype=torch.int32, device=dev)
+    elem = torch.full((max(P, 1),), -1, dtype=torch.int64, device=dev)
+    err = torch.zeros(1, dtype=torch.int32, device=dev)
+    if P and cut.n_elems:
+        e_in = torch.full((P,), -2, dtype=torch.int64, device=dev)
+        stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+        wp.launch(_k_interp_rows, dim=P, device=wdev, stream=stream, inputs=_cut_arrays(cut)["args"] + [
+            _w(u, wp.vec3d), _w(e_in, wp.int64), 1, _w(cols, wp.int64), _w(ws, wp.float64), _w(cnt, wp.int32),
+            _w(elem, wp.int64), _w(err, wp.int32)])
+    return InterpRows(elem[:P], cols[:P], ws[:P], cnt[:P], err)
+

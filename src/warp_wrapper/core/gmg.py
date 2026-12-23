@@ -67,7 +67,8 @@ _init_solver_cache`` and ``utils.solve_linear_system`` check the capability).
 
 The hierarchy lives in a per-mesh cache dict (``_mesh_cache["gmg_cache"]``),
 built lazily at the first solve on a mesh from
-``OctreeCut.from_octree_dict(params.octree_mesh)`` (the trimmed mesh), the
+``params.octree_mesh`` (the trimmed mesh: its ``octree_cut`` reference when it
+has one, else ``OctreeCut.from_octree_dict``), the
 field's free mask and its hanging-node constraint groups.  ``step()`` calls
 :func:`update` after the Dirichlet projection of every tangent; the adjoint
 receives the same cache dict, so it reuses the tape pass's values.
@@ -118,6 +119,9 @@ from warp.sparse import (
 from .octree_cut import (
     OctreeCut,
     SortedKeySet,
+    _compact1by2_w,
+    _part1by2_w,
+    referenced_cut,
     clamp_cut,
     leaves_to_mesh,
     morton_decode,
@@ -129,6 +133,7 @@ __all__ = [
     "GMGOptions",
     "GMGHierarchy",
     "solve_gmg",
+    "IndefinitePreconditioner",
     "parity_prolongation_triplets",
     "slave_expansion",
     "coarse_pattern",
@@ -136,11 +141,24 @@ __all__ = [
     "family_prolongation_triplets",
     "bsr_to_torch",
     "bsr_from_torch",
+    "bsr_from_compact",
+    "element_pair_keys",
     # MechFoundry glue
     "make_cache",
     "update",
     "solve",
 ]
+
+
+class IndefinitePreconditioner(RuntimeError):
+    """PCG met r·M⁻¹r ≤ 0: the V-cycle is not positive definite.
+
+    On an SPD ``K`` this means a Chebyshev interval missed the top of the
+    spectrum of D⁻¹A (``GMGHierarchy._setup_smoother``): beyond about
+    1.05 × its upper end the smoother's residual polynomial exceeds 1 in
+    magnitude, and the V-cycle loses definiteness.  ``solve`` then
+    re-estimates λmax with a converged Lanczos run and retries.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -370,18 +388,6 @@ def _k_sub(out: wp.array(dtype=Any), a: wp.array(dtype=Any), b: wp.array(dtype=A
 
 
 @wp.func
-def _part1by2_w(x: wp.int64):
-    # octree_cut._part1by2: bit b of the low 21 bits moves to bit 3b
-    x = x & wp.int64(0x1FFFFF)
-    x = (x | (x << wp.int64(32))) & wp.int64(0x1F00000000FFFF)
-    x = (x | (x << wp.int64(16))) & wp.int64(0x1F0000FF0000FF)
-    x = (x | (x << wp.int64(8))) & wp.int64(0x100F00F00F00F00F)
-    x = (x | (x << wp.int64(4))) & wp.int64(0x10C30C30C30C30C3)
-    x = (x | (x << wp.int64(2))) & wp.int64(0x1249249249249249)
-    return x
-
-
-@wp.func
 def _probe_coord(a: wp.int64, s: wp.int64, d: int):
     if d < 0:
         return a - wp.int64(1)
@@ -392,7 +398,7 @@ def _probe_coord(a: wp.int64, s: wp.int64, d: int):
 
 @wp.kernel(enable_backward=False)
 def _k_neighbor_finer(
-    anchor: wp.array2d(dtype=wp.int64),
+    code: wp.array(dtype=wp.int64),
     level: wp.array(dtype=wp.int32),
     zs_sorted: wp.array(dtype=wp.int64),
     order: wp.array(dtype=wp.int64),
@@ -401,20 +407,24 @@ def _k_neighbor_finer(
 ):
     # One thread per leaf: probe the 26 lattice points just outside it, find
     # the leaf containing each (last zstart <= its Morton code) and flag a
-    # neighbour finer than the leaf.
+    # neighbour finer than the leaf.  The anchor is decoded from the code.
     e = wp.tid()
     m = zs_sorted.shape[0]
     n = wp.int64(1) << wp.int64(depth)
     lv = level[e]
     s = wp.int64(1) << wp.int64(depth - lv)
+    c = code[e]
+    ax = _compact1by2_w(c >> wp.int64(2)) * s
+    ay = _compact1by2_w(c >> wp.int64(1)) * s
+    az = _compact1by2_w(c) * s
     out = wp.uint8(0)
     for k in range(27):
         dx = k // 9 - 1
         dy = (k // 3) % 3 - 1
         dz = k % 3 - 1
-        px = _probe_coord(anchor[e, 0], s, dx)
-        py = _probe_coord(anchor[e, 1], s, dy)
-        pz = _probe_coord(anchor[e, 2], s, dz)
+        px = _probe_coord(ax, s, dx)
+        py = _probe_coord(ay, s, dy)
+        pz = _probe_coord(az, s, dz)
         inside = px >= wp.int64(0) and py >= wp.int64(0) and pz >= wp.int64(0)
         inside = inside and px < n and py < n and pz < n
         if k != 13 and inside:
@@ -435,9 +445,62 @@ def _k_neighbor_finer(
     bad[e] = out
 
 
+@wp.kernel(enable_backward=False)
+def _k_touch(
+    code: wp.array(dtype=wp.int64),
+    level: wp.array(dtype=wp.int32),
+    depth: int,
+    present: wp.array(dtype=wp.int32),
+    key_sorted: wp.array(dtype=wp.int64),
+    perm: wp.array(dtype=wp.int64),
+    hits: wp.array(dtype=wp.int32),
+):
+    # One thread per leaf: its 26 probes just outside it, for every
+    # candidate parent level k with lv >= k + 2, looked up among the sorted
+    # candidate keys (level << (3 depth + 2) | code); a match counts a touch.
+    e = wp.tid()
+    lv = level[e]
+    s = wp.int64(1) << wp.int64(depth - lv)
+    c = code[e]
+    ax = _compact1by2_w(c >> wp.int64(2)) * s
+    ay = _compact1by2_w(c >> wp.int64(1)) * s
+    az = _compact1by2_w(c) * s
+    n = wp.int64(1) << wp.int64(depth)
+    m = key_sorted.shape[0]
+    sh = wp.int64(3 * depth + 2)
+    for k in range(27):
+        if k != 13:
+            px = _probe_coord(ax, s, k // 9 - 1)
+            py = _probe_coord(ay, s, (k // 3) % 3 - 1)
+            pz = _probe_coord(az, s, k % 3 - 1)
+            inside = px >= wp.int64(0) and py >= wp.int64(0) and pz >= wp.int64(0)
+            inside = inside and px < n and py < n and pz < n
+            if inside:
+                q = (_part1by2_w(px) << wp.int64(2)) | (_part1by2_w(py) << wp.int64(1)) | _part1by2_w(pz)
+                for kk in range(depth):
+                    if present[kk] != 0 and lv >= kk + 2:
+                        key = (wp.int64(kk) << sh) | (q >> wp.int64(3 * (depth - kk)))
+                        lo = int(0)
+                        hi = m
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if key_sorted[mid] < key:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        if lo < m:
+                            if key_sorted[lo] == key:
+                                wp.atomic_add(hits, int(perm[lo]), 1)
+
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+
+
+def _wt(t, dtype):
+    """Kernel argument for a contiguous torch tensor."""
+    return wp.from_torch(t, dtype=dtype)
 
 
 def _types(precision: str):
@@ -482,6 +545,24 @@ def bsr_from_torch(nrow, ncol, rows, cols, vals, block_type, device) -> BsrMatri
     c = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32)
     v = None if vals is None else wp.from_torch(vals.contiguous(), dtype=block_type)
     bsr_set_from_triplets(A, r, c, v, prune_numerical_zeros=False)
+    return A
+
+
+def bsr_from_compact(nrow, ncol, offsets, cols, vals, block_type, device) -> BsrMatrix:
+    """BSR matrix with the given compact arrays (rows' columns ascending and
+    unique, as ``bsr_set_from_triplets`` leaves them): ``offsets [nrow + 1]``
+    and ``cols [nnz]`` torch integer tensors, ``vals`` torch blocks
+    ``[nnz, br, bc]`` or None (zeros).  No sort, no host read: the arrays are
+    the matrix's own (int32 copies)."""
+    A = bsr_zeros(nrow, ncol, block_type, device=device)
+    nnz = int(cols.numel())
+    A.offsets = wp.from_torch(offsets.to(torch.int32).contiguous(), dtype=wp.int32)
+    A.columns = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32) if nnz else A.columns
+    if vals is not None and nnz:
+        A.values = wp.from_torch(vals.contiguous(), dtype=block_type)
+    else:
+        A.values = wp.zeros(nnz, dtype=block_type, device=device)
+    A.notify_nnz_changed(nnz=nnz)
     return A
 
 
@@ -581,31 +662,9 @@ def _coalesce(rows, cols, w, ncol):
 def _corner_offsets(device) -> torch.Tensor:
     """``[8, 3]`` int64 corner offsets, corner ``b`` = bits ``(b>>2, b>>1, b) & 1``.
 
-    Built on the device (no host-to-device copy), like :func:`_probe_dirs`."""
+    Built on the device (no host-to-device copy)."""
     b = torch.arange(8, device=device)
     return torch.stack([(b >> 2) & 1, (b >> 1) & 1, b & 1], dim=1)
-
-
-def _probe_dirs(device) -> torch.Tensor:
-    """``[26, 3]`` int64 vertex-neighbour directions in ``(dx, dy, dz)``
-    lexicographic order (the order of the nested loops they replace)."""
-    r = torch.arange(27, device=device)
-    d = torch.stack([r // 9 - 1, (r // 3) % 3 - 1, r % 3 - 1], dim=1)
-    return torch.cat([d[:13], d[14:]])  # drop (0, 0, 0) without a sync
-
-
-# Probes per batched step of ``_parents_touching_finer`` (about 100 bytes of
-# temporaries each).  Its probing leaves are only those at least two levels
-# finer than a partial family's parent, usually a small part of the cut, so
-# one step almost always covers them.
-_PROBE_BATCH = 1 << 23
-
-
-def _probe_points(a: torch.Tensor, s: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
-    """``[26, M, 3]`` lattice points just outside each leaf (anchor ``a``,
-    size ``s [M, 1]``), one per direction: ``a - 1``, ``a`` or ``a + s`` per axis."""
-    d = dirs.unsqueeze(1)
-    return torch.where(d < 0, a - 1, torch.where(d > 0, a + s, a))
 
 
 def parity_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, fine_level: int):
@@ -668,25 +727,131 @@ def _galerkin_pattern_keys(keys: torch.Tensor, n_fine: int, P: BsrMatrix, n_coar
     return torch.unique(I * n_coarse + J)
 
 
+_SET_W = 40  # 8 corners + 8 x 4 masters
+
+
+@wp.func
+def _set_add(sets: wp.array2d(dtype=wp.int64), e: int, n: int, c: wp.int64) -> int:
+    p = n
+    for i in range(n):
+        if p == n and sets[e, i] >= c:
+            p = i
+    if p < n:
+        if sets[e, p] == c:
+            return n
+    k = n
+    while k > p:
+        sets[e, k] = sets[e, k - 1]
+        k -= 1
+    sets[e, p] = c
+    return n + 1
+
+
+@wp.kernel(enable_backward=False)
+def _k_elem_sets(
+    el: wp.array2d(dtype=wp.int64),
+    srow: wp.array(dtype=wp.int64),
+    smast: wp.array2d(dtype=wp.int64),
+    sw: wp.array2d(dtype=wp.float64),
+    has_s: int,
+    keep_slaves: int,
+    sets: wp.array2d(dtype=wp.int64),
+    size: wp.array(dtype=wp.int32),
+    cnt: wp.array(dtype=wp.int64),
+):
+    # One thread per element: its corners with every hanging slave replaced
+    # by its masters (keep_slaves 0), or the corners plus the masters of the
+    # slave corners (keep_slaves 1); sorted, unique.
+    e = wp.tid()
+    n = int(0)
+    for k in range(8):
+        c = el[e, k]
+        h = int(-1)
+        if has_s != 0:
+            h = int(srow[c])
+        if h < 0 or keep_slaves != 0:
+            n = _set_add(sets, e, n, c)
+        if h >= 0:
+            for j in range(4):
+                if sw[h, j] != wp.float64(0.0):
+                    n = _set_add(sets, e, n, smast[h, j])
+    size[e] = n
+    cnt[e] = wp.int64(n * n)
+
+
+@wp.kernel(enable_backward=False)
+def _k_elem_pairs(
+    sets: wp.array2d(dtype=wp.int64),
+    size: wp.array(dtype=wp.int32),
+    off: wp.array(dtype=wp.int64),
+    n_nodes: wp.int64,
+    keys: wp.array(dtype=wp.int64),
+):
+    e = wp.tid()
+    m = size[e]
+    o = int(off[e])
+    for i in range(m):
+        for j in range(m):
+            keys[o + i * m + j] = sets[e, i] * n_nodes + sets[e, j]
+
+
+def element_pair_keys(el: torch.Tensor, n_nodes: int, slave_table, keep_slaves: bool, diag: bool = False):
+    """Sorted unique block keys ``row * n + col`` of every pair of nodes of an
+    element's set: its corners with hanging slaves replaced by their masters
+    (``keep_slaves`` False: the condensed stiffness), or its corners and the
+    masters of its slave corners (True: the stiffness pattern extended for
+    the condensation ``C^T K C``, ``condensation.extend_bsr_pattern``); with
+    ``diag`` also every ``(i, i)``.  One thread per element builds its set
+    (``_k_elem_sets``), one writes its pairs; then one sort.  Two host reads.
+    ``slave_table``: ``transfer._slave_table``'s ``(slave_row, masters,
+    weights)`` or None."""
+    dev = el.device
+    M = int(el.shape[0])
+    n = int(n_nodes)
+    if slave_table is None:
+        srow = torch.full((1,), -1, dtype=torch.int64, device=dev)
+        smast = torch.zeros((1, 4), dtype=torch.int64, device=dev)
+        sw = torch.zeros((1, 4), dtype=torch.float64, device=dev)
+    else:
+        srow, smast, sw = (t.contiguous() for t in slave_table)
+    sets = torch.empty((max(M, 1), _SET_W), dtype=torch.int64, device=dev)
+    cnt = torch.zeros(max(M, 1), dtype=torch.int64, device=dev)
+    size = torch.zeros(max(M, 1), dtype=torch.int32, device=dev)
+    wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+    parts = []
+    if M:
+        wp.launch(_k_elem_sets, dim=M, device=wdev, stream=stream, inputs=[
+            _wt(el.long().contiguous(), wp.int64), _wt(srow, wp.int64), _wt(smast, wp.int64), _wt(sw, wp.float64),
+            int(slave_table is not None), int(bool(keep_slaves)), _wt(sets, wp.int64), _wt(size, wp.int32),
+            _wt(cnt, wp.int64)])
+        off = torch.cumsum(cnt[:M], 0) - cnt[:M]
+        total = int(cnt[:M].sum())
+        keys = torch.empty(max(total, 1), dtype=torch.int64, device=dev)
+        wp.launch(_k_elem_pairs, dim=M, device=wdev, stream=stream, inputs=[
+            _wt(sets, wp.int64), _wt(size, wp.int32), _wt(off.contiguous(), wp.int64), n, _wt(keys, wp.int64)])
+        parts.append(keys[:total])
+    if diag:
+        ar = torch.arange(n, device=dev, dtype=torch.int64)
+        parts.append(ar * n + ar)
+    if not parts:
+        return torch.empty(0, dtype=torch.int64, device=dev)
+    return torch.unique(torch.cat(parts) if len(parts) > 1 else parts[0])
+
+
 def coarse_pattern(cut: OctreeCut):
     """Block pattern ``(rows, cols)`` of the condensed stiffness on ``cut``.
 
     Node pairs that share an element, with slaves replaced by their masters
-    on both sides, plus the diagonal; sorted and unique.
+    on both sides, plus the diagonal; sorted and unique.  Built from the
+    elements' master sets (``element_pair_keys``, one Warp thread per
+    element) instead of composing the 64 pairs of every element with the
+    slave expansion on both sides: the same keys.
     """
+    from .transfer import _slave_table
+
     n = cut.n_nodes
-    el = cut.elements.long()
-    a = el.unsqueeze(2).expand(-1, 8, 8).reshape(-1)
-    b = el.unsqueeze(1).expand(-1, 8, 8).reshape(-1)
-    key = torch.unique(a * n + b)
-    a, b = key // n, key % n
-    _, er, ec, ew = slave_expansion(cut)
-    one = torch.ones(a.numel(), dtype=torch.float64, device=a.device)
-    # right side: b -> masters(b); left side: a -> masters(a) (compose the transpose)
-    a, b, w = _compose_with(a, b, one, er, ec, ew, n)
-    b, a, w = _compose_with(b, a, w, er, ec, ew, n)
-    ar = torch.arange(n, device=a.device)
-    key = torch.unique(torch.cat([a * n + b, ar * n + ar]))
+    key = element_pair_keys(cut.elements, n, _slave_table(cut), keep_slaves=False, diag=True)
     return key // n, key % n
 
 
@@ -698,7 +863,7 @@ def _neighbor_finer(cut: OctreeCut) -> torch.Tensor:
     into leaves one level finer, one of which touches the probe cell.
 
     One Warp thread per leaf runs the 26 probes with a binary search over the
-    sorted zstarts (stage gmgsetup).  The torch loop over directions it
+    sorted zstarts (``_k_neighbor_finer``).  The torch loop over directions it
     replaces cost about 22 ms per level at any mesh size (launch and
     host-to-device overhead); a batched torch probe still took 20 ms on the
     finest level at depth 8 (26 x 284 k probes of temporaries), the kernel
@@ -716,12 +881,12 @@ def _neighbor_finer(cut: OctreeCut) -> torch.Tensor:
         _k_neighbor_finer,
         dim=M,
         inputs=[
-            wp.from_torch(cut.elem_anchor.contiguous(), dtype=wp.int64),
-            wp.from_torch(cut.elem_level.to(torch.int32).contiguous(), dtype=wp.int32),
-            wp.from_torch(cut.elem_zstart[order].contiguous(), dtype=wp.int64),
-            wp.from_torch(order, dtype=wp.int64),
+            _wt(cut.elem_code.contiguous(), wp.int64),
+            _wt(cut.elem_level.to(torch.int32).contiguous(), wp.int32),
+            _wt(cut.elem_zstart[order].contiguous(), wp.int64),
+            _wt(order, wp.int64),
             int(cut.depth),
-            wp.from_torch(bad, dtype=wp.uint8),
+            _wt(bad, wp.uint8),
         ],
         device=wdev,
         stream=stream,
@@ -735,37 +900,34 @@ def _parents_touching_finer(cut: OctreeCut, plev: torch.Tensor, pcode: torch.Ten
 
     Every leaf probes the 26 lattice points just outside itself; the level-k
     cell containing such a probe touches the leaf.  Exact for any leaf set.
-    All candidate levels and directions are probed in one batched lookup.
+    One Warp thread per leaf probes every candidate level (``_k_touch``), no
+    host read.
     """
     D = cut.depth
     dev = plev.device
-    N = 1 << D
+    hits = torch.zeros(plev.numel(), dtype=torch.int32, device=dev)
+    if plev.numel() == 0 or cut.n_elems == 0:
+        return hits > 0
     key_c = (plev.long() << (3 * D + 2)) | pcode.long()
     key_sorted, perm = torch.sort(key_c)
-    ks = torch.unique(plev.long())  # candidate levels [K]
-    # only leaves at least two levels finer than the coarsest candidate can block
-    lv_all = cut.elem_level.long()
-    src = torch.nonzero(lv_all >= ks[0] + 2).squeeze(1)
-    hits = torch.zeros(plev.numel(), dtype=torch.int32, device=dev)
-    if src.numel() == 0:
-        return hits > 0
-    lv = lv_all[src]
-    a = cut.elem_anchor[src]
-    s = cut.elem_scale[src].unsqueeze(1)
-    dirs = _probe_dirs(dev)
-    kk = ks.view(-1, 1, 1)
-    step = max(1, _PROBE_BATCH // (26 * ks.numel()))
-    for i0 in range(0, src.numel(), step):
-        sl = slice(i0, min(i0 + step, src.numel()))
-        p = _probe_points(a[sl], s[sl], dirs)  # [26, m, 3]
-        ok = ((p >= 0) & (p < N)).all(dim=2)
-        q = morton_encode(p.clamp(0, N - 1), D)
-        # [K, 26, m]: a level-k probe counts for leaves of level >= k + 2
-        use = ok.unsqueeze(0) & (lv[sl].view(1, 1, -1) >= kk + 2)
-        keys = (kk << (3 * D + 2)) | (q.unsqueeze(0) >> (3 * (D - kk)))
-        pos = torch.searchsorted(key_sorted, keys).clamp(max=key_sorted.numel() - 1)
-        hit = use & (key_sorted[pos] == keys)
-        hits.index_add_(0, perm[pos].reshape(-1), hit.reshape(-1).to(torch.int32))
+    present = (torch.bincount(plev.long().clamp(0, D - 1), minlength=D)[:D] > 0).to(torch.int32)
+    wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+    wp.launch(
+        _k_touch,
+        dim=cut.n_elems,
+        inputs=[
+            _wt(cut.elem_code.contiguous(), wp.int64),
+            _wt(cut.elem_level.to(torch.int32).contiguous(), wp.int32),
+            int(D),
+            _wt(present.contiguous(), wp.int32),
+            _wt(key_sorted.contiguous(), wp.int64),
+            _wt(perm.contiguous(), wp.int64),
+            _wt(hits, wp.int32),
+        ],
+        device=wdev,
+        stream=stream,
+    )
     return hits > 0
 
 
@@ -913,67 +1075,34 @@ def _parents_in_chains(new: OctreeCut, pcode: torch.Tensor, plev: torch.Tensor) 
     return undo if bool(undo.any()) else None
 
 
-def family_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, parents):
+def family_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, parents=None):
     """Scalar interpolation ``coarse -> fine`` after a family-merge step.
 
     A fine node that is a coarse node takes weight 1; any other fine node
     lies in a merged parent cell and takes the trilinear weights of that
     cell's corners (½ per odd coordinate, as in the parity rule at the
     parent's level).  Coarse slaves are expanded into their masters.
+
+    Each row is the interpolation row of the fine node in the coarse cut
+    (``transfer.interp_rows``, one Warp thread per fine node: the coarse leaf
+    whose closure holds the node, its trilinear weights, coarse slaves
+    folded, duplicates merged), which is that rule: at a coarse node the
+    weights are 1 there (or its masters' tie weights on a coarse edge or
+    face), and inside a merged parent the parent's trilinear weights.  All
+    weights are dyadic, so the rows equal those of a torch construction bit
+    for bit.  ``parents`` (the merged cells) is not needed.  One host read
+    (the entry count).
     """
-    D = fine.depth
-    pcode, plev = parents
-    ijk = fine.node_ijk
-    cidx = coarse.node_keyset.find(fine.node_keys)
-    r0 = torch.nonzero(cidx >= 0).squeeze(1)
-    c0 = cidx[r0]
-    # fine nodes inside merged parents: one parent per node (any is consistent)
-    pscale = torch.ones_like(plev) << (D - plev)
-    panchor = morton_decode(pcode) * pscale.unsqueeze(1)
-    lvl = fine.elem_level.long()
-    # merged parents keyed by the zstart of their first finest descendant
-    # (unique: two merged parents are never nested)
-    parent_set = SortedKeySet(pcode << (3 * (D - plev)))
-    pos = parent_set.find((fine.elem_code >> 3) << (3 * (D - lvl + 1)))
-    # disambiguate by level: a match must also have plev == lvl - 1
-    in_merged = pos >= 0
-    in_merged &= torch.where(in_merged, plev[pos.clamp(min=0)] == lvl - 1, in_merged)
-    e = torch.nonzero(in_merged).squeeze(1)
-    node = fine.elements[e].reshape(-1)
-    par = pos[e].repeat_interleave(8)
-    need = cidx[node] < 0
-    node, par = node[need], par[need]
-    node_u, first = _first_occurrence(node)
-    par = par[first]
-    A = panchor[par]
-    S = pscale[par].unsqueeze(1)
-    t2 = (ijk[node_u] - A) * 2 // S  # 0, 1 or 2 (half-steps)
-    if bool(((ijk[node_u] - A) * 2 % S).any()):
-        raise ValueError("fine node is not on the half lattice of its merged parent")
-    # all 8 corners at once, corner-major (the order of the loop it replaces);
-    # weight per axis: corner 0 -> (2 - t2)/2, corner 1 -> t2/2
-    offs = _corner_offsets(ijk.device).unsqueeze(1)  # [8, 1, 3]
-    wax = torch.where(offs == 1, t2.unsqueeze(0), 2 - t2.unsqueeze(0)).to(torch.float64) / 2.0
-    w = wax.prod(dim=2)  # [8, n]
-    b, i = torch.nonzero(w > 0, as_tuple=True)
-    idx = coarse.node_keyset.find(node_key(A[i] + offs[b, 0] * S[i], D))
-    if bool((idx < 0).any()):
-        raise ValueError("a merged parent corner is not a coarse node")
-    rows = torch.cat([r0, node_u[i]])
-    cols = torch.cat([c0, idx])
-    ws = torch.cat([torch.ones(r0.numel(), dtype=torch.float64, device=ijk.device), w[b, i]])
-    _, er, ec, ew = slave_expansion(coarse)
-    rows, cols, ws = _compose_with(rows, cols, ws, er, ec, ew, coarse.n_nodes)
-    return _coalesce(rows, cols, ws, coarse.n_nodes)
+    from .transfer import interp_rows
 
-
-def _first_occurrence(x: torch.Tensor):
-    """Unique values of ``x`` and the index of their first occurrence."""
-    u, inv = torch.unique(x, return_inverse=True)
-    idx = torch.arange(x.numel(), device=x.device)
-    first = torch.full((u.numel(),), x.numel(), dtype=torch.long, device=x.device)
-    first.scatter_reduce_(0, inv, idx, reduce="amin")
-    return u, first
+    rows = interp_rows(coarse, fine.node_ijk.to(torch.float64))
+    nnz, miss = torch.stack([rows.cnt.sum().long(), (rows.elem < 0).sum()]).tolist()
+    if miss:
+        raise ValueError("a fine node lies outside the coarse cut")
+    indptr, cols, w = rows.to_csr(nnz)
+    r = torch.repeat_interleave(torch.arange(fine.n_nodes, device=cols.device), indptr[1:] - indptr[:-1],
+                                output_size=cols.numel())
+    return r, cols, w
 
 
 def _compact_active(c: OctreeCut) -> OctreeCut:
@@ -1083,13 +1212,11 @@ class GMGHierarchy:
         pending_skipped = []
         while kept.n_free > opts.coarse_max_dofs and int(cur_cut.elem_level.max()) > 0:
             G, fr, fc, fw, how = self._coarsen(cur_cut)
-            L = int(G.elem_level.max())
             is_slave_g, _, _, _ = slave_expansion(G)
             # Dirichlet components of G: those of the coincident fine node
             fidx = cur_cut.node_keyset.find(G.node_keys)
-            dir_g = torch.zeros(G.n_nodes, 3, dtype=torch.bool, device=tdev)
-            hit = fidx >= 0
-            dir_g[hit] = cur_dir[fidx[hit]]
+            hit = (fidx >= 0).unsqueeze(1)
+            dir_g = hit & cur_dir[fidx.clamp(min=0)]
             dir_g &= ~is_slave_g.unsqueeze(1)
             free_g = ~dir_g & ~is_slave_g.unsqueeze(1)
             wv = fw.unsqueeze(1) * cur_free[fr].to(torch.float64)
@@ -1098,7 +1225,7 @@ class GMGHierarchy:
             wv = wv * free_g[fc].to(torch.float64)
             keep = (wv > 0).any(dim=1)
             chain.append((fr[keep], fc[keep], wv[keep], cur_cut.n_nodes, G.n_nodes))
-            n_free_g = int(free_g.sum())
+            L, n_free_g = torch.stack([G.elem_level.max().long(), free_g.sum()]).tolist()
             last = n_free_g <= opts.coarse_max_dofs or L == 0
             ratio = n_free_g / max(kept.n_free, 1)
             cur_cut, cur_free, cur_dir = G, free_g, dir_g
@@ -1175,7 +1302,8 @@ class GMGHierarchy:
         return self
 
     # -- values -------------------------------------------------------------
-    def update_values(self, K: BsrMatrix, extra=(), light: bool = False):
+    def update_values(self, K: BsrMatrix, extra=(), light: bool = False,
+                      lanczos_steps: Optional[int] = None):
         """Recompute coarse operators, smoother data and the coarse inverse.
 
         ``K`` is the condensed, projected fine matrix.  The symbolic phase
@@ -1189,6 +1317,10 @@ class GMGHierarchy:
         coarse Cholesky factor of the last full update.  The V-cycle stays a
         fixed symmetric preconditioner, slightly less exact; the captured
         CUDA graph stays valid.  Ignored when there is no full update to reuse.
+
+        ``lanczos_steps``: a full update whose λmax estimates start cold
+        (random vector, no seed, no warm Ritz vector) and run this many steps
+        (``solve`` after an ``IndefinitePreconditioner``).
         """
         if not self._topology_ready:
             raise RuntimeError("call setup_topology first")
@@ -1241,12 +1373,14 @@ class GMGHierarchy:
             lev.cheb is not None and lev.dinv is not None for lev in self.levels[:-1]
         ) and getattr(self.levels[-1], "minv", None) is not None
         ts = time.perf_counter()
+        if lanczos_steps is not None:
+            light = False
         if light:
             for lev in self.levels[:-1]:
                 self._invert_blocks(bsr_get_diag(lev.A), lev.dinv)
         else:
             for lev in self.levels[:-1]:
-                self._setup_smoother(lev)
+                self._setup_smoother(lev, steps=lanczos_steps)
         _sync(dev)
         self._timings["smoother_s"] = time.perf_counter() - ts
         tc = time.perf_counter()
@@ -1330,7 +1464,12 @@ class GMGHierarchy:
         # both orientations: a coarse pattern must be structurally symmetric
         return torch.unique(torch.cat([ex, (ex % lev.n) * lev.n + ex // lev.n])) if ex.numel() else ex
 
-    def _setup_smoother(self, lev: _Level):
+    def _setup_smoother(self, lev: _Level, steps: Optional[int] = None):
+        """Block-Jacobi inverses and the Chebyshev interval of one level.
+
+        ``steps``: a cold Lanczos estimate of λmax with that many steps
+        (``update_values``).
+        """
         scalar, vec, mat, tdt = _types(self._precision)
         dev = self.device
         diag = bsr_get_diag(lev.A)
@@ -1338,7 +1477,7 @@ class GMGHierarchy:
             lev.dinv = wp.empty(lev.n, dtype=mat, device=dev)
             lev.ritz = None
         self._invert_blocks(diag, lev.dinv)
-        lam = self._lanczos_lambda_max(lev, diag)
+        lam = self._lanczos_lambda_max(lev, diag, steps=steps)
         o = self.opts
         hi = o.cheb_hi_factor * lam
         lo = o.cheb_lo_ratio * lam
@@ -1377,7 +1516,7 @@ class GMGHierarchy:
         inv[zero] = 0.0
         wp.to_torch(out).copy_(inv.to(wp.to_torch(out).dtype))
 
-    def _lanczos_lambda_max(self, lev: _Level, diag=None) -> float:
+    def _lanczos_lambda_max(self, lev: _Level, diag=None, steps: Optional[int] = None) -> float:
         """Largest eigenvalue of D⁻¹A by CG-Lanczos.
 
         The first call on a level starts from a random vector and runs
@@ -1385,12 +1524,18 @@ class GMGHierarchy:
         start from the previous top Ritz vector mixed with a fixed random
         vector ``y`` (``r₀ = D y``, so the first Lanczos vector is ``y``) and
         run ``lanczos_warm_steps`` steps.
+        ``steps`` given: a cold start with that many steps.
+
+        The Ritz value approaches λmax from below; the Chebyshev interval's
+        factor ``cheb_hi_factor`` covers the usual shortfall.
         """
         dev = self.device
         scalar, vec, mat, tdt = _types(self._precision)
         o = self.opts
-        warm = o.lanczos_warm_steps > 0 and getattr(lev, "ritz", None) is not None and diag is not None
-        steps = o.lanczos_warm_steps if warm else o.lanczos_steps
+        warm = (steps is None and o.lanczos_warm_steps > 0
+                and getattr(lev, "ritz", None) is not None and diag is not None)
+        if steps is None:
+            steps = o.lanczos_warm_steps if warm else o.lanczos_steps
         steps = max(1, min(steps, 3 * lev.n))
         keep = o.lanczos_warm_steps > 0 and diag is not None
         if warm:
@@ -1757,7 +1902,7 @@ def solve_gmg(
             wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
             rz_v, pq_v, rr_v = (float(v) for v in st.numpy())
             if not rz_v > 0.0:
-                raise RuntimeError(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
+                raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
             if not pq_v > 0.0:
                 raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq_v:.3e})")
             rnorm = math.sqrt(max(rr_v, 0.0))
@@ -1774,7 +1919,7 @@ def solve_gmg(
             rz_new = float(wp.utils.array_inner(r, z))
             beta = 0.0 if rz is None else rz_new / rz
         if rz_new <= 0.0:
-            raise RuntimeError(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
+            raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
         if rz is None:
             wp.copy(p, z)
         else:
@@ -1842,7 +1987,12 @@ def _build(cache, K):
     if octree is None:
         raise RuntimeError("GMG needs an octree mesh (params.octree_mesh)")
     t0 = time.perf_counter()
-    cut = OctreeCut.from_octree_dict(octree)
+    # The mesh's own cut when the dictionary carries it (a keyed dictionary,
+    # ``CutSpec.apply_to``), else the keys and levels recovered from the
+    # positions.
+    cut = referenced_cut(octree)
+    if cut is None:
+        cut = OctreeCut.from_octree_dict(octree)
     if cut.n_nodes != K.nrow:
         raise RuntimeError(f"octree cut has {cut.n_nodes} nodes, K has {K.nrow} block rows")
     opts = GMGOptions(**cache["options"])
@@ -1872,20 +2022,23 @@ def _want_light(cache) -> bool:
     return last <= first + max(2, first // 4)
 
 
-def update(cache, K, full: bool = False):
+def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None, raise_errors: bool = False):
     """New tangent values: build the hierarchy if needed, then ``update_values``.
 
     Light updates (``GMGHierarchy.update_values(light=True)``) are used while
-    ``_want_light`` allows; ``full=True`` forces a full one.  Never raises: a
-    failure disables GMG for this mesh and the solves use the fallback backend.
+    ``_want_light`` allows; ``full=True`` forces a full one, ``lanczos_steps``
+    a full one with cold λmax estimates of that many steps.  A failure
+    disables GMG for this mesh and the solves use the fallback backend; with
+    ``raise_errors`` it is raised instead and the mesh keeps GMG (no float64
+    retry), for a caller that counts it as the failure of one solve.
     """
     if cache is None or cache.get("disabled"):
         return False
     try:
         h = cache["hierarchy"] or _build(cache, K)
         t0 = time.perf_counter()
-        light = (not full) and _want_light(cache)
-        h.update_values(K, light=light)
+        light = (not full) and lanczos_steps is None and _want_light(cache)
+        h.update_values(K, light=light, lanczos_steps=lanczos_steps)
         light = bool(h._timings.get("light"))
         cache["force_full"] = False
         if light:
@@ -1900,6 +2053,9 @@ def update(cache, K, full: bool = False):
         cache["timings"]["update_detail"] = dict(h._timings)
         return True
     except Exception as e:  # noqa: BLE001 - every GMG failure falls back
+        if raise_errors:
+            cache["force_full"] = True
+            raise
         h = cache.get("hierarchy")
         if h is not None and h._precision == "f32" and h.opts.precision is None:
             # A float32 Galerkin product can lose positive (semi-)definiteness
@@ -1910,7 +2066,7 @@ def update(cache, K, full: bool = False):
                         "retrying in float64")
             h.opts.precision = "f64"
             cache["options"]["precision"] = "f64"
-            return update(cache, K)
+            return update(cache, K, lanczos_steps=lanczos_steps)
         cache["disabled"] = f"{type(e).__name__}: {e}"
         _log(cache, f"[GMG] disabled on this mesh ({cache['disabled']}); "
                     f"solving with '{cache['fallback']}'")
@@ -1967,7 +2123,8 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
         if tol is None:
             tol = 1e-6 if outer == wp.float64 else 5e-6
         t0 = time.perf_counter()
-        for attempt in (0, 1):
+        escalated = False
+        for attempt in (0, 1, 2):
             info = {}
             err = None
             try:
@@ -1977,13 +2134,33 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                 )
             except RuntimeError as e:
                 err = e
-            if (err is None and info.get("converged")) or attempt == 1 or not cache.get("last_light"):
+            if err is None and info.get("converged"):
                 break
-            # a light update (stale λmax / coarse factor) did not do: refresh fully, retry
-            _log(cache, "[GMG] light update insufficient; full update and retry")
-            cache["light_retries"] = cache.get("light_retries", 0) + 1
-            if not update(cache, K, full=True):
-                return None
+            if attempt == 0 and cache.get("last_light"):
+                # a light update (stale λmax / coarse factor) did not do: refresh fully, retry
+                _log(cache, "[GMG] light update insufficient; full update and retry")
+                cache["light_retries"] = cache.get("light_retries", 0) + 1
+                if not update(cache, K, full=True):
+                    return None
+                continue
+            if isinstance(err, IndefinitePreconditioner) and not escalated:
+                # If K is SPD, a Chebyshev interval missed λmax of D⁻¹A: the
+                # Ritz value of a short Lanczos run fell short of it by more
+                # than cheb_hi_factor.  Re-estimate with a converged run, retry.
+                # If that run fails (K itself indefinite: non-positive
+                # curvature), this solve fails with the original error, as
+                # without the re-estimate; the mesh keeps GMG.
+                escalated = True
+                steps = 4 * h.opts.lanczos_steps
+                _log(cache, f"[GMG] V-cycle not positive definite; re-estimating λmax "
+                            f"with {steps} cold Lanczos steps and retrying")
+                try:
+                    update(cache, K, lanczos_steps=steps, raise_errors=True)
+                except Exception as e2:  # noqa: BLE001
+                    _log(cache, f"[GMG] λmax re-estimate failed ({type(e2).__name__}: {e2})")
+                    break
+                continue
+            break
         if err is not None:
             raise err
         t_solve = time.perf_counter() - t0

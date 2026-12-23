@@ -1276,8 +1276,10 @@ def residual(field, u=None):
         mc = field._mesh_cache
         if getattr(field, "_current_preprocessed_e", None) is None:
             field._current_preprocessed_e = field.e
+        from .abstract_field import lazy_entry
+
         return field._evaluate_residual(
-            mc["domain"], mc["test"], mc["boundary"], mc["bd_test"],
+            mc["domain"], mc["test"], lazy_entry(mc, "boundary"), lazy_entry(mc, "bd_test"),
             neumann_load=mc["neumann"], body_force=mc["body"],
         )
     finally:

@@ -540,3 +540,30 @@ class TestFallback:
         assert type(fa.values_only_tangent(s)) is fa.RaggedValuesOnlyTangent
         before, after = _parity(s)
         assert before <= 2e-6 and after <= 1e-6
+
+
+# ---------------------------------------------------------------------------
+# PSD projection of the halo tangent (tangent_psd_phi_threshold)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("chunked", LAYOUTS)
+def test_psd_projection(tmp, chunked):
+    """Off is bit-identical to a threshold no point falls below; with one,
+    only halo blocks change (ragged and Gauss points alike), by a PSD matrix."""
+    from tests.test_values_only_assembly import _check_psd_field, _psd_assemble
+
+    off = _psd_assemble(_solver(tmp, chunked, tangent_f64=True))[:3]
+    none = _psd_assemble(_solver(tmp, chunked, tangent_f64=True, tangent_psd_phi_threshold=0.0))
+    assert none[3].psd_points == 0
+    assert torch.equal(off[1], none[1])
+    s = _solver(tmp, chunked, tangent_f64=True, tangent_psd_phi_threshold=0.2)
+    on = _psd_assemble(s)
+    assert int((on[3]._psd_rslot_t >= 0).sum()) > 0, "no ragged point below the threshold"
+    _check_psd_field(off, on[:3], on[3], s._prev_octree_elements, rag=on[3].rag)
+
+
+@pytest.mark.parametrize("chunked", LAYOUTS)
+def test_psd_element_mask(tmp, chunked):
+    """The element-mask hook on the ragged layout (``check_element_mask``)."""
+    from tests.test_values_only_assembly import check_element_mask
+
+    check_element_mask(lambda **kw: _solver(tmp, chunked, tangent_f64=True, **kw), rag=True)

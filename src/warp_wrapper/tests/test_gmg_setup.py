@@ -2,9 +2,9 @@
 
 The per-direction and per-corner Python loops of ``GMGHierarchy.setup_topology``
 (``_neighbor_finer``, ``_parents_touching_finer`` and the corner loops of the
-two prolongation builders) were replaced by batched torch probes, and the
-family ``unique`` over ``(level, code)`` rows by a ``unique`` over one packed
-key.  This is a refactor: the hierarchy must be bit identical.  The loop
+two prolongation builders) were replaced by batched torch probes and Warp
+kernels, and the family ``unique`` over ``(level, code)`` rows by a ``unique``
+over one packed key.  This is a refactor: the hierarchy must be bit identical.  The loop
 versions are kept below as references, and every check compares a hierarchy
 built with them (patched into ``core.gmg``) against the production one:
 levels (cuts, masks, coarsening rule), the scalar transfer chains, ``P`` and
@@ -49,7 +49,6 @@ from core.gmg import (  # noqa: E402
     _coalesce,
     _compact_active,
     _compose_with,
-    _first_occurrence,
     bsr_to_torch,
     coarse_pattern,
     slave_expansion,
@@ -218,6 +217,33 @@ def ref_coarsen_families(cut: OctreeCut):
     return new, (uc[merge], ul[merge])
 
 
+def ref_coarse_pattern(cut: OctreeCut):
+    """Reference: ``core.gmg.coarse_pattern`` before the element master sets
+    (the 64 pairs of every element composed with the slave expansion)."""
+    n = cut.n_nodes
+    el = cut.elements.long()
+    a = el.unsqueeze(2).expand(-1, 8, 8).reshape(-1)
+    b = el.unsqueeze(1).expand(-1, 8, 8).reshape(-1)
+    key = torch.unique(a * n + b)
+    a, b = key // n, key % n
+    _, er, ec, ew = slave_expansion(cut)
+    one = torch.ones(a.numel(), dtype=torch.float64, device=a.device)
+    a, b, w = _compose_with(a, b, one, er, ec, ew, n)
+    b, a, w = _compose_with(b, a, w, er, ec, ew, n)
+    ar = torch.arange(n, device=a.device)
+    key = torch.unique(torch.cat([a * n + b, ar * n + ar]))
+    return key // n, key % n
+
+
+def _first_occurrence(x: torch.Tensor):
+    """Unique values of ``x`` and the index of their first occurrence."""
+    u, inv = torch.unique(x, return_inverse=True)
+    idx = torch.arange(x.numel(), device=x.device)
+    first = torch.full((u.numel(),), x.numel(), dtype=torch.long, device=x.device)
+    first.scatter_reduce_(0, inv, idx, reduce="amin")
+    return u, first
+
+
 def ref_family_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, parents):
     """Reference: ``core.gmg.family_prolongation_triplets`` at dev f518603."""
     D = fine.depth
@@ -274,6 +300,7 @@ _REFERENCE = {
     "_parents_touching_finer": ref_parents_touching_finer,
     "coarsen_families": ref_coarsen_families,
     "family_prolongation_triplets": ref_family_prolongation_triplets,
+    "coarse_pattern": ref_coarse_pattern,
 }
 
 
@@ -338,7 +365,7 @@ def assert_same_hierarchy(h, r, precisions=("f64", "f32")):
                 for x, y, n in zip(sa[:3], sb[:3], ("rows", "cols", "weights")):
                     _eq(x, y, f"level {i} chain {j} {n}")
         if i > 0:
-            for x, y, n in zip(coarse_pattern(a.cut), coarse_pattern(b.cut), ("rows", "cols")):
+            for x, y, n in zip(coarse_pattern(a.cut), ref_coarse_pattern(b.cut), ("rows", "cols")):
                 _eq(x, y, f"level {i} coarse pattern {n}")
     if h._values_ready and r._values_ready:
         for i, (a, b) in enumerate(zip(h.levels, r.levels)):
@@ -382,9 +409,13 @@ def assert_same_probes(cut):
             _eq(getattr(new, f), getattr(ref_new, f), f"coarsen_families cut.{f}")
         for x, y in zip(parents, ref_parents):
             _eq(x, y, "coarsen_families parents")
-        for x, y in zip(gm.family_prolongation_triplets(cut, new, parents),
-                        ref_family_prolongation_triplets(cut, new, parents)):
+        ref_rows = ref_family_prolongation_triplets(cut, new, parents)
+        for x, y in zip(gm.family_prolongation_triplets(cut, new, parents), ref_rows):
             _eq(x, y, "family_prolongation_triplets")
+        for x, y in zip(gm.family_prolongation_triplets(cut, new), ref_rows):
+            _eq(x, y, "family_prolongation_triplets without parents")
+        for x, y in zip(gm.coarse_pattern(new), ref_coarse_pattern(new)):
+            _eq(x, y, "coarse_pattern")
         cut = new
     return n_bad, n_blocked
 
@@ -482,11 +513,49 @@ def test_probes_match_reference(cuts):
     assert n_bad > 0 and n_blocked > 0, (n_bad, n_blocked)
 
 
-def test_probes_match_reference_in_small_batches(cuts, monkeypatch):
-    """The batched probes split large meshes into steps; force many."""
-    monkeypatch.setattr(gm, "_PROBE_BATCH", 26 * 5 * 7)
-    for name in ("corner_d6", "trim_random_d5", "shell_d6"):
-        assert_same_probes(cuts[name])
+def torch_interp_rows(cut, u):
+    """The torch construction of ``transfer.interp_rows``'s rows (located
+    points): ``_locate_closed``, ``_trilinear_triplets``, ``_fold_slaves``,
+    ``_coalesced_group``."""
+    from core.transfer import _coalesced_group, _fold_slaves, _locate_closed, _slave_table, _trilinear_triplets
+
+    elem, ref = _locate_closed(cut, u)
+    found = torch.nonzero(elem >= 0).squeeze(1)
+    r, c, w = _trilinear_triplets(cut, found, elem[found], ref[found])
+    r, c, w = _fold_slaves(r, c, w, _slave_table(cut))
+    return elem, _coalesced_group(r, c, w, cut.n_nodes)
+
+
+def test_interp_rows_match_torch_rows(cuts):
+    """``transfer.interp_rows`` (one Warp thread per point) gives the torch
+    rows bit for bit at nodes, edge and face midpoints and cell centres of
+    the finest lattice (dyadic points, also on hanging edges and faces and
+    in trimmed holes), and at random dyadic points."""
+    from core.transfer import interp_rows
+
+    g = torch.Generator().manual_seed(5)
+    n_hang = 0
+    for name in ALL_CASES:
+        cut = cuts[name]
+        N = 1 << cut.depth
+        pts = [cut.node_ijk.to(torch.float64)]
+        a = cut.elem_anchor.to(torch.float64)
+        s = cut.elem_scale.to(torch.float64).unsqueeze(1)
+        for f in ((0.5, 0.0, 0.0), (0.5, 0.5, 0.0), (0.5, 0.5, 0.5), (0.25, 0.75, 0.0)):
+            pts.append(a + s * torch.tensor(f, dtype=torch.float64))
+        pts.append(torch.randint(0, 4 * N + 1, (500, 3), generator=g).to(torch.float64) / 4.0)
+        u = torch.cat(pts)
+        rows = interp_rows(cut, u)
+        elem, (r, c, w) = torch_interp_rows(cut, u)
+        _eq(rows.elem, elem, f"{name} elem")
+        indptr, cols, ws = rows.to_csr()
+        rr = torch.repeat_interleave(torch.arange(u.shape[0]), indptr[1:] - indptr[:-1])
+        _eq(rr, r, f"{name} rows")
+        _eq(cols, c, f"{name} cols")
+        _eq(ws, w, f"{name} weights")
+        assert int(rows.err.item()) == 0
+        n_hang += int(cut.edge_hanging.shape[0] + cut.face_hanging.shape[0])
+    assert n_hang > 0
 
 
 def test_parity_prolongation_matches_reference(cuts):

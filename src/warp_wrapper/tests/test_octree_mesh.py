@@ -345,6 +345,64 @@ def test_load_octree_mesh_method():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_vtu_writer_takes_rebuilt_mesh_at_next_use():
+    """A mesh rebuild only records the new mesh; the VTU writer takes it at
+    its next use (here a save), once, however many rebuilds came before."""
+    tmp = tempfile.mkdtemp()
+    try:
+        lo, hi = [0.0, 0.0, 0.0], [1.0, 0.6, 0.4]
+        n0, e0 = make_uniform_hex_mesh(2, 2, 2, lo, hi)
+        s = OctreeNeoHookean(
+            "tests.examples.three_d_affine_shear.config",
+            override_params={"output_root": tmp, "device": "cpu", "octree_mesh": {"nodes": n0, "elements": e0}},
+        )
+        w = s.vtu_writer
+        assert w.points.shape[0] == len(n0) and s.__dict__.get("_vtu_pending") is None
+        calls = []
+        orig = w.reinit
+        w.reinit = lambda info: (calls.append(info["points"].shape[0]), orig(info))
+        for k in (3, 4):
+            n, e = make_uniform_hex_mesh(k, k, k, lo, hi)
+            s.load_octree_mesh(n, e, interpolate=False)
+            assert s.__dict__["_vtu_pending"] is not None and not calls
+        s.save(time=0.0)
+        assert calls == [len(n)] and s.__dict__["_vtu_pending"] is None
+        assert s.vtu_writer is w and w.points.shape[0] == len(n) and w.cells.shape[0] == len(e)
+        assert np.allclose(np.asarray(w.mesh_info["points"]), np.asarray(n, dtype=np.float32))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_boundary_entries_are_built_at_first_use():
+    """The mesh cache builds the boundary side domain and its test/trial
+    functions at their first access; a solve does not need them, and the
+    residual is the same with them built and passed."""
+    import warp.fem as fem
+    from core.abstract_field import _LazyMeshCache, lazy_entry
+
+    tmp = tempfile.mkdtemp()
+    try:
+        n0, e0 = make_uniform_hex_mesh(2, 2, 2, [0.0, 0.0, 0.0], [1.0, 0.6, 0.4])
+        s = OctreeNeoHookean(
+            "tests.examples.three_d_affine_shear.config",
+            override_params={"output_root": tmp, "device": "cpu", "octree_mesh": {"nodes": n0, "elements": e0}},
+        )
+        mc = s._mesh_cache
+        assert isinstance(mc, _LazyMeshCache)
+        s.step()
+        assert lazy_entry(mc, "boundary") is None and lazy_entry(mc, "bd_test") is None
+        R0 = wp.to_torch(s._evaluate_residual(mc["domain"], mc["test"], None, None)).clone()
+        assert "bd_trial" in mc and lazy_entry(mc, "bd_trial") is None
+        bd_test = mc["bd_test"]  # builds "boundary" too
+        assert isinstance(lazy_entry(mc, "boundary"), fem.BoundarySides) and lazy_entry(mc, "bd_test") is bd_test
+        R1 = wp.to_torch(s._evaluate_residual(mc["domain"], mc["test"], mc["boundary"], bd_test))
+        assert torch.equal(R0, R1)
+        s.load_octree_mesh(n0, e0, interpolate=False)
+        assert lazy_entry(s._mesh_cache, "boundary") is None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_interpolation_warm_start():
     """Test: displacement interpolation from coarse to fine octree mesh."""
     tmp = tempfile.mkdtemp()
