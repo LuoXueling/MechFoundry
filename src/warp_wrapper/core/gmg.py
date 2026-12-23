@@ -119,6 +119,8 @@ from warp.sparse import (
 from .octree_cut import (
     OctreeCut,
     SortedKeySet,
+    _compact1by2_w,
+    _part1by2_w,
     referenced_cut,
     clamp_cut,
     leaves_to_mesh,
@@ -386,18 +388,6 @@ def _k_sub(out: wp.array(dtype=Any), a: wp.array(dtype=Any), b: wp.array(dtype=A
 
 
 @wp.func
-def _part1by2_w(x: wp.int64):
-    # octree_cut._part1by2: bit b of the low 21 bits moves to bit 3b
-    x = x & wp.int64(0x1FFFFF)
-    x = (x | (x << wp.int64(32))) & wp.int64(0x1F00000000FFFF)
-    x = (x | (x << wp.int64(16))) & wp.int64(0x1F0000FF0000FF)
-    x = (x | (x << wp.int64(8))) & wp.int64(0x100F00F00F00F00F)
-    x = (x | (x << wp.int64(4))) & wp.int64(0x10C30C30C30C30C3)
-    x = (x | (x << wp.int64(2))) & wp.int64(0x1249249249249249)
-    return x
-
-
-@wp.func
 def _probe_coord(a: wp.int64, s: wp.int64, d: int):
     if d < 0:
         return a - wp.int64(1)
@@ -408,7 +398,7 @@ def _probe_coord(a: wp.int64, s: wp.int64, d: int):
 
 @wp.kernel(enable_backward=False)
 def _k_neighbor_finer(
-    anchor: wp.array2d(dtype=wp.int64),
+    code: wp.array(dtype=wp.int64),
     level: wp.array(dtype=wp.int32),
     zs_sorted: wp.array(dtype=wp.int64),
     order: wp.array(dtype=wp.int64),
@@ -417,20 +407,24 @@ def _k_neighbor_finer(
 ):
     # One thread per leaf: probe the 26 lattice points just outside it, find
     # the leaf containing each (last zstart <= its Morton code) and flag a
-    # neighbour finer than the leaf.
+    # neighbour finer than the leaf.  The anchor is decoded from the code.
     e = wp.tid()
     m = zs_sorted.shape[0]
     n = wp.int64(1) << wp.int64(depth)
     lv = level[e]
     s = wp.int64(1) << wp.int64(depth - lv)
+    c = code[e]
+    ax = _compact1by2_w(c >> wp.int64(2)) * s
+    ay = _compact1by2_w(c >> wp.int64(1)) * s
+    az = _compact1by2_w(c) * s
     out = wp.uint8(0)
     for k in range(27):
         dx = k // 9 - 1
         dy = (k // 3) % 3 - 1
         dz = k % 3 - 1
-        px = _probe_coord(anchor[e, 0], s, dx)
-        py = _probe_coord(anchor[e, 1], s, dy)
-        pz = _probe_coord(anchor[e, 2], s, dz)
+        px = _probe_coord(ax, s, dx)
+        py = _probe_coord(ay, s, dy)
+        pz = _probe_coord(az, s, dz)
         inside = px >= wp.int64(0) and py >= wp.int64(0) and pz >= wp.int64(0)
         inside = inside and px < n and py < n and pz < n
         if k != 13 and inside:
@@ -449,6 +443,54 @@ def _k_neighbor_finer(
                 if lnb > lv and q < zs_sorted[lo - 1] + (wp.int64(1) << wp.int64(3 * (depth - lnb))):
                     out = wp.uint8(1)
     bad[e] = out
+
+
+@wp.kernel(enable_backward=False)
+def _k_touch(
+    code: wp.array(dtype=wp.int64),
+    level: wp.array(dtype=wp.int32),
+    depth: int,
+    present: wp.array(dtype=wp.int32),
+    key_sorted: wp.array(dtype=wp.int64),
+    perm: wp.array(dtype=wp.int64),
+    hits: wp.array(dtype=wp.int32),
+):
+    # One thread per leaf: its 26 probes just outside it, for every
+    # candidate parent level k with lv >= k + 2, looked up among the sorted
+    # candidate keys (level << (3 depth + 2) | code); a match counts a touch.
+    e = wp.tid()
+    lv = level[e]
+    s = wp.int64(1) << wp.int64(depth - lv)
+    c = code[e]
+    ax = _compact1by2_w(c >> wp.int64(2)) * s
+    ay = _compact1by2_w(c >> wp.int64(1)) * s
+    az = _compact1by2_w(c) * s
+    n = wp.int64(1) << wp.int64(depth)
+    m = key_sorted.shape[0]
+    sh = wp.int64(3 * depth + 2)
+    for k in range(27):
+        if k != 13:
+            px = _probe_coord(ax, s, k // 9 - 1)
+            py = _probe_coord(ay, s, (k // 3) % 3 - 1)
+            pz = _probe_coord(az, s, k % 3 - 1)
+            inside = px >= wp.int64(0) and py >= wp.int64(0) and pz >= wp.int64(0)
+            inside = inside and px < n and py < n and pz < n
+            if inside:
+                q = (_part1by2_w(px) << wp.int64(2)) | (_part1by2_w(py) << wp.int64(1)) | _part1by2_w(pz)
+                for kk in range(depth):
+                    if present[kk] != 0 and lv >= kk + 2:
+                        key = (wp.int64(kk) << sh) | (q >> wp.int64(3 * (depth - kk)))
+                        lo = int(0)
+                        hi = m
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if key_sorted[mid] < key:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        if lo < m:
+                            if key_sorted[lo] == key:
+                                wp.atomic_add(hits, int(perm[lo]), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -620,31 +662,9 @@ def _coalesce(rows, cols, w, ncol):
 def _corner_offsets(device) -> torch.Tensor:
     """``[8, 3]`` int64 corner offsets, corner ``b`` = bits ``(b>>2, b>>1, b) & 1``.
 
-    Built on the device (no host-to-device copy), like :func:`_probe_dirs`."""
+    Built on the device (no host-to-device copy)."""
     b = torch.arange(8, device=device)
     return torch.stack([(b >> 2) & 1, (b >> 1) & 1, b & 1], dim=1)
-
-
-def _probe_dirs(device) -> torch.Tensor:
-    """``[26, 3]`` int64 vertex-neighbour directions in ``(dx, dy, dz)``
-    lexicographic order (the order of the nested loops they replace)."""
-    r = torch.arange(27, device=device)
-    d = torch.stack([r // 9 - 1, (r // 3) % 3 - 1, r % 3 - 1], dim=1)
-    return torch.cat([d[:13], d[14:]])  # drop (0, 0, 0) without a sync
-
-
-# Probes per batched step of ``_parents_touching_finer`` (about 100 bytes of
-# temporaries each).  Its probing leaves are only those at least two levels
-# finer than a partial family's parent, usually a small part of the cut, so
-# one step almost always covers them.
-_PROBE_BATCH = 1 << 23
-
-
-def _probe_points(a: torch.Tensor, s: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
-    """``[26, M, 3]`` lattice points just outside each leaf (anchor ``a``,
-    size ``s [M, 1]``), one per direction: ``a - 1``, ``a`` or ``a + s`` per axis."""
-    d = dirs.unsqueeze(1)
-    return torch.where(d < 0, a - 1, torch.where(d > 0, a + s, a))
 
 
 def parity_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, fine_level: int):
@@ -822,21 +842,15 @@ def coarse_pattern(cut: OctreeCut):
     """Block pattern ``(rows, cols)`` of the condensed stiffness on ``cut``.
 
     Node pairs that share an element, with slaves replaced by their masters
-    on both sides, plus the diagonal; sorted and unique.
+    on both sides, plus the diagonal; sorted and unique.  Built from the
+    elements' master sets (``element_pair_keys``, one Warp thread per
+    element) instead of composing the 64 pairs of every element with the
+    slave expansion on both sides: the same keys.
     """
+    from .transfer import _slave_table
+
     n = cut.n_nodes
-    el = cut.elements.long()
-    a = el.unsqueeze(2).expand(-1, 8, 8).reshape(-1)
-    b = el.unsqueeze(1).expand(-1, 8, 8).reshape(-1)
-    key = torch.unique(a * n + b)
-    a, b = key // n, key % n
-    _, er, ec, ew = slave_expansion(cut)
-    one = torch.ones(a.numel(), dtype=torch.float64, device=a.device)
-    # right side: b -> masters(b); left side: a -> masters(a) (compose the transpose)
-    a, b, w = _compose_with(a, b, one, er, ec, ew, n)
-    b, a, w = _compose_with(b, a, w, er, ec, ew, n)
-    ar = torch.arange(n, device=a.device)
-    key = torch.unique(torch.cat([a * n + b, ar * n + ar]))
+    key = element_pair_keys(cut.elements, n, _slave_table(cut), keep_slaves=False, diag=True)
     return key // n, key % n
 
 
@@ -848,7 +862,7 @@ def _neighbor_finer(cut: OctreeCut) -> torch.Tensor:
     into leaves one level finer, one of which touches the probe cell.
 
     One Warp thread per leaf runs the 26 probes with a binary search over the
-    sorted zstarts (stage gmgsetup).  The torch loop over directions it
+    sorted zstarts (``_k_neighbor_finer``).  The torch loop over directions it
     replaces cost about 22 ms per level at any mesh size (launch and
     host-to-device overhead); a batched torch probe still took 20 ms on the
     finest level at depth 8 (26 x 284 k probes of temporaries), the kernel
@@ -866,12 +880,12 @@ def _neighbor_finer(cut: OctreeCut) -> torch.Tensor:
         _k_neighbor_finer,
         dim=M,
         inputs=[
-            wp.from_torch(cut.elem_anchor.contiguous(), dtype=wp.int64),
-            wp.from_torch(cut.elem_level.to(torch.int32).contiguous(), dtype=wp.int32),
-            wp.from_torch(cut.elem_zstart[order].contiguous(), dtype=wp.int64),
-            wp.from_torch(order, dtype=wp.int64),
+            _wt(cut.elem_code.contiguous(), wp.int64),
+            _wt(cut.elem_level.to(torch.int32).contiguous(), wp.int32),
+            _wt(cut.elem_zstart[order].contiguous(), wp.int64),
+            _wt(order, wp.int64),
             int(cut.depth),
-            wp.from_torch(bad, dtype=wp.uint8),
+            _wt(bad, wp.uint8),
         ],
         device=wdev,
         stream=stream,
@@ -885,37 +899,34 @@ def _parents_touching_finer(cut: OctreeCut, plev: torch.Tensor, pcode: torch.Ten
 
     Every leaf probes the 26 lattice points just outside itself; the level-k
     cell containing such a probe touches the leaf.  Exact for any leaf set.
-    All candidate levels and directions are probed in one batched lookup.
+    One Warp thread per leaf probes every candidate level (``_k_touch``), no
+    host read.
     """
     D = cut.depth
     dev = plev.device
-    N = 1 << D
+    hits = torch.zeros(plev.numel(), dtype=torch.int32, device=dev)
+    if plev.numel() == 0 or cut.n_elems == 0:
+        return hits > 0
     key_c = (plev.long() << (3 * D + 2)) | pcode.long()
     key_sorted, perm = torch.sort(key_c)
-    ks = torch.unique(plev.long())  # candidate levels [K]
-    # only leaves at least two levels finer than the coarsest candidate can block
-    lv_all = cut.elem_level.long()
-    src = torch.nonzero(lv_all >= ks[0] + 2).squeeze(1)
-    hits = torch.zeros(plev.numel(), dtype=torch.int32, device=dev)
-    if src.numel() == 0:
-        return hits > 0
-    lv = lv_all[src]
-    a = cut.elem_anchor[src]
-    s = cut.elem_scale[src].unsqueeze(1)
-    dirs = _probe_dirs(dev)
-    kk = ks.view(-1, 1, 1)
-    step = max(1, _PROBE_BATCH // (26 * ks.numel()))
-    for i0 in range(0, src.numel(), step):
-        sl = slice(i0, min(i0 + step, src.numel()))
-        p = _probe_points(a[sl], s[sl], dirs)  # [26, m, 3]
-        ok = ((p >= 0) & (p < N)).all(dim=2)
-        q = morton_encode(p.clamp(0, N - 1), D)
-        # [K, 26, m]: a level-k probe counts for leaves of level >= k + 2
-        use = ok.unsqueeze(0) & (lv[sl].view(1, 1, -1) >= kk + 2)
-        keys = (kk << (3 * D + 2)) | (q.unsqueeze(0) >> (3 * (D - kk)))
-        pos = torch.searchsorted(key_sorted, keys).clamp(max=key_sorted.numel() - 1)
-        hit = use & (key_sorted[pos] == keys)
-        hits.index_add_(0, perm[pos].reshape(-1), hit.reshape(-1).to(torch.int32))
+    present = (torch.bincount(plev.long().clamp(0, D - 1), minlength=D)[:D] > 0).to(torch.int32)
+    wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+    wp.launch(
+        _k_touch,
+        dim=cut.n_elems,
+        inputs=[
+            _wt(cut.elem_code.contiguous(), wp.int64),
+            _wt(cut.elem_level.to(torch.int32).contiguous(), wp.int32),
+            int(D),
+            _wt(present.contiguous(), wp.int32),
+            _wt(key_sorted.contiguous(), wp.int64),
+            _wt(perm.contiguous(), wp.int64),
+            _wt(hits, wp.int32),
+        ],
+        device=wdev,
+        stream=stream,
+    )
     return hits > 0
 
 
@@ -1063,67 +1074,34 @@ def _parents_in_chains(new: OctreeCut, pcode: torch.Tensor, plev: torch.Tensor) 
     return undo if bool(undo.any()) else None
 
 
-def family_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, parents):
+def family_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, parents=None):
     """Scalar interpolation ``coarse -> fine`` after a family-merge step.
 
     A fine node that is a coarse node takes weight 1; any other fine node
     lies in a merged parent cell and takes the trilinear weights of that
     cell's corners (½ per odd coordinate, as in the parity rule at the
     parent's level).  Coarse slaves are expanded into their masters.
+
+    Each row is the interpolation row of the fine node in the coarse cut
+    (``transfer.interp_rows``, one Warp thread per fine node: the coarse leaf
+    whose closure holds the node, its trilinear weights, coarse slaves
+    folded, duplicates merged), which is that rule: at a coarse node the
+    weights are 1 there (or its masters' tie weights on a coarse edge or
+    face), and inside a merged parent the parent's trilinear weights.  All
+    weights are dyadic, so the rows equal those of a torch construction bit
+    for bit.  ``parents`` (the merged cells) is not needed.  One host read
+    (the entry count).
     """
-    D = fine.depth
-    pcode, plev = parents
-    ijk = fine.node_ijk
-    cidx = coarse.node_keyset.find(fine.node_keys)
-    r0 = torch.nonzero(cidx >= 0).squeeze(1)
-    c0 = cidx[r0]
-    # fine nodes inside merged parents: one parent per node (any is consistent)
-    pscale = torch.ones_like(plev) << (D - plev)
-    panchor = morton_decode(pcode) * pscale.unsqueeze(1)
-    lvl = fine.elem_level.long()
-    # merged parents keyed by the zstart of their first finest descendant
-    # (unique: two merged parents are never nested)
-    parent_set = SortedKeySet(pcode << (3 * (D - plev)))
-    pos = parent_set.find((fine.elem_code >> 3) << (3 * (D - lvl + 1)))
-    # disambiguate by level: a match must also have plev == lvl - 1
-    in_merged = pos >= 0
-    in_merged &= torch.where(in_merged, plev[pos.clamp(min=0)] == lvl - 1, in_merged)
-    e = torch.nonzero(in_merged).squeeze(1)
-    node = fine.elements[e].reshape(-1)
-    par = pos[e].repeat_interleave(8)
-    need = cidx[node] < 0
-    node, par = node[need], par[need]
-    node_u, first = _first_occurrence(node)
-    par = par[first]
-    A = panchor[par]
-    S = pscale[par].unsqueeze(1)
-    t2 = (ijk[node_u] - A) * 2 // S  # 0, 1 or 2 (half-steps)
-    if bool(((ijk[node_u] - A) * 2 % S).any()):
-        raise ValueError("fine node is not on the half lattice of its merged parent")
-    # all 8 corners at once, corner-major (the order of the loop it replaces);
-    # weight per axis: corner 0 -> (2 - t2)/2, corner 1 -> t2/2
-    offs = _corner_offsets(ijk.device).unsqueeze(1)  # [8, 1, 3]
-    wax = torch.where(offs == 1, t2.unsqueeze(0), 2 - t2.unsqueeze(0)).to(torch.float64) / 2.0
-    w = wax.prod(dim=2)  # [8, n]
-    b, i = torch.nonzero(w > 0, as_tuple=True)
-    idx = coarse.node_keyset.find(node_key(A[i] + offs[b, 0] * S[i], D))
-    if bool((idx < 0).any()):
-        raise ValueError("a merged parent corner is not a coarse node")
-    rows = torch.cat([r0, node_u[i]])
-    cols = torch.cat([c0, idx])
-    ws = torch.cat([torch.ones(r0.numel(), dtype=torch.float64, device=ijk.device), w[b, i]])
-    _, er, ec, ew = slave_expansion(coarse)
-    rows, cols, ws = _compose_with(rows, cols, ws, er, ec, ew, coarse.n_nodes)
-    return _coalesce(rows, cols, ws, coarse.n_nodes)
+    from .transfer import interp_rows
 
-
-def _first_occurrence(x: torch.Tensor):
-    """Unique values of ``x`` and the index of their first occurrence."""
-    u, inv = torch.unique(x, return_inverse=True)
-    idx = torch.arange(x.numel(), device=x.device)
-    first = torch.full((u.numel(),), x.numel(), dtype=torch.long, device=x.device)
-    first.scatter_reduce_(0, inv, idx, reduce="amin")
-    return u, first
+    rows = interp_rows(coarse, fine.node_ijk.to(torch.float64))
+    nnz, miss = torch.stack([rows.cnt.sum().long(), (rows.elem < 0).sum()]).tolist()
+    if miss:
+        raise ValueError("a fine node lies outside the coarse cut")
+    indptr, cols, w = rows.to_csr(nnz)
+    r = torch.repeat_interleave(torch.arange(fine.n_nodes, device=cols.device), indptr[1:] - indptr[:-1],
+                                output_size=cols.numel())
+    return r, cols, w
 
 
 def _compact_active(c: OctreeCut) -> OctreeCut:
@@ -1233,13 +1211,11 @@ class GMGHierarchy:
         pending_skipped = []
         while kept.n_free > opts.coarse_max_dofs and int(cur_cut.elem_level.max()) > 0:
             G, fr, fc, fw, how = self._coarsen(cur_cut)
-            L = int(G.elem_level.max())
             is_slave_g, _, _, _ = slave_expansion(G)
             # Dirichlet components of G: those of the coincident fine node
             fidx = cur_cut.node_keyset.find(G.node_keys)
-            dir_g = torch.zeros(G.n_nodes, 3, dtype=torch.bool, device=tdev)
-            hit = fidx >= 0
-            dir_g[hit] = cur_dir[fidx[hit]]
+            hit = (fidx >= 0).unsqueeze(1)
+            dir_g = hit & cur_dir[fidx.clamp(min=0)]
             dir_g &= ~is_slave_g.unsqueeze(1)
             free_g = ~dir_g & ~is_slave_g.unsqueeze(1)
             wv = fw.unsqueeze(1) * cur_free[fr].to(torch.float64)
@@ -1248,7 +1224,7 @@ class GMGHierarchy:
             wv = wv * free_g[fc].to(torch.float64)
             keep = (wv > 0).any(dim=1)
             chain.append((fr[keep], fc[keep], wv[keep], cur_cut.n_nodes, G.n_nodes))
-            n_free_g = int(free_g.sum())
+            L, n_free_g = torch.stack([G.elem_level.max().long(), free_g.sum()]).tolist()
             last = n_free_g <= opts.coarse_max_dofs or L == 0
             ratio = n_free_g / max(kept.n_free, 1)
             cur_cut, cur_free, cur_dir = G, free_g, dir_g

@@ -3,8 +3,9 @@
 Four parts, in this order: the keyed leaf mesher (leaves to the hex mesh that
 ``sdf2octree`` returns), the integer lattice keys every octree structure uses,
 the hanging-node invariant check of a solver mesh, and the octree cut (keyed
-leaf meshes, the legacy adapter, clamp and locate, the cut builder).  Torch
-only; no Warp kernels.
+leaf meshes, the legacy adapter, clamp and locate, the cut builder).  Torch,
+except the Warp versions of the Morton functions (``_part1by2_w``,
+``_compact1by2_w``, ``_morton_w``) that kernels elsewhere use.
 
 Leaf mesher for 2:1-balanced octrees on a cubic lattice (torch only)
 --------------------------------------------------------------------
@@ -44,7 +45,7 @@ the global cube lattice ``{0..N}^3``, ``N = 2**D``:
 spacing, so physically rescaled meshes are covered).  ``SortedKeySet`` is the
 membership / index structure used everywhere instead of dense tables.
 
-Torch only; no Warp kernels.  Keys support ``D <= MAX_DEPTH`` (20).
+Keys support ``D <= MAX_DEPTH`` (20).
 
 Hanging-node invariants of an octree hex mesh (``check_octree_invariants``)
 ---------------------------------------------------------------------------
@@ -114,6 +115,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import torch
+import warp as wp
 
 __all__ = [
     # keyed leaf mesher
@@ -560,6 +562,36 @@ def _compact1by2(x: torch.Tensor) -> torch.Tensor:
     x = (x ^ (x >> 16)) & 0x1F00000000FFFF
     x = (x ^ (x >> 32)) & 0x1FFFFF
     return x
+
+
+@wp.func
+def _part1by2_w(x: wp.int64):
+    # _part1by2 in Warp: bit b of the low 21 bits moves to bit 3b
+    x = x & wp.int64(0x1FFFFF)
+    x = (x | (x << wp.int64(32))) & wp.int64(0x1F00000000FFFF)
+    x = (x | (x << wp.int64(16))) & wp.int64(0x1F0000FF0000FF)
+    x = (x | (x << wp.int64(8))) & wp.int64(0x100F00F00F00F00F)
+    x = (x | (x << wp.int64(4))) & wp.int64(0x10C30C30C30C30C3)
+    x = (x | (x << wp.int64(2))) & wp.int64(0x1249249249249249)
+    return x
+
+
+@wp.func
+def _compact1by2_w(v: wp.int64):
+    # _compact1by2 in Warp: bit 3b moves to bit b
+    x = v & wp.int64(0x1249249249249249)
+    x = (x ^ (x >> wp.int64(2))) & wp.int64(0x10C30C30C30C30C3)
+    x = (x ^ (x >> wp.int64(4))) & wp.int64(0x100F00F00F00F00F)
+    x = (x ^ (x >> wp.int64(8))) & wp.int64(0x1F0000FF0000FF)
+    x = (x ^ (x >> wp.int64(16))) & wp.int64(0x1F00000000FFFF)
+    x = (x ^ (x >> wp.int64(32))) & wp.int64(0x1FFFFF)
+    return x
+
+
+@wp.func
+def _morton_w(x: wp.int64, y: wp.int64, z: wp.int64):
+    # morton_encode of one cell in Warp
+    return (_part1by2_w(x) << wp.int64(2)) | (_part1by2_w(y) << wp.int64(1)) | _part1by2_w(z)
 
 
 def _check_level(level):
