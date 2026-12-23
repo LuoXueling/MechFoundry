@@ -222,7 +222,9 @@ class NewtonLineSearch:
     residual); ``revert(alpha)`` undoes it; ``move(alpha)`` only moves;
     ``evaluate()`` returns the residual norms at the current u.  ``R`` is the
     condensed residual at the starting u (overwritten by the first
-    evaluation) and ``du`` the full update.
+    evaluation) and ``du`` the full update.  ``can_redo``: a failed search
+    is not fatal, step() redoes the iteration with the Gauss-Newton tangent
+    (otherwise it raises), so a custom search may give up early.
     """
 
     residual_norm: float
@@ -236,6 +238,9 @@ class NewtonLineSearch:
     move: Callable
     evaluate: Callable
     debug_log: Optional[Callable] = None
+    # True when step() can redo this iteration with the Gauss-Newton tangent
+    # if the line search fails (the update came from the exact tangent).
+    can_redo: bool = False
 
 
 class AbstractField:
@@ -1168,50 +1173,11 @@ class AbstractField:
         Raises RuntimeError if Newton solver does not converge.
         """
         mc = self._mesh_cache
-        _ptok_setup = _prof.start("step_setup")
-        if "step_solve_cache" not in mc:
-            # A mesh cache built before these keys existed (or by hand).
-            mc["step_solve_cache"] = {}
-            mc["tangent_tmp_store"] = fem.TemporaryStore()
-        # Once-per-step requests that a fresh per-step dict used to drop:
-        # pyamgx rebuilds its hierarchy on a step's first solve ("amgx_fresh"
-        # absent), and a JAX-AMG rebuild request raised by a slow solve here
-        # applies within the step only.
-        mc["step_solve_cache"].pop("amgx_fresh", None)
-        mc["step_solve_cache"].pop("jaxamg_force_rebuild", None)
-        self._step_cache = {
-            "solve_cache": mc["step_solve_cache"],
-            "tangent_tmp_store": mc["tangent_tmp_store"],
-        }
+        self._newton_setup(tape)
         sc = self._step_cache
         n_nodes = self.space.node_count()
         _step_residual_norm_0 = None
         step_converged = False
-
-        if tape is not None:
-            self.u.dof_values.requires_grad = True
-            self.e.dof_values.requires_grad = True
-
-        # Preprocess optimization field (identity by default; filtering+projection in TopoOpt)
-        self._current_preprocessed_e = self._preprocess_optimized(tape=tape)
-
-        # Scale Dirichlet BCs by current load
-        self._scale_dirichlet_bc_values(self.current_load_scale)
-
-        wp.launch(
-            _apply_bc_to_field,
-            dim=n_nodes,
-            inputs=[
-                self.u.dof_values,
-                self.bc_values_f32,
-                self.free_mask_f32,
-                self.bc_mask_f32,
-            ],
-            device=self.device,
-        )
-        if mc["has_cond"]:
-            self._enforce_affine_constraints(self.bc_values_f32)
-        _prof.stop(_ptok_setup)
 
         # Per-iteration lines: printed now, written to the log file with the
         # rest of the step's lines (one file write per step, not per line).
@@ -1553,130 +1519,9 @@ class AbstractField:
 
             else:
                 # Assembled path: tangent matrix → AMGX full solve
-                tangent_int = self._tangent_integrand
-
-                # Warp propagates geometry precision through dispatch assembly.
-                _k_integrate_kwargs = {
-                    "accumulate_dtype": self._tangent_accumulate_dtype(),
-                    "output_dtype": self._tangent_accumulate_dtype(),
-                    "quadrature": self._default_quadrature(),
-                    # Keep exact-zero blocks: the scatter mapping into
-                    # K_extended assumes K's pattern never changes on a mesh.
-                    "bsr_options": {"prune_numerical_zeros": False},
-                }
-
-                # Build common tangent integrate kwargs with extra values
-                _sd = self._integrand_scalar_dtype
-                _tangent_values = {"mu": _sd(self.mu), "kappa": _sd(self.kappa)}
-                _tangent_values.update(self._extra_integrate_values())
-                _tangent_fields = {
-                    "u": self.u,
-                    "du": mc["trial"],
-                    "v": mc["test"],
-                    "e": self._current_preprocessed_e,
-                }
-                if self._has_spatial_material:
-                    _tangent_fields["material"] = self.material_field
-                _tangent_common = dict(
-                    fields=_tangent_fields,
-                    values=_tangent_values,
-                    temporary_store=sc["tangent_tmp_store"],
-                    **_k_integrate_kwargs,
-                )
-                _tangent_common.update(self._extra_integrate_kwargs())
-
-                _ptok = _prof.start("tangent_assembly")
-                # Values-only assembly (core/fast_assembly.py) for the supported
-                # configurations (the Nitsche hex field, the plain neo-Hookean
-                # field on P1 tets): writes the tangent straight into the fixed
-                # pattern, with this iteration's hybrid-tangent choice (C9).
-                # None -> fem.integrate below.
-                from .fast_assembly import values_only_tangent
-
-                _vo_tangent = values_only_tangent(self)
-                if _vo_tangent is not None:
-                    K = _vo_tangent.assemble(self, skip_d2P=self._tangent_skip_d2P)
-                elif (
-                    mc["has_cond"]
-                    and mc["K_extended"] is not None
-                    and mc["extended_differs"]
-                ):
-                    # Subsequent iterations: assemble into original K,
-                    # then scatter values into the extended BSR.
-                    mc["K"].values.zero_()
-                    K_std = fem.integrate(
-                        tangent_int,
-                        output=mc["K"],
-                        **_tangent_common,
-                    )
-                    mc["K"] = K_std
-                    K_std = self._post_tangent_assembly(K_std)
-                    from .condensation import scatter_to_extended
-
-                    scatter_to_extended(
-                        K_std,
-                        mc["K_extended"],
-                        mc["scatter_mapping"],
-                        mc["actual_nnz_std"],
-                        self.device,
-                    )
-                    K = mc["K_extended"]
-                else:
-                    # First iteration (or no extension needed)
-                    if mc["K"] is not None:
-                        mc["K"].values.zero_()
-                    K = fem.integrate(
-                        tangent_int,
-                        output=mc["K"],
-                        **_tangent_common,
-                    )
-                    mc["K"] = K
-                    K = self._post_tangent_assembly(K)
-
-                    if mc["has_cond"] and mc["K_extended"] is None:
-                        _block_type = K.values.dtype
-                        from .condensation import extend_bsr_pattern
-
-                        (
-                            mc["K_extended"],
-                            mc["scatter_mapping"],
-                            mc["actual_nnz_std"],
-                        ) = extend_bsr_pattern(
-                            K,
-                            self._constraint_groups,
-                            _block_type,
-                            self.device,
-                        )
-                        mc["extended_differs"] = mc["scatter_mapping"] is not None
-                        if mc["extended_differs"]:
-                            K = mc["K_extended"]
-
-                _prof.stop(_ptok)
-                # Hook for auxiliary tangent contributions (e.g. Nitsche boundary)
-                if _vo_tangent is None:
-                    self._add_to_tangent(K)
-                self._add_diagonal_tangent(K)
-
                 b = -R
-
-                if mc["has_cond"]:
-                    from .condensation import condense_bsr_inplace
-
-                    condense_bsr_inplace(K, self._constraint_groups, self.device)
-
-                # K and projector must share scalar type. b is float64 —
-                # project_linear_system would call bsr_mv(K, b_f64) → type mismatch
-                # if K is float32. Split into matrix projection and manual RHS masking.
+                K = self._assemble_tangent()
                 _ptok = _prof.start("projection")
-                fem.normalize_dirichlet_projector(self.bd_matrix)
-                # Same result as fem.project_system_matrix, written per block on
-                # K's fixed pattern instead of rebuilding it (core/fast_assembly.py).
-                from .fast_assembly import project_system_matrix_values_only
-
-                project_system_matrix_values_only(K, self.bd_matrix, mc)
-                # The matrix actually solved (K_extended when the hanging-node
-                # pattern differs; mc["K"] then only holds the standard pattern).
-                mc["K_solved"] = K
                 wp.launch(
                     _mask_inplace,
                     dim=n_nodes,
@@ -2005,6 +1850,7 @@ class AbstractField:
                     move=move_step,
                     evaluate=evaluate_step,
                     debug_log=debug_fn,
+                    can_redo=_can_redo,
                 )
             )
             if not accepted:
@@ -2059,6 +1905,190 @@ class AbstractField:
             self._e_snapshot_np = None
             self._pre_snapshot_np = None
         _prof.stop(_ptok)
+
+    def _newton_setup(self, tape=None):
+        """Per-solve setup of ``step()``: the step's solve caches, the
+        preprocessed design field, the load-scaled Dirichlet values applied to
+        u and the affine (hanging-node) constraints enforced.  A subclass that
+        drives its own Newton loop calls it once per step, before its first
+        ``_assemble_tangent``."""
+        mc = self._mesh_cache
+        _ptok_setup = _prof.start("step_setup")
+        if "step_solve_cache" not in mc:
+            # A mesh cache built before these keys existed (or by hand).
+            mc["step_solve_cache"] = {}
+            mc["tangent_tmp_store"] = fem.TemporaryStore()
+        # Once-per-step requests that a fresh per-step dict used to drop:
+        # pyamgx rebuilds its hierarchy on a step's first solve ("amgx_fresh"
+        # absent), and a JAX-AMG rebuild request raised by a slow solve here
+        # applies within the step only.
+        mc["step_solve_cache"].pop("amgx_fresh", None)
+        mc["step_solve_cache"].pop("jaxamg_force_rebuild", None)
+        self._step_cache = {
+            "solve_cache": mc["step_solve_cache"],
+            "tangent_tmp_store": mc["tangent_tmp_store"],
+        }
+
+        if tape is not None:
+            self.u.dof_values.requires_grad = True
+            self.e.dof_values.requires_grad = True
+
+        # Preprocess optimization field (identity by default; filtering+projection in TopoOpt)
+        self._current_preprocessed_e = self._preprocess_optimized(tape=tape)
+
+        # Scale Dirichlet BCs by current load
+        self._scale_dirichlet_bc_values(self.current_load_scale)
+
+        wp.launch(
+            _apply_bc_to_field,
+            dim=self.space.node_count(),
+            inputs=[
+                self.u.dof_values,
+                self.bc_values_f32,
+                self.free_mask_f32,
+                self.bc_mask_f32,
+            ],
+            device=self.device,
+        )
+        if mc["has_cond"]:
+            self._enforce_affine_constraints(self.bc_values_f32)
+        _prof.stop(_ptok_setup)
+
+    def _assemble_tangent(self):
+        """The assembled path's tangent at the current u: the element tangent
+        (values-only or ``fem.integrate``, into the hanging-node pattern when it
+        differs), ``_add_to_tangent``, ``_add_diagonal_tangent`` and
+        ``_finish_tangent``, then condensed (Cᵀ K C) and Dirichlet-projected.
+        Returns the matrix ``step()`` solves (also kept as ``K_solved``).
+        Reads ``_tangent_skip_d2P`` and the step's ``_step_cache``
+        (``_newton_setup``); used by ``step()``, and by a subclass that drives
+        its own Newton loop.
+        """
+        mc = self._mesh_cache
+        sc = self._step_cache
+        tangent_int = self._tangent_integrand
+
+        # Warp propagates geometry precision through dispatch assembly.
+        _k_integrate_kwargs = {
+            "accumulate_dtype": self._tangent_accumulate_dtype(),
+            "output_dtype": self._tangent_accumulate_dtype(),
+            "quadrature": self._default_quadrature(),
+            # Keep exact-zero blocks: the scatter mapping into
+            # K_extended assumes K's pattern never changes on a mesh.
+            "bsr_options": {"prune_numerical_zeros": False},
+        }
+
+        # Build common tangent integrate kwargs with extra values
+        _sd = self._integrand_scalar_dtype
+        _tangent_values = {"mu": _sd(self.mu), "kappa": _sd(self.kappa)}
+        _tangent_values.update(self._extra_integrate_values())
+        _tangent_fields = {
+            "u": self.u,
+            "du": mc["trial"],
+            "v": mc["test"],
+            "e": self._current_preprocessed_e,
+        }
+        if self._has_spatial_material:
+            _tangent_fields["material"] = self.material_field
+        _tangent_common = dict(
+            fields=_tangent_fields,
+            values=_tangent_values,
+            temporary_store=sc["tangent_tmp_store"],
+            **_k_integrate_kwargs,
+        )
+        _tangent_common.update(self._extra_integrate_kwargs())
+
+        _ptok = _prof.start("tangent_assembly")
+        # Values-only assembly (core/fast_assembly.py) for the supported
+        # configurations (the Nitsche hex field, the plain neo-Hookean
+        # field on P1 tets): writes the tangent straight into the fixed
+        # pattern, with this iteration's hybrid-tangent choice (C9).
+        # None -> fem.integrate below.
+        from .fast_assembly import values_only_tangent
+
+        _vo_tangent = values_only_tangent(self)
+        if _vo_tangent is not None:
+            K = _vo_tangent.assemble(self, skip_d2P=self._tangent_skip_d2P)
+        elif mc["K_extended"] is not None and mc["extended_differs"]:
+            # (The hanging-node extension, or a pattern grown by
+            # _finish_tangent.)
+            # Subsequent iterations: assemble into original K,
+            # then scatter values into the extended BSR.
+            mc["K"].values.zero_()
+            K_std = fem.integrate(
+                tangent_int,
+                output=mc["K"],
+                **_tangent_common,
+            )
+            mc["K"] = K_std
+            K_std = self._post_tangent_assembly(K_std)
+            from .condensation import scatter_to_extended
+
+            scatter_to_extended(
+                K_std,
+                mc["K_extended"],
+                mc["scatter_mapping"],
+                mc["actual_nnz_std"],
+                self.device,
+            )
+            K = mc["K_extended"]
+        else:
+            # First iteration (or no extension needed)
+            if mc["K"] is not None:
+                mc["K"].values.zero_()
+            K = fem.integrate(
+                tangent_int,
+                output=mc["K"],
+                **_tangent_common,
+            )
+            mc["K"] = K
+            K = self._post_tangent_assembly(K)
+
+            if mc["has_cond"] and mc["K_extended"] is None:
+                _block_type = K.values.dtype
+                from .condensation import extend_bsr_pattern
+
+                (
+                    mc["K_extended"],
+                    mc["scatter_mapping"],
+                    mc["actual_nnz_std"],
+                ) = extend_bsr_pattern(
+                    K,
+                    self._constraint_groups,
+                    _block_type,
+                    self.device,
+                )
+                mc["extended_differs"] = mc["scatter_mapping"] is not None
+                if mc["extended_differs"]:
+                    K = mc["K_extended"]
+
+        _prof.stop(_ptok)
+        # Hook for auxiliary tangent contributions (e.g. Nitsche boundary)
+        if _vo_tangent is None:
+            self._add_to_tangent(K)
+        self._add_diagonal_tangent(K)
+        K = self._finish_tangent(K)
+
+        if mc["has_cond"]:
+            from .condensation import condense_bsr_inplace
+
+            condense_bsr_inplace(K, self._constraint_groups, self.device)
+
+        # K and projector must share scalar type. b is float64 —
+        # project_linear_system would call bsr_mv(K, b_f64) → type mismatch
+        # if K is float32. Split into matrix projection and manual RHS masking.
+        _ptok = _prof.start("projection")
+        fem.normalize_dirichlet_projector(self.bd_matrix)
+        # Same result as fem.project_system_matrix, written per block on
+        # K's fixed pattern instead of rebuilding it (core/fast_assembly.py).
+        from .fast_assembly import project_system_matrix_values_only
+
+        project_system_matrix_values_only(K, self.bd_matrix, mc)
+        # The matrix actually solved (K_extended when the hanging-node
+        # pattern differs; mc["K"] then only holds the standard pattern).
+        mc["K_solved"] = K
+        _prof.stop(_ptok)
+        return K
 
     def forward(self, tape=None, on_load_step=None):
         """Solve nonlinear elasticity problem using Newton-Raphson with load stepping.
@@ -3134,6 +3164,22 @@ class AbstractField:
         ``_add_to_tangent``, keeps the values-only tangent (core/fast_assembly.py).
         """
         pass
+
+    def _finish_tangent(self, K):
+        """Hook: last tangent terms before condensation; returns the matrix to solve.
+
+        Called after ``_add_diagonal_tangent`` on both tangent paths
+        (values-only, or ``fem.integrate`` plus ``_add_to_tangent``).  Unlike
+        the hooks above it may need blocks outside K's pattern (couplings
+        between nodes that share no element): it returns K itself, or a matrix
+        on a larger pattern that holds K's values plus its terms.  A larger
+        matrix must also be recorded in the mesh cache as the extended pattern
+        (``K_extended``; ``scatter_mapping`` and ``actual_nnz_std`` from
+        ``condensation._build_scatter_mapping(mc["K"], K_extended)``;
+        ``extended_differs = True``), so that later iterations assemble into
+        it, with or without hanging-node constraints.  Default: K unchanged.
+        """
+        return K
 
     def _pre_newton_iteration(self, iteration):
         """Hook called at the start of each Newton iteration in step().

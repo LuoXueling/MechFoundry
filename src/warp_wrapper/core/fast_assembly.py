@@ -1792,7 +1792,9 @@ def cell_connectivity(geo):
 
 
 def _target_matrix(mc):
-    if mc["has_cond"] and mc["extended_differs"] and mc["K_extended"] is not None:
+    # K_extended: the hanging-node extension and any pattern grown later
+    # (AbstractField._finish_tangent); it exists only when it differs from K.
+    if mc["extended_differs"] and mc["K_extended"] is not None:
         return mc["K_extended"]
     return mc["K"]
 
