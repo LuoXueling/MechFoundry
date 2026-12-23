@@ -29,6 +29,10 @@ params = dotdict(
     update_damping_limit=0.0,
     ew_enabled=False,
     linear_solver="cg",
+    # Without line search the third Newton iterate is far out (residual 92x
+    # the first) and its f32 JAX-AMG solve (PBiCGStab + AMG, 2-D) needs 1154
+    # iterations on the deterministic hierarchy, past the default cap of 1000.
+    jaxamg_max_iters=3000,
     dirichlet_bcs_dict={
         lambda x, y: torch.isclose(x, torch.zeros_like(x)): 0.0,
     },
