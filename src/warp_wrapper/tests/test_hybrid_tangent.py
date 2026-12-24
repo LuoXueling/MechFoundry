@@ -202,3 +202,29 @@ def test_tape_refuses_placeholder_e(tmp_path):
     s.e.dof_values.requires_grad = True
     with pytest.raises(RuntimeError, match="does not hold this field's SDF"):
         s.step(tape=wp.Tape())
+
+
+def test_gpu_error_is_not_redone(tmp_path):
+    """A GPU error in the linear solve of an exact iteration ends the step at
+    once with the original exception: no Gauss-Newton redo, no wrapping."""
+    import core.abstract_field as af
+
+    s = _box(tmp_path)
+    orig = af.solve_linear_system
+    calls = []
+
+    def failing(K, b, **kw):
+        calls.append((s.newton_iteration, bool(s._tangent_skip_d2P)))
+        if not s._tangent_skip_d2P:
+            raise RuntimeError("CUDA error: out of memory")
+        return orig(K, b, **kw)
+
+    af.solve_linear_system = failing
+    try:
+        with pytest.raises(RuntimeError, match="^CUDA error: out of memory$"):
+            s.forward()
+    finally:
+        af.solve_linear_system = orig
+    # Iteration 0 (Gauss-Newton) solved; iteration 1 (exact) failed once.
+    assert calls == [(0, True), (1, False)]
+    assert s.newton_tangent_redos == 0
