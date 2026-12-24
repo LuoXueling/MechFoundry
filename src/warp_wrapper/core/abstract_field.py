@@ -1513,6 +1513,10 @@ class AbstractField:
                         self.log(
                             f"ERROR: Matrix-free CG failed at iteration {iteration}: {e}"
                         )
+                        from .gmg import is_gpu_error
+
+                        if is_gpu_error(e):
+                            raise
                         raise RuntimeError(
                             f"Matrix-free CG failed at Newton iteration {iteration}: {e}"
                         )
@@ -1573,6 +1577,16 @@ class AbstractField:
                             x0=self._masked_initial_guess(iteration),
                         )
                     except Exception as e:
+                        from .gmg import is_gpu_error
+
+                        if is_gpu_error(e):
+                            # Out of memory or a CUDA error: a redo with the
+                            # Gauss-Newton tangent would meet it again (or a
+                            # broken context), so end with the original error.
+                            self.log(
+                                f"ERROR: Linear solver failed at iteration {iteration}: {e}"
+                            )
+                            raise
                         if _can_redo:
                             _redo_gauss_newton = True
                             _cached_residual = None
