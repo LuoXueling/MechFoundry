@@ -472,8 +472,8 @@ class TransferOp:
                 not convex).  It reproduces any affine field, so a rigid
                 motion or a uniform strain carries over exactly, where a copy
                 shifts the node by the field's change over the gap.  Use it
-                for the state of a moving body (AdaptiveBody re-cuts, I4: a
-                copy of a spinning sphere's u inverted elements).  Keep
+                for the state of a moving body (re-cut meshes: a copy of a
+                spinning sphere's u inverted elements).  Keep
                 ``"nearest"`` for warm starts of a solve on a grown domain
                 and for bounded fields: when the domain grows by a leaf or
                 more across a free surface, the old solution's boundary layer
