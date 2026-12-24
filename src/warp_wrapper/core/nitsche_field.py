@@ -1206,6 +1206,9 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             self._qp_per_cell = qp_per_cell
             self._n_qp_elements = n_coarse_elems
             self._boundary_only_qps = False
+            # As in every quadrature branch: a rebuild must not keep the
+            # previous mesh's sub-cell chunks.
+            self._nitsche_chunks = []
             self._build_explicit_quadrature(
                 points_t, weights_t, n_coarse_elems, qp_per_cell
             )
@@ -1614,9 +1617,12 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         flat_buffer_bytes = n_boundary * max_qpc * 8 * 8 * 3 * 8
         # Budget: use the smaller of 25% of free VRAM and an absolute cap.
         # warp's fem.integrate allocates additional temporaries beyond this
-        # estimate, so cap at 6 GB to leave headroom.
-        free_vram, _ = torch.cuda.mem_get_info(device)
-        budget = min(int(free_vram * 0.25), 6 * 1024**3)
+        # estimate, so cap at 6 GB to leave headroom.  On the CPU (no VRAM
+        # to query) the cap alone applies.
+        budget = 6 * 1024**3
+        if str(device).startswith("cuda"):
+            free_vram, _ = torch.cuda.mem_get_info(device)
+            budget = min(int(free_vram * 0.25), budget)
 
         # Allow tests to force a specific path
         _force = self.params.get("_force_chunked", None)

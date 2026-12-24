@@ -2870,11 +2870,12 @@ def dense_supported(hier, spec: Optional[CutSpec], grow: str = "interp_far") -> 
     return len(spec.requests) <= MAX_REQUESTS
 
 
-def _dense_leaves(hier, spec: CutSpec):
-    """``(codes, levels)`` of the cut of ``spec`` from the dense masks (steps
-    1-3 of ``build_cut``), or None when the hierarchy must grow (the host
-    path grows it).  Raises like ``_split_sets`` for band cells the spec
-    would coarsen."""
+def _dense_masks(hier, spec: CutSpec):
+    """Steps 1-3 of ``build_cut`` on dense masks, with no host read:
+    ``(flags, bad, need)``, the split flags of levels ``0..D-1``
+    (``_level_offsets``) and the per-level counts of band cells left unsplit
+    and of split cells the hierarchy must grow.  The kernels run on torch's
+    current stream."""
     D, B = hier.depth, hier.base_level
     dev = hier.device
     wdev = wp.device_from_torch(dev)
@@ -2908,6 +2909,20 @@ def _dense_leaves(hier, spec: CutSpec):
         wp.launch(_k_balance, dim=8**l, device=wdev, stream=stream, inputs=[
             l, offs[l], offs[l - 1] if l > 0 else 0, wf, 1 if l > 0 else 0,
             1 if l >= B else 0, mode, hc, hn, h0, wneed])
+    return flags, bad, need
+
+
+def _dense_leaves(hier, spec: CutSpec, masks=None):
+    """``(codes, levels)`` of the cut of ``spec`` from the dense masks
+    (``_dense_masks``, or ``masks`` built by it), or None when the hierarchy
+    must grow (the host path grows it).  Raises like ``_split_sets`` for band
+    cells the spec would coarsen."""
+    D = hier.depth
+    dev = hier.device
+    wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+    flags, bad, need = _dense_masks(hier, spec) if masks is None else masks
+    total = int(flags.numel())
     info = torch.cat([bad.long(), need.long(), flags.sum().reshape(1).long()]).tolist()
     nbad = info[:D]
     if any(nbad):
@@ -2924,7 +2939,7 @@ def _dense_leaves(hier, spec: CutSpec):
     lvls = torch.empty(cap, dtype=torch.int32, device=dev)
     count = torch.zeros(1, dtype=torch.int32, device=dev)
     wp.launch(_k_dense_leaves, dim=total, device=wdev, stream=stream, inputs=[
-        D, wf, _wt(codes, wp.int64), _wt(lvls, wp.int32), _wt(count, wp.int32), cap])
+        D, _wt(flags, wp.uint8), _wt(codes, wp.int64), _wt(lvls, wp.int32), _wt(count, wp.int32), cap])
     n = int(count.item())
     if n != cap:
         raise RuntimeError(f"dense cut: {n} leaves, expected {cap}")

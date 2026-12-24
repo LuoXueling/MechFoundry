@@ -579,3 +579,151 @@ def test_capped_chunks_same_solution(tmp_path):
                for c in b._nitsche_chunks)
     ua, ub = a.u.dof_values.numpy(), b.u.dof_values.numpy()
     assert np.linalg.norm(ua - ub) <= 1e-5 * np.linalg.norm(ua)
+
+
+def _cpu_sphere_subcell_solver(tmp, **extra):
+    """A small sphere with sub-cell quadrature on the CPU (no CUDA needed)."""
+    from tests.test_octree_mesh import make_uniform_hex_mesh
+    from core.nitsche_field import NitscheNeoHookean
+
+    n = 8
+    nodes, el = make_uniform_hex_mesh(n, n, n, [-1, -1, -1], [1, 1, 1])
+    nodes = torch.as_tensor(nodes, dtype=torch.float32)
+
+    def sdf(p):
+        return p.norm(dim=-1) - 0.6
+
+    params = {
+        "output_root": tmp, "device": "cpu",
+        "octree_mesh": {"nodes": nodes, "elements": torch.as_tensor(el).long(),
+                        "sdf": sdf(nodes), "domain_length": 2.0},
+        "phase_field_epsilon": 0.5 * 2.0 / n,
+        "geometric_func": lambda p: sdf(p.float()).unsqueeze(-1),
+        "dirichlet_bcs_dict": {(lambda x, y, z: z < -0.3): 0.0},
+        "neumann_bcs_dict": {(lambda x, y, z: z > 0.3): (0.0, 0.0, -0.02)},
+        **_OVERRIDES,
+        "cg_backend_assembled": "native",
+    }
+    params.update(extra)
+    return NitscheNeoHookean(CONFIG, override_params=params)
+
+
+@pytest.mark.parametrize("force_chunked", [None, True])
+def test_subcell_quadrature_on_cpu(tmp_path, force_chunked):
+    """The sub-cell builder runs without CUDA (its dispatch budget queried
+    free VRAM unconditionally), and a rebuild on the Gauss path drops the
+    previous sub-cell chunks."""
+    s = _cpu_sphere_subcell_solver(str(tmp_path), _force_chunked=force_chunked)
+    assert s._boundary_elem_indices.numel() > 0
+    assert s._qp_uses_child
+    assert (len(s._nitsche_chunks) > 1) == bool(force_chunked)
+    s.params["geometric_func"] = None
+    s._rebuild_nitsche_state()
+    assert s._nitsche_chunks == []
+    assert not s._boundary_only_qps
+
+
+def _grow_pattern(field, K, keys):
+    """``K`` plus zero blocks at ``keys`` (row * ncol + col), recorded in the
+    mesh cache as the extended pattern (``AbstractField._finish_tangent``)."""
+    from warp.sparse import bsr_set_from_triplets, bsr_zeros
+
+    from core.condensation import _build_scatter_mapping
+
+    mc = field._mesh_cache
+    nnz = int(K.nnz_sync())
+    offs = wp.to_torch(K.offsets).long()
+    rows = torch.repeat_interleave(torch.arange(K.nrow, device=offs.device), offs[1:] - offs[:-1])
+    cols = wp.to_torch(K.columns)[:nnz].long()
+    vals = wp.to_torch(K.values)[:nnz]
+    zeros = torch.zeros((keys.numel(),) + tuple(vals.shape[1:]), dtype=vals.dtype, device=vals.device)
+    K_new = bsr_zeros(K.nrow, K.ncol, K.values.dtype, device=K.values.device)
+    bsr_set_from_triplets(
+        K_new,
+        wp.from_torch(torch.cat([rows, keys // K.ncol]).to(torch.int32).contiguous(), dtype=wp.int32),
+        wp.from_torch(torch.cat([cols, keys % K.ncol]).to(torch.int32).contiguous(), dtype=wp.int32),
+        wp.from_torch(torch.cat([vals, zeros]).contiguous(), dtype=K.values.dtype),
+        prune_numerical_zeros=False,
+    )
+    mc["scatter_mapping"], mc["actual_nnz_std"] = _build_scatter_mapping(mc["K"], K_new)
+    mc["K_extended"] = K_new
+    mc["extended_differs"] = True
+    return K_new
+
+
+@pytest.mark.parametrize("values_only", [True, False])
+def test_finish_tangent_hook(tmp_path, monkeypatch, values_only):
+    """``_finish_tangent`` runs once per assembled Newton iteration on both
+    tangent paths; returning K keeps the solve bit for bit, and a matrix on a
+    larger pattern (couplings between nodes that share no element, on a mesh
+    without hanging nodes) is adopted: later iterations assemble into it."""
+    import core.fast_assembly as fa
+
+    used = []
+    real = fa.values_only_tangent
+
+    def tangent(f):
+        vo = real(f) if values_only else None
+        used.append(vo is not None)
+        return vo
+
+    monkeypatch.setattr(fa, "values_only_tangent", tangent)
+
+    def solve(tag, hook=None):
+        s = _cpu_sphere_subcell_solver(str(tmp_path / tag), geometric_func=None)
+        assert not s._mesh_cache["has_cond"]
+        if hook is not None:
+            s._finish_tangent = lambda K: hook(s, K)
+        s.forward()
+        return s
+
+    base = solve("base")
+    calls = []
+
+    def same(s, K):
+        calls.append(K)
+        return K
+
+    a = solve("same", same)
+    assert len(calls) == len(a.line_search_alphas) > 0  # one per Newton update
+    assert np.array_equal(a.u.dof_values.numpy(), base.u.dof_values.numpy())
+    assert a.newton_iterations == base.newton_iterations
+
+    grown = []
+
+    def grow(s, K):
+        mc = s._mesh_cache
+        if not grown:
+            n = K.nrow
+            keys = torch.tensor([0 * n + (n - 1), (n - 1) * n + 0], device=wp.to_torch(K.values).device)
+            grown.append((int(K.nnz_sync()), _grow_pattern(s, K, keys)))
+            return grown[0][1]
+        assert K is mc["K_extended"] is grown[0][1]
+        assert int(K.nnz_sync()) == grown[0][0] + 2
+        return K
+
+    b = solve("grow", grow)
+    assert grown and b._mesh_cache["K_solved"] is grown[0][1]
+    assert b.newton_iterations == base.newton_iterations
+    ub, u0 = b.u.dof_values.numpy(), base.u.dof_values.numpy()
+    assert np.abs(ub - u0).max() <= 1e-12 * np.abs(u0).max()
+    assert all(u == values_only for u in used)
+
+
+def test_line_search_sees_can_redo(tmp_path):
+    """``NewtonLineSearch.can_redo`` tells a custom line search whether a
+    failure is recoverable: False on the first (Gauss-Newton) iteration, True
+    on the exact-tangent iterations of the hybrid Nitsche tangent, where a
+    failed search makes step() redo the iteration with the Gauss-Newton
+    tangent."""
+    s = _cpu_sphere_subcell_solver(str(tmp_path), geometric_func=None)
+    seen, real = [], s._line_search
+
+    def search(ls):
+        seen.append(ls.can_redo)
+        return real(ls)
+
+    s._line_search = search
+    s.forward()
+    assert len(seen) >= 2
+    assert seen == [False] + [True] * (len(seen) - 1)

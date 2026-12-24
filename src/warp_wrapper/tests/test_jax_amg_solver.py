@@ -63,6 +63,10 @@ def test_jaxamg_block_config_is_independent_and_has_safe_coarse_floor():
     assert jax_amg_solver.jaxamg_config(2, use_mixed_precision=False)["solver"][
         "tolerance"
     ] == 2.0e-4
+    # 2-D set-ups are reproducible (AMGX's deterministic aggregation); 3-D
+    # keeps AMGX's default.
+    assert config_2d["determinism_flag"] == 1
+    assert "determinism_flag" not in config
 
 
 def test_jaxamg_f32_config_uses_its_precision_appropriate_tolerance():

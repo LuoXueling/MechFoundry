@@ -79,6 +79,14 @@ def jaxamg_config(
         preconditioner = config["solver"]["preconditioner"]
         preconditioner["selector"] = "SIZE_4"
         preconditioner["smoother"]["relaxation_factor"] = 0.8
+        # AMGX's aggregation selectors race on the GPU unless asked not to:
+        # the same matrix gives a different hierarchy, and so a different
+        # solution, on every set-up.  The 2-D right-boundary force example
+        # (f32) depends on it -- at its third Newton iteration identical K and
+        # b converged in 487-800 iterations or stalled, 5 of 15 runs.  With
+        # the flag every set-up, and so every run, is the same.  3-D keeps
+        # AMGX's default.
+        config["determinism_flag"] = 1
     if not use_mixed_precision:
         config["solver"]["tolerance"] = 5.0e-6
         if block_dim == 2:
