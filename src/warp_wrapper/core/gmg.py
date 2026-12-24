@@ -84,7 +84,11 @@ Tolerances default to JAX-AMG's (5e-6 relative in float32, 1e-6 in float64,
 relative to ``‖b − K x₀‖`` as AMGX's ``RELATIVE_INI``), so the backends stop at
 the same accuracy.  If GMG fails (no octree mesh, a non-SPD level, no
 convergence within ``maxiter``) the solve is redone with ``gmg_fallback``
-(default ``"amgx"``) and the reason is logged once per mesh.
+(default ``"amgx"``) and the reason is logged once per mesh.  GPU errors
+(:func:`is_gpu_error`: out of device memory, a CUDA error, a failed Warp
+allocation) are not GMG failures and are raised: the fallback backend runs on
+the same device and would meet them again, or, after a sticky CUDA error,
+compute on a broken context.
 
 Parameters read from the field (all optional):
 ``gmg_options`` (dict of :class:`~.gmg.GMGOptions` fields), ``gmg_tol``,
@@ -134,6 +138,7 @@ __all__ = [
     "GMGHierarchy",
     "solve_gmg",
     "IndefinitePreconditioner",
+    "is_gpu_error",
     "parity_prolongation_triplets",
     "slave_expansion",
     "coarse_pattern",
@@ -1971,6 +1976,26 @@ def make_cache(field):
     }
 
 
+# Text of GPU errors raised as plain RuntimeErrors: torch's ("CUDA error: an
+# illegal memory access was encountered", "CUDA out of memory", cuBLAS's
+# "CUDA error: CUBLAS_STATUS_ALLOC_FAILED ..."), Warp's allocators ("Failed to
+# allocate N bytes on device 'cuda:0'") and ``wp.config.verify_cuda``'s check
+# after each launch ("CUDA error detected: 2").
+_GPU_ERROR_TEXT = ("CUDA error", "out of memory", "illegal memory access", "Failed to allocate")
+
+
+def is_gpu_error(e: BaseException) -> bool:
+    """Is ``e`` a GPU error (out of device memory, a CUDA error, a failed Warp
+    allocation) rather than a failure of the multigrid itself (a Lanczos
+    breakdown, a coarse matrix that is not positive definite, ...)?"""
+    if isinstance(e, torch.OutOfMemoryError):
+        return True
+    accelerator_error = getattr(torch, "AcceleratorError", None)  # torch >= 2.8
+    if accelerator_error is not None and isinstance(e, accelerator_error):
+        return True
+    return isinstance(e, RuntimeError) and any(t in str(e) for t in _GPU_ERROR_TEXT)
+
+
 def _log(cache, msg):
     f = cache.get("field_ref")
     f = f() if f is not None else None
@@ -2053,6 +2078,8 @@ def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None, ra
         cache["timings"]["update_detail"] = dict(h._timings)
         return True
     except Exception as e:  # noqa: BLE001 - every GMG failure falls back
+        if is_gpu_error(e):
+            raise  # not a GMG failure: the fallback runs on the same device
         if raise_errors:
             cache["force_full"] = True
             raise
@@ -2096,7 +2123,8 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
     """GMG-preconditioned Krylov solve of ``K x = b``.
 
     Returns ``du`` (vector array in the outer precision) or ``None`` when GMG
-    is unavailable or failed; the caller then uses the fallback backend.
+    is unavailable or failed; the caller then uses the fallback backend.  GPU
+    errors (:func:`is_gpu_error`) are raised.
     """
     if cache is None or cache.get("disabled"):
         return None
@@ -2133,6 +2161,8 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                     relative_to_initial=True, info=info,
                 )
             except RuntimeError as e:
+                if is_gpu_error(e):
+                    raise
                 err = e
             if err is None and info.get("converged"):
                 break
@@ -2157,6 +2187,8 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                 try:
                     update(cache, K, lanczos_steps=steps, raise_errors=True)
                 except Exception as e2:  # noqa: BLE001
+                    if is_gpu_error(e2):
+                        raise
                     _log(cache, f"[GMG] λmax re-estimate failed ({type(e2).__name__}: {e2})")
                     break
                 continue
@@ -2165,6 +2197,8 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
             raise err
         t_solve = time.perf_counter() - t0
     except Exception as e:  # noqa: BLE001
+        if is_gpu_error(e):
+            raise
         _log(cache, f"[GMG] solve failed ({type(e).__name__}: {e}); using '{cache['fallback']}'")
         cache["last"] = {"failed": str(e)}
         cache["history"].append(dict(cache["last"]))
