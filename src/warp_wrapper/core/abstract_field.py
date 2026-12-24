@@ -2182,8 +2182,10 @@ class AbstractField:
         - ``"gd"``: Gradient descent for unconstrained problems where
           constraints are baked into the objective as soft penalties.
 
-        Each iteration: forward solve (with tape) -> objective + backward ->
-        [constraint eval + backward (MMA only)] -> update -> clamp.
+        Each iteration: J and dJ/de (``_evaluate_design``: forward solve with
+        tape -> objective + backward) -> [constraint eval + backward (MMA
+        only)] -> update (``_gd_update`` + ``_post_optimizer_step``,
+        or the MMA step) -> clamp.
 
         Convergence criteria (both backends):
         - Skip checking in the first 20 iterations.
@@ -2196,13 +2198,6 @@ class AbstractField:
         max_iters = int(self.params.get("max_optimize_iters", 1000))
         rel_tol = float(self.params.get("optimize_relative_tol", 1e-4))
         n_e = self.e_space.node_count()
-        n_nodes = self.space.node_count()
-        _design_scalar = (
-            self.design_dtype._wp_scalar_type_
-            if hasattr(self.design_dtype, "_wp_scalar_type_")
-            else self.design_dtype
-        )
-        vecd_type = wp.types.vector(length=self._design_dim, dtype=_design_scalar)
         save_freq = int(self.params.get("output_per_optimize_step", 1))
 
         if optimizer_type == "gd":
@@ -2287,73 +2282,25 @@ class AbstractField:
         for it in range(max_iters):
             self._optimize_iteration = it
             self.log(f"===== Optimization Iteration {it} =====")
-            # 1. Forward + tape + backward for objective
-            tape = wp.Tape()
-            self.e.dof_values.requires_grad = True
-            try:
-                self.step(tape=tape)
-            except Exception as e:
-                self._optimize_failed_iteration = it
-                self.save(time=it)
-                self.finalize()
-                import time
-
-                time.sleep(1)
-                raise e
-            # Refresh node counts AFTER step() in case a deferred
-            # remesh swapped in a different-sized mesh at the start
-            # of step() (e.g. ShapeOptTrimmed adaptive remeshing).
+            # 1-3. J and dJ/de for the current design (forward + tape +
+            # backward by default; see _evaluate_design).
+            obj_val, tape = self._evaluate_design(it)
+            # Refresh node counts AFTER the evaluation in case a deferred
+            # remesh swapped in a different-sized mesh at its start
+            # (e.g. ShapeOptTrimmed adaptive remeshing).
             # No-op for fixed-topology subclasses.
             n_e = self.e_space.node_count()
-            n_nodes = self.space.node_count()
-
-            # 2. Record objective on the tape
-            with tape:
-                obj = self._objective_function(tape)
-
-            # 3. Backward for objective
-            self.log(f"Backward for objective")
-            tape.zero()
-            self.e.dof_values.grad.zero_()
-            tape.backward(loss=obj)
-            self._post_tape_backward()
-            obj_val = float(obj.numpy()[0])
             obj_grad = wp.clone(self.e.dof_values.grad)
 
             if optimizer_type == "gd":
-                # Mask gradient by _e_free_mask
-                _obj_grad = wp.zeros(n_nodes, dtype=vecd_type, device=self.device)
-                wp.utils.array_cast(in_array=obj_grad, out_array=_obj_grad)
-                wp.launch(
-                    _mask_inplace,
-                    dim=n_e,
-                    inputs=[_obj_grad, self._e_free_mask],
-                    device=self.device,
-                )
-                wp.utils.array_cast(in_array=_obj_grad, out_array=obj_grad)
-                max_abs_grad = float(wp.to_torch(obj_grad).abs().max()) if n_e else 0.0
-                if gd_lr_auto is not None:
-                    # Every update: the rate is sized from this iteration's
-                    # gradient (the previous rate is the fallback).
-                    gd_lr = wp.float64(self._gd_lr_auto_choose(
-                        it, float(gd_lr), max_abs_grad, gd_lr_auto))
-                self._optimize_steps.append({
-                    "iteration": it, "max_abs_grad": max_abs_grad,
-                    "max_move": float(gd_lr) * max_abs_grad,
-                    # The rate is only worth recording when it can change.
-                    **({"gd_lr": float(gd_lr)} if gd_lr_auto is not None else {}),
-                })
-
-                self._pre_optimizer_step(it)
-
-                # Simple gradient descent: e -= lr * grad
-                fem.linalg.array_axpy(
-                    x=obj_grad, y=self.e.dof_values, alpha=-float(gd_lr)
-                )
-
+                gd_lr = self._gd_update(it, obj_grad, gd_lr, gd_lr_auto)
                 self._post_optimizer_step(it)
             else:
                 # MMA path: also backward for constraints
+                if constraint_fns and tape is None:
+                    raise ValueError(
+                        "optimizer='mma' records its constraints on the tape of "
+                        "the design evaluation; this evaluation returned none")
                 c_vals = []
                 c_grads = []
                 for i, c_fn in enumerate(constraint_fns):
@@ -2367,25 +2314,9 @@ class AbstractField:
                     c_grads.append(wp.clone(self.e.dof_values.grad))
 
                 # Mask gradients by _e_free_mask
-                _obj_grad = wp.zeros(n_nodes, dtype=vecd_type, device=self.device)
-                wp.utils.array_cast(in_array=obj_grad, out_array=_obj_grad)
-                wp.launch(
-                    _mask_inplace,
-                    dim=n_e,
-                    inputs=[_obj_grad, self._e_free_mask],
-                    device=self.device,
-                )
-                wp.utils.array_cast(in_array=_obj_grad, out_array=obj_grad)
+                self._mask_design_gradient(obj_grad)
                 for cg in c_grads:
-                    _c_grad = wp.zeros(n_nodes, dtype=vecd_type, device=self.device)
-                    wp.utils.array_cast(in_array=cg, out_array=_c_grad)
-                    wp.launch(
-                        _mask_inplace,
-                        dim=n_e,
-                        inputs=[_c_grad, self._e_free_mask],
-                        device=self.device,
-                    )
-                    wp.utils.array_cast(in_array=_c_grad, out_array=cg)
+                    self._mask_design_gradient(cg)
 
                 # MMA step
                 self.log("Performing MMA step")
@@ -3020,6 +2951,113 @@ class AbstractField:
         parent nodes when geometric_func provides QP SDF directly).
         """
         pass
+
+    def _evaluate_design(self, iteration):
+        """Hook of ``optimize()``: J and dJ/de for the current design.
+
+        Returns ``(J, tape)``: the objective as a float, with dJ/de left in
+        ``self.e.dof_values.grad`` (unmasked; ``optimize()`` applies
+        ``_e_free_mask``).  ``tape`` is the Warp tape the MMA path records its
+        constraints on.  An evaluation without a tape returns ``None``: MMA
+        with constraints refuses it, and GCMMA's inner evaluations re-run
+        ``step()`` and ``_objective_function`` rather than this hook, so such an
+        evaluation should drive gradient descent only.
+
+        Default: the forward solve recorded on a tape (``step``), the objective
+        on the same tape (``_objective_function``), ``tape.backward`` and the
+        ``_post_tape_backward`` hook.  A failed solve saves the state that
+        failed, finalizes the outputs and re-raises.  Override to obtain J and
+        its gradient another way.
+        """
+        tape = wp.Tape()
+        self.e.dof_values.requires_grad = True
+        try:
+            self.step(tape=tape)
+        except Exception as e:
+            self._abort_optimize_iteration(iteration, e)
+
+        with tape:
+            obj = self._objective_function(tape)
+
+        self.log(f"Backward for objective")
+        tape.zero()
+        self.e.dof_values.grad.zero_()
+        tape.backward(loss=obj)
+        self._post_tape_backward()
+        return float(obj.numpy()[0]), tape
+
+    def _abort_optimize_iteration(self, iteration, exc):
+        """Save the state an optimization iteration failed in, finalize, re-raise.
+
+        Always re-raises ``exc``, the original failure.  An error in ``save()``
+        or ``finalize()`` on the way is logged, not raised, so that it cannot
+        hide the original one.
+        """
+        self._optimize_failed_iteration = iteration
+        for what, write in (
+            ("save", lambda: self.save(time=iteration)),
+            ("finalize", self.finalize),
+        ):
+            try:
+                write()
+            except Exception as err:
+                self.log(
+                    f"Optimization iteration {iteration} failed ({exc!r}); "
+                    f"{what}() then failed too: {err!r}"
+                )
+        import time
+
+        time.sleep(1)
+        raise exc
+
+    def _mask_design_gradient(self, grad):
+        """Zero ``grad`` (in place) at the design nodes ``_e_free_mask`` freezes."""
+        _design_scalar = (
+            self.design_dtype._wp_scalar_type_
+            if hasattr(self.design_dtype, "_wp_scalar_type_")
+            else self.design_dtype
+        )
+        vecd_type = wp.types.vector(length=self._design_dim, dtype=_design_scalar)
+        _grad = wp.zeros(self.space.node_count(), dtype=vecd_type, device=self.device)
+        wp.utils.array_cast(in_array=grad, out_array=_grad)
+        wp.launch(
+            _mask_inplace,
+            dim=self.e_space.node_count(),
+            inputs=[_grad, self._e_free_mask],
+            device=self.device,
+        )
+        wp.utils.array_cast(in_array=_grad, out_array=grad)
+
+    def _gd_update(self, iteration, grad, gd_lr, gd_lr_auto):
+        """One gradient-descent update of the design: ``e -= gd_lr * grad``.
+
+        ``grad`` (dJ/de) is masked in place by ``_e_free_mask``; with
+        ``gd_lr_auto`` (the setup from ``_gd_lr_auto_setup``) the rate is sized
+        from its largest entry (``_gd_lr_auto_choose``).  The step is recorded
+        in ``_optimize_steps`` and bracketed by the ``_pre_optimizer_step``
+        hook; ``_post_optimizer_step`` (re-initialization, remeshing) is the
+        caller's next call.  Returns the rate used (a ``wp.float64``).
+        """
+        n_e = self.e_space.node_count()
+        self._mask_design_gradient(grad)
+        max_abs_grad = float(wp.to_torch(grad).abs().max()) if n_e else 0.0
+        if gd_lr_auto is not None:
+            # Every update: the rate is sized from this iteration's
+            # gradient (the previous rate is the fallback).
+            gd_lr = wp.float64(self._gd_lr_auto_choose(
+                iteration, float(gd_lr), max_abs_grad, gd_lr_auto))
+        self._optimize_steps.append({
+            "iteration": iteration, "max_abs_grad": max_abs_grad,
+            "max_move": float(gd_lr) * max_abs_grad,
+            # The rate is only worth recording when it can change.
+            **({"gd_lr": float(gd_lr)} if gd_lr_auto is not None else {}),
+        })
+
+        self._pre_optimizer_step(iteration)
+
+        # Simple gradient descent: e -= lr * grad
+        fem.linalg.array_axpy(x=grad, y=self.e.dof_values, alpha=-float(gd_lr))
+        return gd_lr
 
     def _gd_lr_auto_setup(self):
         """``(fraction, length, length_name)`` when gd_lr_auto is on, else None.
