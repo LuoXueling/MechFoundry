@@ -24,6 +24,7 @@ Two integration zones (same as the Nitsche residual):
 
 import copy
 import os
+from typing import NamedTuple, Optional
 
 import numpy as np
 import torch
@@ -1127,6 +1128,28 @@ class ShapeOpt(NitscheNeoHookean):
 # ---------------------------------------------------------------------------
 
 
+class DesignEvaluation(NamedTuple):
+    """What a ``ShapeOptTrimmed.design_evaluator`` returns for one design.
+
+    All tensors are torch tensors over the outer nodes (``self.e``), in the
+    order of ``self.e.dof_values``.
+
+    ``objective``: J, a float.
+    ``grad_sdf``: dJ/dSDF.
+    ``grad_phi``: dJ/d(hidden phi), the interior sensitivity read by the
+    hidden-phi update; ``None`` outside phase-field mode.
+    ``fixed``: bool, nodes the gradient step may not move.
+    ``reinit_fixed``: bool, nodes whose SDF the re-initialization keeps (the
+    BC regions).
+    """
+
+    objective: float
+    grad_sdf: torch.Tensor
+    grad_phi: Optional[torch.Tensor]
+    fixed: torch.Tensor
+    reinit_fixed: torch.Tensor
+
+
 class ShapeOptTrimmed(ShapeOpt):
     """Shape optimization with a full-mesh SDF design variable and a
     trimmed-mesh inner FEM solver.
@@ -1574,6 +1597,76 @@ class ShapeOptTrimmed(ShapeOpt):
         (``vtu/``), and optionally surface meshes (``surface_vtu/``,
         ``surface_glb/``) extracted via MC from the cleaned background
         grid.  Log entries record SE, Vol, Total loss, and timing.
+
+    ----------------------------------------------------------------
+    4. Design-update pieces and the evaluation hook
+    ----------------------------------------------------------------
+    The design machinery above is a set of methods that can be called on
+    their own, and the analysis (A-G: the inner static solve, objective and
+    adjoint) sits behind one hook.  Another evaluator of J and dJ/dSDF -- a
+    different analysis of the same outer design -- can therefore reuse the
+    whole design update.
+
+    **The hook.**  ``optimize()`` gets J and dJ/de from
+    ``_evaluate_design(iteration) -> (J, tape)``
+    (``AbstractField``; override it in a subclass for full control).  Here it
+    is the static inner evaluation unless ``design_evaluator`` is set, as a
+    method of a subclass or as any callable on the instance (composition)::
+
+        problem.design_evaluator = evaluator.evaluate
+        # evaluate(iteration) -> DesignEvaluation(
+        #     objective,      # J, float
+        #     grad_sdf,       # dJ/dSDF, torch, over the outer nodes
+        #     grad_phi,       # dJ/d(hidden phi) or None (phase-field mode)
+        #     fixed,          # bool: nodes the gradient step may not move
+        #     reinit_fixed)   # bool: nodes the reinit keeps (BC regions)
+
+    The evaluator sees the design as ``problem.e.dof_values`` (outer SDF) on
+    the outer mesh (``problem._prev_octree_nodes`` / ``_prev_octree_elements``,
+    physical units), with ``problem._epsilon`` and, in phase-field mode,
+    ``problem._hidden_phi``.  Before it runs, the pending remesh is installed;
+    ``problem._design_remeshed`` says whether that replaced the outer mesh
+    (what ``_sync_inner(remeshed)`` takes).  Its output is checked:
+    ``fixed`` and ``reinit_fixed`` bool of shape ``(n_outer,)`` on
+    ``problem.device``, ``grad_sdf`` of the shape of ``e.dof_values`` on the
+    same device, ``grad_phi`` ``(n_outer,)`` or ``None``; anything else is a
+    ``ValueError``.  No tape is returned, so the hook needs
+    ``optimizer="gd"`` (anything else is refused), and
+    ``LatentShapeOpt.optimize()``, its own loop, refuses it too.  With the
+    hook set, ``step()`` and ``_post_tape_backward()`` are not called, so a
+    subclass override of either does not run.  A failure in the evaluator
+    or in installing its result saves, finalizes and re-raises the original
+    error.  ``save()`` writes the inner solve's fields only once there is an
+    inner solver (``_sync_inner``); without one it writes the outer SDF and
+    hidden phi.
+
+    **The pieces**, in the order an iteration runs them:
+
+    * ``_apply_pending_remesh() -> bool``: install the outer octree built by
+      the last update; carry the hidden phi over by the keyed ``TransferOp``
+      (``_carry_over_hidden_phi_parent_interp``).
+    * ``_snapshot_design_for_save()``: keep the evaluated design for ``save()``.
+    * (static evaluation) ``_sync_inner(remeshed)``, the inner ``step``,
+      ``_objective_function``, the tape backward and ``_post_tape_backward``.
+    * ``_set_design_masks(fixed, reinit_fixed)``: the gradient step's freeze
+      mask and the reinit's BC mask.
+    * ``_init_bc_preservation()``: first call only, the frozen background
+      mask and the graft/zip patch.
+    * ``_set_design_gradient(grad_sdf, grad_phi=None)``: dJ/dSDF into
+      ``e.dof_values.grad`` (interior zeroed in phase-field mode) and the
+      hidden-phi sensitivity.
+    * ``_gd_update(iteration, grad, gd_lr, gd_lr_auto) -> gd_lr``
+      (``AbstractField``): free-node mask, ``gd_lr_auto``, ``e -= gd_lr * grad``.
+    * ``_post_optimizer_step(iteration)`` (remeshing mode) ->
+      ``_post_optimizer_step_remesh_impl``, which runs:
+
+      - ``_pf_update_and_filter(iteration) -> (voids, affected_elem_mask)``:
+        hidden-phi update, thin-feature filter, whether voids nucleate;
+      - ``_design_to_bg_grid(voids, affected_elem_mask) -> grid``: the SDF on
+        the background grid, BC region frozen;
+      - ``_reinit_bg_grid(grid) -> grid``: Sussman or MC re-initialization;
+      - ``_remesh_from_bg_grid(grid, voids)``: the new outer octree, left
+        pending; post-void reset of the hidden phi.
     """
 
     def __init__(self, config_module, override_params=None):
@@ -1720,44 +1813,138 @@ class ShapeOptTrimmed(ShapeOpt):
 
     @_prof.timed("trimmed_step")
     def step(self, tape=None):
-        """Sync outer SDF to inner, then solve on trimmed mesh."""
-        # Apply any deferred outer remesh from the previous iter's
-        # _post_optimizer_step_remesh_impl.  Doing it here (not in post_opt)
-        # lets save() run between iters on a consistent OLD outer+inner
-        # snapshot, and avoids the redundant inner reinit that
-        # _sync_inner_after_remesh used to do — the normal inner rebuild
-        # below already picks up the new outer via orig_mesh.
-        pending = getattr(self, "_pending_remesh_octree", None)
-        if pending is not None:
-            self._pending_remesh_octree = None
-            self.reinit_with_sdf(pending)
-            # reinit_with_sdf re-allocated self.e (fresh Warp array); the
-            # optimize loop's line ``self.e.dof_values.requires_grad = True``
-            # already fired BEFORE this step() was called, so the new array
-            # needs it set again or the next ``.grad.zero_()`` hits None.
-            self.e.dof_values.requires_grad = True
-            n_new = int(self.e_space.node_count())
-            n_old = int(self._pending_remesh_n_old)
-            self.log(
-                f"  Remesh: outer octree {n_old} → {n_new} nodes "
-                f"(applied deferred remesh at step() start)"
-            )
-            # PF mode: carry ``_hidden_phi`` from the OLD outer mesh onto
-            # the NEW outer mesh using a minimal-change policy:
-            #   • Nodes that exist in both meshes (same bg-lattice index)
-            #     copy the old ``_hidden_phi`` verbatim — no interp loss
-            #     for carried-over dips.
-            #   • Nodes that are new (refined positions not present in
-            #     old octree) get parent-element trilinear interpolation
-            #     from the OLD element containing them.  This keeps
-            #     refined boundary/void-wall nodes aligned with the old
-            #     element's nodal phi rather than washing them out
-            #     against a dense bg-grid baseline.
-            stash = getattr(self, "_pending_old_hidden_phi_stash", None)
-            if stash is not None and self._use_phase_field_design():
-                self._carry_over_hidden_phi_parent_interp(stash)
-                self._pending_old_hidden_phi_stash = None
+        """Sync outer SDF to inner, then solve on trimmed mesh.
 
+        The design-side pieces (``_apply_pending_remesh``,
+        ``_snapshot_design_for_save``) followed by the static inner evaluation's
+        forward half (``_sync_inner``, then the inner ``ShapeOpt.step``).
+        """
+        remeshed = self._apply_pending_remesh()
+        self._snapshot_design_for_save()
+        self._sync_inner(remeshed)
+        self._inner.current_load_scale = self.current_load_scale
+        self._inner.step(tape=tape)
+
+    # The "evaluate J and dJ/dθ" hook: None runs the static inner ShapeOpt.
+    # A callable ``design_evaluator(iteration) -> DesignEvaluation``: a method
+    # of a subclass, or any callable set on the instance.
+    design_evaluator = None
+
+    def _evaluate_design(self, iteration):
+        """J and dJ/dSDF for the current outer design (``optimize()``'s hook).
+
+        With ``design_evaluator`` unset: ``step()`` on a tape, the inner
+        objective and its adjoint, as ``AbstractField._evaluate_design``.
+
+        With ``design_evaluator`` set: the design-side half of ``step()``
+        (``_apply_pending_remesh``, ``_snapshot_design_for_save``), then
+        ``design_evaluator(iteration)``, which returns a
+        ``DesignEvaluation``; its masks and gradients are installed with
+        ``_set_design_masks``, ``_init_bc_preservation`` and
+        ``_set_design_gradient``, after ``_check_design_evaluation``.  No tape
+        is returned, so ``optimizer`` must be ``"gd"``: GCMMA would re-run the
+        static ``step()`` in its inner evaluations, a different model.
+        """
+        if self.design_evaluator is None:
+            return super()._evaluate_design(iteration)
+        if self.params.get("optimizer", "mma") != "gd":
+            raise ValueError("design_evaluator requires optimizer='gd'")
+        self.e.dof_values.requires_grad = True
+        try:
+            self._design_remeshed = self._apply_pending_remesh()
+            self._snapshot_design_for_save()
+            result = self.design_evaluator(iteration)
+            self._check_design_evaluation(result)
+            self._set_design_masks(result.fixed, result.reinit_fixed)
+            self._init_bc_preservation()
+            # No stale hidden-phi sensitivity from an earlier iteration.
+            self.__dict__.pop("_last_e_phi_grad", None)
+            self._set_design_gradient(result.grad_sdf, result.grad_phi)
+        except Exception as e:
+            self._abort_optimize_iteration(iteration, e)
+        return float(result.objective), None
+
+    def _check_design_evaluation(self, result):
+        """Raise ``ValueError`` unless ``result`` fits the outer design.
+
+        The masks must be bool (an integer ``~fixed`` is -1, which would turn
+        the step into an ascent), and every tensor must have the outer node
+        count and live on the design's device.
+        """
+        n = self.e_space.node_count()
+        device = torch.device(wp.device_to_torch(self.device))
+        e_shape = tuple(self.e.dof_values.shape)
+
+        def check(name, value, shape, dtype=None):
+            if not isinstance(value, torch.Tensor):
+                raise ValueError(
+                    f"design_evaluator: {name} must be a torch.Tensor, got {type(value).__name__}"
+                )
+            if dtype is not None and value.dtype != dtype:
+                raise ValueError(f"design_evaluator: {name} must be {dtype}, got {value.dtype}")
+            if dtype is None and not value.is_floating_point():
+                raise ValueError(f"design_evaluator: {name} must be floating point, got {value.dtype}")
+            if tuple(value.shape) != shape:
+                raise ValueError(
+                    f"design_evaluator: {name} must have shape {shape}, got {tuple(value.shape)}"
+                )
+            if value.device != device:
+                raise ValueError(
+                    f"design_evaluator: {name} must be on {device}, got {value.device}"
+                )
+
+        check("fixed", result.fixed, (n,), torch.bool)
+        check("reinit_fixed", result.reinit_fixed, (n,), torch.bool)
+        check("grad_sdf", result.grad_sdf, e_shape)
+        if result.grad_phi is not None:
+            check("grad_phi", result.grad_phi, (n,))
+
+    def _apply_pending_remesh(self):
+        """Install the outer octree the last design update built; True if one was.
+
+        Design piece (remesh, second half).  ``_remesh_from_bg_grid`` builds the
+        new outer octree but defers installing it to here, the start of the
+        next evaluation, so that ``save()`` between iterations sees the old
+        outer mesh with the old solution.  In phase-field mode the hidden phi
+        is carried from the old outer mesh to the new one by the keyed
+        ``TransferOp`` (``_carry_over_hidden_phi_parent_interp``).
+        """
+        pending = getattr(self, "_pending_remesh_octree", None)
+        if pending is None:
+            return False
+        self._pending_remesh_octree = None
+        self.reinit_with_sdf(pending)
+        # reinit_with_sdf re-allocated self.e (fresh Warp array); the
+        # optimize loop's line ``self.e.dof_values.requires_grad = True``
+        # already fired BEFORE this step() was called, so the new array
+        # needs it set again or the next ``.grad.zero_()`` hits None.
+        self.e.dof_values.requires_grad = True
+        n_new = int(self.e_space.node_count())
+        n_old = int(self._pending_remesh_n_old)
+        self.log(
+            f"  Remesh: outer octree {n_old} → {n_new} nodes "
+            f"(applied deferred remesh at step() start)"
+        )
+        # PF mode: carry ``_hidden_phi`` from the OLD outer mesh onto
+        # the NEW outer mesh using a minimal-change policy:
+        #   • Nodes that exist in both meshes (same bg-lattice index)
+        #     copy the old ``_hidden_phi`` verbatim — no interp loss
+        #     for carried-over dips.
+        #   • Nodes that are new (refined positions not present in
+        #     old octree) get parent-element trilinear interpolation
+        #     from the OLD element containing them.  This keeps
+        #     refined boundary/void-wall nodes aligned with the old
+        #     element's nodal phi rather than washing them out
+        #     against a dense bg-grid baseline.
+        stash = getattr(self, "_pending_old_hidden_phi_stash", None)
+        if stash is not None and self._use_phase_field_design():
+            self._carry_over_hidden_phi_parent_interp(stash)
+            self._pending_old_hidden_phi_stash = None
+        return True
+
+    def _snapshot_design_for_save(self):
+        """Keep the design this evaluation runs on (outer SDF, MC surface,
+        hidden phi) for ``save()``, which runs after the next design update."""
         # Snapshot the shape this step() solves on, for save().  Between
         # iterations _post_optimizer_step rebuilds the outputs for the NEXT shape
         # (it overwrites _mc_verts_norm with the next surface and copies the
@@ -1781,6 +1968,14 @@ class ShapeOptTrimmed(ShapeOpt):
             else None
         )
 
+    def _sync_inner(self, remeshed=False):
+        """Bring the trimmed inner ``ShapeOpt`` to the current outer design.
+
+        Part of the static inner evaluation.  Rebuilds or updates the inner
+        solver (``remeshed`` forces a rebuild), then derives the design masks
+        from its BC freeze mask (``_rebuild_outer_free_mask``) and sets up the
+        BC preservation on the first call (``_init_bc_preservation``).
+        """
         # Bring the trimmed inner solver up to the current outer mesh and SDF,
         # by the cheapest route that gives the same inner problem:
         # * "no_change": neither changed since the last build (a load-ramp
@@ -1794,10 +1989,10 @@ class ShapeOptTrimmed(ShapeOpt):
         _ptok = _prof.start("inner_rebuild")
         orig_mesh = self.params.get("octree_mesh")
         sdf_src = wp.to_torch(self.e.dof_values).detach()
-        if pending is None and self._inner_is_current(orig_mesh, sdf_src):
+        if not remeshed and self._inner_is_current(orig_mesh, sdf_src):
             self._reuse_current_inner()
             path = "no_change"
-        elif pending is None and self._inner_same_topology(orig_mesh, sdf_src):
+        elif not remeshed and self._inner_same_topology(orig_mesh, sdf_src):
             self._update_inner_design(orig_mesh, sdf_src)
             path = "same_topology"
         else:
@@ -1815,6 +2010,21 @@ class ShapeOptTrimmed(ShapeOpt):
         # Rebuild outer free mask from inner's BC freeze mask
         self._rebuild_outer_free_mask()
 
+        self._init_bc_preservation()
+
+        self.log(
+            f"ShapeOptTrimmed: outer {self.e_space.node_count()} nodes, "
+            f"inner {self._inner.e_space.node_count()} nodes "
+            f"(trimmed {self.e_space.node_count() - self._inner.e_space.node_count()}); "
+            f"inner path: {path}"
+        )
+        _prof.stop(_ptok)
+
+    def _init_bc_preservation(self):
+        """First call only: the frozen background mask (and graft/zip patch).
+
+        Design piece.  Needs ``_reinit_fixed_bool`` (``_set_design_masks``).
+        """
         # First call only: initialize BC frozen state from the clean initial SDF.
         # _reinit_fixed_bool is now available; _sussman_grid_sdf is the
         # MC-reinitialized clean SDF from _init_remeshing_state, so the frozen
@@ -1829,16 +2039,6 @@ class ShapeOptTrimmed(ShapeOpt):
             self._init_bg_frozen_mask()
             if self._sdf_bc_fix_method in ("graft", "zip"):
                 self._init_bc_graft()
-
-        self.log(
-            f"ShapeOptTrimmed: outer {self.e_space.node_count()} nodes, "
-            f"inner {self._inner.e_space.node_count()} nodes "
-            f"(trimmed {self.e_space.node_count() - self._inner.e_space.node_count()}); "
-            f"inner path: {path}"
-        )
-        _prof.stop(_ptok)
-        self._inner.current_load_scale = self.current_load_scale
-        self._inner.step(tape=tape)
 
     def _build_inner(self, orig_mesh, sdf_src):
         """Build (first call) or rebuild the trimmed inner ShapeOpt."""
@@ -2074,6 +2274,21 @@ class ShapeOptTrimmed(ShapeOpt):
         inner_free = ~self._inner._e_fixed_bool
         fixed[active[inner_free]] = False
 
+        # --- Reinit mask: freeze ONLY BC-adjacent nodes (exterior is free) ---
+        reinit_fixed = torch.zeros(n_outer, dtype=torch.bool, device=self.device)
+        inner_fixed = self._inner._e_fixed_bool
+        reinit_fixed[active[inner_fixed]] = True
+        self._set_design_masks(fixed, reinit_fixed)
+
+    def _set_design_masks(self, fixed, reinit_fixed):
+        """Set the outer design masks from two bool tensors over the outer nodes.
+
+        Design piece (masks and freezes).  ``fixed``: nodes the gradient step
+        may not move (``_e_fixed_bool``, and the ``_e_free_mask`` the step
+        multiplies the gradient by).  ``reinit_fixed``: nodes whose SDF the
+        re-initialization keeps, the BC regions (``_reinit_fixed_bool``; read
+        once by ``_init_bc_preservation``, and by the non-remeshing reinit).
+        """
         self._e_fixed_bool = fixed
         _mask_torch_dtype = self._design_torch_dtype()
         _mask_wp_dtype = wp.types.vector(
@@ -2081,11 +2296,6 @@ class ShapeOptTrimmed(ShapeOpt):
         )
         e_free = (~fixed).to(dtype=_mask_torch_dtype).unsqueeze(-1)
         self._e_free_mask = wp.from_torch(e_free.contiguous(), dtype=_mask_wp_dtype)
-
-        # --- Reinit mask: freeze ONLY BC-adjacent nodes (exterior is free) ---
-        reinit_fixed = torch.zeros(n_outer, dtype=torch.bool, device=self.device)
-        inner_fixed = self._inner._e_fixed_bool
-        reinit_fixed[active[inner_fixed]] = True
         self._reinit_fixed_bool = reinit_fixed
 
     def _post_optimizer_step(self, iteration):
@@ -3365,7 +3575,10 @@ class ShapeOptTrimmed(ShapeOpt):
         ``_hidden_phi`` value below 0.5, trilinear-interpolate the
         element's 8 nodal ``_hidden_phi`` values onto the bg cells
         inside its bbox, convert φ → SDF, and OVERWRITE the corresponding
-        cells of ``base_grid``.
+        cells of ``base_grid``.  The bbox is snapped to the bg points
+        (float32 node coordinates sit just off them).  A cell shared by
+        several elements gets the largest (most void-like) of their values,
+        independent of the element order and the thread count.
 
         Vectorised across all affected elements via
         ``torch.nn.functional.grid_sample`` (one batched 3-D trilinear
@@ -3401,8 +3614,13 @@ class ShapeOptTrimmed(ShapeOpt):
         spacing = 2.0 / (n - 1)
         elem_lo_norm = elem_lo_p / axis_scale + geo_min
         elem_hi_norm = elem_hi_p / axis_scale + geo_min
-        i_lo = ((elem_lo_norm + 1.0) / spacing).floor().long().clamp(0, n - 1)  # (K, 3)
-        i_hi = ((elem_hi_norm + 1.0) / spacing).ceil().long().clamp(0, n - 1)
+        # Octree corners lie on bg points, up to the rounding of the float32
+        # node coordinates.  Without the tolerance, floor/ceil of a corner just
+        # off its point takes one extra bg layer, so the element's
+        # interpolation is stretched over a box one cell too large.
+        snap = 1.0e-3  # bg cells
+        i_lo = ((elem_lo_norm + 1.0) / spacing + snap).floor().long().clamp(0, n - 1)  # (K, 3)
+        i_hi = ((elem_hi_norm + 1.0) / spacing - snap).ceil().long().clamp(0, n - 1)
         n_per = (i_hi - i_lo + 1).clamp_min(1)  # (K, 3)
         max_n = int(n_per.max().item())
 
@@ -3466,12 +3684,30 @@ class ShapeOptTrimmed(ShapeOpt):
         gy_idx = i_lo[kk, 1] + offy
         gx_idx = i_lo[kk, 0] + offx
 
-        new_grid = base_grid.clone()
-        sdf_flat = sdf_block.to(new_grid.dtype)[valid]
+        new_grid = base_grid.clone(memory_format=torch.contiguous_format)
+        # ``+ 0.0`` turns -0.0 into +0.0, so equal values reduce to one bit pattern.
+        sdf_flat = sdf_block.to(new_grid.dtype)[valid] + 0.0
         gx_flat = gx_idx.expand(K, max_n, max_n, max_n)[valid]
         gy_flat = gy_idx.expand(K, max_n, max_n, max_n)[valid]
         gz_flat = gz_idx.expand(K, max_n, max_n, max_n)[valid]
-        new_grid[gx_flat, gy_flat, gz_flat] = sdf_flat
+        # Elements that touch share the bg cells on their common faces, edges
+        # and corners, so one cell can get a value from several elements.
+        # Where the elements' nodal values are consistent these agree, but
+        # nothing guarantees it (e.g. a hanging node the thin filter moved, or
+        # a non-conforming face).  An indexed assignment with repeated indices keeps an
+        # unspecified one of the writes (it changes with the thread count, and
+        # on the GPU from run to run).  Reduce the repeats first.  Keep the
+        # largest SDF: the most void-like value, since this overwrite is what
+        # carves the nascent voids.  ``amax`` does not depend on the order of
+        # the writes.
+        _, ny, nz = new_grid.shape
+        lin = (gx_flat * ny + gy_flat) * nz + gz_flat
+        cells, slot = torch.unique(lin, return_inverse=True)
+        cell_sdf = torch.full(
+            (cells.shape[0],), float("-inf"), dtype=new_grid.dtype, device=new_grid.device
+        )
+        cell_sdf.scatter_reduce_(0, slot, sdf_flat, reduce="amax", include_self=True)
+        new_grid.view(-1)[cells] = cell_sdf
 
         return new_grid
 
@@ -3561,16 +3797,15 @@ class ShapeOptTrimmed(ShapeOpt):
 
     @_prof.timed("remesh")
     def _post_optimizer_step_remesh_impl(self, iteration):
-        import warp as wp
-        from .remeshing import (
-            clip_octree_to_bbox,
-            make_trilinear_geo_func,
-            remesh_to_octree,
-            scale_octree_nodes_to_physical,
-            scatter_octree_to_cube_grid,
-            _surface_vertices_to_must_query_positions,
-        )
+        """The design update after a gradient step, remeshing mode.
 
+        Runs the design pieces in order (every ``reinit_every`` iterations):
+        ``_pf_update_and_filter`` (phase-field mode: hidden-phi update and
+        thin-feature filter), ``_design_to_bg_grid`` (the SDF on the background
+        grid, BC region frozen), ``_reinit_bg_grid`` (re-initialization) and
+        ``_remesh_from_bg_grid`` (the new outer octree, installed by
+        ``_apply_pending_remesh`` at the start of the next evaluation).
+        """
         if not self._reinit_sdf:
             return
 
@@ -3586,8 +3821,6 @@ class ShapeOptTrimmed(ShapeOpt):
             self.__dict__.pop(_attr, None)
         if (iteration + 1) % self._reinit_every != 0:
             return
-
-        device = str(self.device)
 
         # Phase-field mode: update the persistent ``_hidden_phi`` field
         # from the intermediate ∂J/∂e_phi gradient.  An element is
@@ -3611,63 +3844,98 @@ class ShapeOptTrimmed(ShapeOpt):
         # filter, localized overwrite, dip-driven must_query) applies.
         decoder_mode = self._remeshing_method == "decoder_marchingcubes"
         if pf_mode and not decoder_mode:
-            # Keep the historical zero-argument hook call: illustration and
-            # downstream recorder subclasses override this method to observe
-            # the update and then call ``super()``.  Passing ``iteration`` here
-            # would break those subclasses even though the numerical operation
-            # itself is unchanged.
-            self._pf_update_iteration = iteration
-            try:
-                self._pf_update_hidden_phi()
-            finally:
-                del self._pf_update_iteration
-            sdf_now_t = (
-                wp.to_torch(self.e.dof_values).detach().to(self._design_torch_dtype())
-            )
-            band_k = float(self.params.get("phi_reproject_band_k", 3.0))
-            interior_node = sdf_now_t < -band_k * float(self._epsilon)
-            elements_l = self._prev_octree_elements.long().to(self._hidden_phi.device)
-            elem_all_interior = interior_node[elements_l].all(dim=1)
+            any_dipped, affected_elem_mask = self._pf_update_and_filter(iteration)
 
-            # Apply thin-feature filter, but with rollback: if filtering
-            # would eliminate ALL viable voids (no element survives the
-            # ``elem_all_interior & elem_has_dipped`` test post-filter),
-            # restore the pre-filter ``hidden_phi`` so the dips persist
-            # and keep accumulating in subsequent iters.  This avoids the
-            # case where the filter converts every gradient-induced dip
-            # to 0.51 and the optimizer makes no progress toward a
-            # resolvable void cluster.  When the filter retains some
-            # dips, those drive void formation as usual.
-            elem_dipped_pre = (self._hidden_phi[elements_l] < 0.5).any(dim=1)
-            affected_pre = elem_all_interior & elem_dipped_pre
-            if bool(affected_pre.any()):
-                phi_pre = self._hidden_phi.clone()
-                phi_post = self._pf_filter_thin_features(self._hidden_phi)
-                elem_dipped_post = (phi_post[elements_l] < 0.5).any(dim=1)
-                affected_post = elem_all_interior & elem_dipped_post
-                if bool(affected_post.any()):
-                    # Filter retained some viable dips (or no thin
-                    # features at all) → commit and form voids around
-                    # the survivors.
-                    self._hidden_phi = phi_post
-                    affected_elem_mask = affected_post
-                    any_dipped = True
-                else:
-                    # Filter would eliminate every viable void this iter.
-                    # Roll back so the dips persist and keep accumulating
-                    # — eventually the dipped region will be wide enough
-                    # to survive the filter and form a proper void.  All
-                    # downstream dip-related processing (localized
-                    # overwrite, must-query refinement, post-void reset)
-                    # is gated on ``any_dipped`` and becomes a no-op.
-                    self._hidden_phi = phi_pre
-                    self.log(
-                        "  PF: all dips sub-resolution this iter; "
-                        "deferring void formation (dips preserved)"
-                    )
-                    any_dipped = False
-                    affected_elem_mask = None
+        new_grid_phys = self._design_to_bg_grid(
+            pf_mode and any_dipped, affected_elem_mask
+        )
+        cleaned = self._reinit_bg_grid(new_grid_phys)
+        self._remesh_from_bg_grid(cleaned, pf_mode and any_dipped)
 
+    def _pf_update_and_filter(self, iteration):
+        """Hidden-phi update and thin-feature filter (phase-field mode).
+
+        Design piece.  Updates ``_hidden_phi`` (``_pf_update_hidden_phi``),
+        then applies the thin-feature filter with rollback.  Returns
+        ``(voids, affected_elem_mask)``: whether voids are to be carved
+        (nucleated) this update, and the outer elements where (all nodes deep
+        interior, one with hidden phi < 0.5); ``(False, None)`` otherwise.
+        """
+        affected_elem_mask = None
+        any_dipped = False
+        # Keep the historical zero-argument hook call: illustration and
+        # downstream recorder subclasses override this method to observe
+        # the update and then call ``super()``.  Passing ``iteration`` here
+        # would break those subclasses even though the numerical operation
+        # itself is unchanged.
+        self._pf_update_iteration = iteration
+        try:
+            self._pf_update_hidden_phi()
+        finally:
+            del self._pf_update_iteration
+        sdf_now_t = (
+            wp.to_torch(self.e.dof_values).detach().to(self._design_torch_dtype())
+        )
+        band_k = float(self.params.get("phi_reproject_band_k", 3.0))
+        interior_node = sdf_now_t < -band_k * float(self._epsilon)
+        elements_l = self._prev_octree_elements.long().to(self._hidden_phi.device)
+        elem_all_interior = interior_node[elements_l].all(dim=1)
+
+        # Apply thin-feature filter, but with rollback: if filtering
+        # would eliminate ALL viable voids (no element survives the
+        # ``elem_all_interior & elem_has_dipped`` test post-filter),
+        # restore the pre-filter ``hidden_phi`` so the dips persist
+        # and keep accumulating in subsequent iters.  This avoids the
+        # case where the filter converts every gradient-induced dip
+        # to 0.51 and the optimizer makes no progress toward a
+        # resolvable void cluster.  When the filter retains some
+        # dips, those drive void formation as usual.
+        elem_dipped_pre = (self._hidden_phi[elements_l] < 0.5).any(dim=1)
+        affected_pre = elem_all_interior & elem_dipped_pre
+        if bool(affected_pre.any()):
+            phi_pre = self._hidden_phi.clone()
+            phi_post = self._pf_filter_thin_features(self._hidden_phi)
+            elem_dipped_post = (phi_post[elements_l] < 0.5).any(dim=1)
+            affected_post = elem_all_interior & elem_dipped_post
+            if bool(affected_post.any()):
+                # Filter retained some viable dips (or no thin
+                # features at all) → commit and form voids around
+                # the survivors.
+                self._hidden_phi = phi_post
+                affected_elem_mask = affected_post
+                any_dipped = True
+            else:
+                # Filter would eliminate every viable void this iter.
+                # Roll back so the dips persist and keep accumulating
+                # — eventually the dipped region will be wide enough
+                # to survive the filter and form a proper void.  All
+                # downstream dip-related processing (localized
+                # overwrite, must-query refinement, post-void reset)
+                # is gated on ``any_dipped`` and becomes a no-op.
+                self._hidden_phi = phi_pre
+                self.log(
+                    "  PF: all dips sub-resolution this iter; "
+                    "deferring void formation (dips preserved)"
+                )
+                any_dipped = False
+                affected_elem_mask = None
+        return any_dipped, affected_elem_mask
+
+    def _design_to_bg_grid(self, voids=False, affected_elem_mask=None):
+        """The current design as an SDF on the background grid, BC region frozen.
+
+        Design piece.  Scatters the outer SDF onto the background grid (or, in
+        ``decoder_marchingcubes`` mode, asks the decoder for it).  With
+        ``voids`` (from ``_pf_update_and_filter``) the scatter source is the
+        hidden phi as an SDF, and the grid inside ``affected_elem_mask`` is
+        overwritten by trilinear interpolation, so that the nascent voids reach
+        the re-initialization.  Then ``_post_scatter_bg_grid_hook`` and the BC
+        freeze (``_bg_frozen_mask``).  Returns the ``(n, n, n)`` physical SDF.
+        """
+        from .remeshing import scatter_octree_to_cube_grid
+
+        device = str(self.device)
+        decoder_mode = self._remeshing_method == "decoder_marchingcubes"
         # 1. Get an up-to-date background-grid SDF near the current surface.
         if decoder_mode:
             # Subclass re-queries its decoder over the full grid (e.g. via
@@ -3685,7 +3953,7 @@ class ShapeOptTrimmed(ShapeOpt):
             # extract it) without paying the O(N_bg) dense-interp cost
             # everywhere.
             #
-            # Gating on ``any_dipped``:
+            # Gating on ``voids`` (the filter's ``any_dipped``):
             #   • PF mode with viable dips (any_dipped=True): use
             #     ``_phi_to_sdf(hidden_phi)`` so the scatter injects dip
             #     signal into the bg grid for MC to carve voids.
@@ -3699,7 +3967,7 @@ class ShapeOptTrimmed(ShapeOpt):
             #     path a true no-op for void formation while
             #     ``hidden_phi`` silently keeps accumulating its sub-0.5
             #     values for the next iter.
-            if pf_mode and any_dipped:
+            if voids:
                 scatter_src = _phi_to_sdf(
                     self._hidden_phi, float(self._epsilon)
                 ).contiguous()
@@ -3715,7 +3983,7 @@ class ShapeOptTrimmed(ShapeOpt):
                 device=device,
             )
 
-            if pf_mode and any_dipped:
+            if voids:
                 new_grid_phys = self._localized_phi_to_bg_overwrite(
                     new_grid_phys, affected_elem_mask, device
                 )
@@ -3728,7 +3996,16 @@ class ShapeOptTrimmed(ShapeOpt):
         flat = new_grid_phys.reshape(-1)
         flat[self._bg_frozen_mask] = self._bg_frozen_values
         new_grid_phys = flat.reshape(self._sussman_grid_shape)
+        return new_grid_phys
 
+    def _reinit_bg_grid(self, new_grid_phys):
+        """Re-initialize the background-grid SDF; store and return it.
+
+        Design piece.  ``reinit_sdf_method`` "sussman" (eikonal PDE, BC region
+        frozen again after it) or "marchingcubes" (exact distance to the MC
+        surface, BC fix inside ``_build_mc_surface_and_bvh``).  The result
+        becomes ``self._sussman_grid_sdf``.
+        """
         # 4. Reinit on the bg grid (physical units throughout).
         def _vol_proxy(g):
             """Phase-field volume proxy: mean φ(SDF) = mean 0.5*(1-tanh(SDF/ε)).
@@ -3773,7 +4050,30 @@ class ShapeOptTrimmed(ShapeOpt):
             cleaned = self._mc_reinit_bg_grid(new_grid_phys)
 
         self._sussman_grid_sdf = cleaned
+        return cleaned
 
+    def _remesh_from_bg_grid(self, cleaned, voids=False):
+        """Rebuild the outer design from the re-initialized background grid.
+
+        Design piece.  Uniform hex (init depth == depth): the grid values are
+        copied into ``e.dof_values``.  Adaptive: a new outer octree is built
+        from the grid (refined at the surface and, in phase-field mode, at
+        past interior dips), the grid SDF is written back onto the current
+        outer nodes for ``save()``, and the octree is left pending for
+        ``_apply_pending_remesh`` (with the hidden phi stashed for its keyed
+        transfer).  With ``voids`` (carved this update) the hidden phi and the
+        deep-solid grid are reset after (``_pf_reset_after_void_formation``).
+        """
+        from .remeshing import (
+            clip_octree_to_bbox,
+            make_trilinear_geo_func,
+            remesh_to_octree,
+            scale_octree_nodes_to_physical,
+            _surface_vertices_to_must_query_positions,
+        )
+
+        device = str(self.device)
+        pf_mode = self._use_phase_field_design()
         # 5. Build a new outer octree from the cleaned bg grid.
         # Baseline shortcut: when init_octree_depth == octree_depth the octree
         # structure never changes.  Octree nodes lie at exact integer indices on
@@ -3799,7 +4099,7 @@ class ShapeOptTrimmed(ShapeOpt):
                 src=wp.from_torch(new_sdf, dtype=_e_wp_dtype),
                 dest=self.e.dof_values,
             )
-            if pf_mode and any_dipped:
+            if voids:
                 self._pf_reset_after_void_formation()
             return
         # Always build a trilinear func on cleaned — used both to assign SDF
@@ -3960,7 +4260,7 @@ class ShapeOptTrimmed(ShapeOpt):
         # PF mode (adaptive remesh path): apply the same post-void reset
         # the uniform-hex path does, so the next iter starts from a
         # clean interior baseline.
-        if pf_mode and any_dipped:
+        if voids:
             self._pf_reset_after_void_formation()
 
         # 6. Defer the outer reinit_with_sdf to the start of the NEXT step().
@@ -4050,6 +4350,36 @@ class ShapeOptTrimmed(ShapeOpt):
         full_grad = torch.zeros_like(wp.to_torch(self.e.dof_values), dtype=outer_dtype)
         full_grad[self._trim_active_indices.long()] = inner_grad
 
+        # PF mode: map inner's φ-gradient onto outer node positions.
+        # Prolongation already applied by inner._post_tape_backward(), so just expand.
+        full_phi_grad = None
+        if (
+            self._use_phase_field_design()
+            and self.e_phi is not None
+            and hasattr(self._inner, "_last_e_phi_grad")
+        ):
+            field_torch_dtype = self._design_torch_dtype()
+            inner_phi_grad = self._inner._last_e_phi_grad.to(field_torch_dtype)
+            full_phi_grad = torch.zeros_like(
+                wp.to_torch(self.e_phi.dof_values), dtype=field_torch_dtype
+            )
+            full_phi_grad[self._trim_active_indices.long()] = inner_phi_grad
+        self._set_design_gradient(full_grad, full_phi_grad)
+
+    def _set_design_gradient(self, grad_sdf, grad_phi=None):
+        """Install dJ/dSDF (and dJ/d(hidden phi)) on the outer nodes.
+
+        Design piece.  ``grad_sdf``: torch tensor over the outer nodes, the
+        shape of ``wp.to_torch(self.e.dof_values)`` (not modified).  In
+        phase-field mode its interior part (|SDF| >= ``phi_reproject_band_k``
+        * eps) is zeroed: there the design moves through the hidden phi
+        instead.  The result goes to
+        ``self.e.dof_values.grad`` (what the gradient step reads) and
+        ``self._last_e_grad``.  ``grad_phi``, when given: the interior
+        sensitivity dJ/d(e_phi) over the outer nodes, stored as
+        ``self._last_e_phi_grad`` for the hidden-phi update.
+        """
+        full_grad = grad_sdf.to(dtype=self._design_torch_dtype(), copy=True)
         # PF mode: the SDF gradient drives the boundary band only; interior
         # evolution is delegated to the hidden φ field (e_phi) via the
         # shadow gradient.  Zero the interior portion of ∂J/∂SDF so GD on
@@ -4072,24 +4402,18 @@ class ShapeOptTrimmed(ShapeOpt):
         )
         self._last_e_grad = wp.to_torch(self.e.dof_values.grad).clone()
 
-        # PF mode: map inner's φ-gradient onto outer node positions.
-        # Prolongation already applied by inner._post_tape_backward(), so just expand.
-        if (
-            self._use_phase_field_design()
-            and self.e_phi is not None
-            and hasattr(self._inner, "_last_e_phi_grad")
-        ):
-            field_torch_dtype = self._design_torch_dtype()
-            inner_phi_grad = self._inner._last_e_phi_grad.to(field_torch_dtype)
-            full_phi_grad = torch.zeros_like(
-                wp.to_torch(self.e_phi.dof_values), dtype=field_torch_dtype
-            )
-            full_phi_grad[self._trim_active_indices.long()] = inner_phi_grad
-            self._last_e_phi_grad = full_phi_grad.clone()
+        if grad_phi is not None:
+            self._last_e_phi_grad = grad_phi.clone()
 
     def save(self, **kwargs):
-        """Save inner (full solution on trimmed mesh) + outer (SDF + surface)."""
-        self._inner.save(**kwargs)
+        """Save inner (full solution on trimmed mesh) + outer (SDF + surface).
+
+        Before there is an inner solver (an external ``design_evaluator`` that
+        does not use it), only the outer fields are written.
+        """
+        inner = getattr(self, "_inner", None)
+        if inner is not None:
+            inner.save(**kwargs)
         time = kwargs.get("time", 0)
         # Use the SDF snapshotted at this iteration's step() (the shape solved
         # this iter); _post_optimizer_step has since copied the reinitialized
@@ -4120,7 +4444,7 @@ class ShapeOptTrimmed(ShapeOpt):
                 del self._last_e_phi_grad
         self.vtu_writer.save_timestep(time, fields)
         # Surface: VTU + GLB with interpolated displacement
-        if hasattr(self, "_surface_writer"):
+        if hasattr(self, "_surface_writer") and inner is not None:
             inner_u = self._inner.u.dof_values.numpy().copy()
             n_outer = self.e_space.node_count()
             full_u = np.zeros((n_outer, inner_u.shape[1]), dtype=np.float64)

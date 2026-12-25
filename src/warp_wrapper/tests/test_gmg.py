@@ -453,7 +453,7 @@ def test_vcycle_graph_writes_no_freed_torch_memory_gpu():
     hit = [i for i, t in enumerate(sentinels) if bool((t != 12345.0).any())]
     assert not hit, f"the V-cycle replay wrote into torch tensors allocated after its capture: {hit}"
     assert torch.equal(wp.to_torch(z), z0)
-    # torch's free blocks back to the driver (AdaptiveBody's octree builds call
+    # torch's free blocks back to the driver (octree builds that re-cut a body call
     # empty_cache): a replay into them was the illegal address of the crash
     del sentinels
     torch.cuda.empty_cache()

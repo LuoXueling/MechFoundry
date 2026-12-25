@@ -983,7 +983,15 @@ class LatentShapeOpt(ShapeOptTrimmed):
     # ------------------------------------------------------------------
 
     def optimize(self):
-        """Latent-space optimization loop."""
+        """Latent-space optimization loop.
+
+        Its own loop: it does not go through ``_evaluate_design``, so an
+        external ``design_evaluator`` is refused.
+        """
+        if self.design_evaluator is not None:
+            raise ValueError(
+                "LatentShapeOpt.optimize() does not support design_evaluator"
+            )
         max_iters = int(self.params.get("max_optimize_iters", 1000))
         save_freq = int(self.params.get("output_per_optimize_step", 1))
         rel_tol = float(self.params.get("optimize_relative_tol", 1e-4))

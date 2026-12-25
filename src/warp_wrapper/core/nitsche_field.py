@@ -902,7 +902,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         # The integrands depend only on these options, not on the mesh.  They
         # are kept across mesh rebuilds: a new integrand object has an empty
         # kernel cache, and Warp re-hashes every kernel generated from it
-        # (about 0.2-0.3 s per rebuild, measured on AdaptiveBody re-cuts, I4)
+        # (about 0.2-0.3 s per rebuild, measured on the re-cuts of a moving body)
         # even when the compiled module is found on disk.
         _acc = tuple(self.params.get("material_acceleration", (0.0,) * self.dim))
         _ikey = (self.dim, _B, _sd, _pf, _sym_sign, _sharp_vol, _npt,
