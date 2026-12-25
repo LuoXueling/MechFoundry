@@ -3575,7 +3575,10 @@ class ShapeOptTrimmed(ShapeOpt):
         ``_hidden_phi`` value below 0.5, trilinear-interpolate the
         element's 8 nodal ``_hidden_phi`` values onto the bg cells
         inside its bbox, convert φ → SDF, and OVERWRITE the corresponding
-        cells of ``base_grid``.
+        cells of ``base_grid``.  The bbox is snapped to the bg points
+        (float32 node coordinates sit just off them).  A cell shared by
+        several elements gets the largest (most void-like) of their values,
+        independent of the element order and the thread count.
 
         Vectorised across all affected elements via
         ``torch.nn.functional.grid_sample`` (one batched 3-D trilinear
@@ -3611,8 +3614,13 @@ class ShapeOptTrimmed(ShapeOpt):
         spacing = 2.0 / (n - 1)
         elem_lo_norm = elem_lo_p / axis_scale + geo_min
         elem_hi_norm = elem_hi_p / axis_scale + geo_min
-        i_lo = ((elem_lo_norm + 1.0) / spacing).floor().long().clamp(0, n - 1)  # (K, 3)
-        i_hi = ((elem_hi_norm + 1.0) / spacing).ceil().long().clamp(0, n - 1)
+        # Octree corners lie on bg points, up to the rounding of the float32
+        # node coordinates.  Without the tolerance, floor/ceil of a corner just
+        # off its point takes one extra bg layer, so the element's
+        # interpolation is stretched over a box one cell too large.
+        snap = 1.0e-3  # bg cells
+        i_lo = ((elem_lo_norm + 1.0) / spacing + snap).floor().long().clamp(0, n - 1)  # (K, 3)
+        i_hi = ((elem_hi_norm + 1.0) / spacing - snap).ceil().long().clamp(0, n - 1)
         n_per = (i_hi - i_lo + 1).clamp_min(1)  # (K, 3)
         max_n = int(n_per.max().item())
 
@@ -3676,12 +3684,30 @@ class ShapeOptTrimmed(ShapeOpt):
         gy_idx = i_lo[kk, 1] + offy
         gx_idx = i_lo[kk, 0] + offx
 
-        new_grid = base_grid.clone()
-        sdf_flat = sdf_block.to(new_grid.dtype)[valid]
+        new_grid = base_grid.clone(memory_format=torch.contiguous_format)
+        # ``+ 0.0`` turns -0.0 into +0.0, so equal values reduce to one bit pattern.
+        sdf_flat = sdf_block.to(new_grid.dtype)[valid] + 0.0
         gx_flat = gx_idx.expand(K, max_n, max_n, max_n)[valid]
         gy_flat = gy_idx.expand(K, max_n, max_n, max_n)[valid]
         gz_flat = gz_idx.expand(K, max_n, max_n, max_n)[valid]
-        new_grid[gx_flat, gy_flat, gz_flat] = sdf_flat
+        # Elements that touch share the bg cells on their common faces, edges
+        # and corners, so one cell can get a value from several elements.
+        # Where the elements' nodal values are consistent these agree, but
+        # nothing guarantees it (e.g. a hanging node the thin filter moved, or
+        # a non-conforming face).  An indexed assignment with repeated indices keeps an
+        # unspecified one of the writes (it changes with the thread count, and
+        # on the GPU from run to run).  Reduce the repeats first.  Keep the
+        # largest SDF: the most void-like value, since this overwrite is what
+        # carves the nascent voids.  ``amax`` does not depend on the order of
+        # the writes.
+        _, ny, nz = new_grid.shape
+        lin = (gx_flat * ny + gy_flat) * nz + gz_flat
+        cells, slot = torch.unique(lin, return_inverse=True)
+        cell_sdf = torch.full(
+            (cells.shape[0],), float("-inf"), dtype=new_grid.dtype, device=new_grid.device
+        )
+        cell_sdf.scatter_reduce_(0, slot, sdf_flat, reduce="amax", include_self=True)
+        new_grid.view(-1)[cells] = cell_sdf
 
         return new_grid
 
