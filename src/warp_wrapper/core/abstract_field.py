@@ -560,14 +560,26 @@ class AbstractField:
         cache = mc.get("gmg_cache")
         if cache is None:
             from . import gmg
-            from .jax_amg_solver import resolve_amgx_backend
 
             cache = gmg.make_cache(self)
             fb = cache["fallback"]
-            if fb in {"amgx", "jaxamg"} and resolve_amgx_backend(fb) == "jaxamg":
-                cache["fallback_cache"] = mc["jaxamg_solve_cache"]
-            else:
-                cache["fallback_cache"] = mc["step_solve_cache"]
+            jaxamg_cache, step_cache = mc["jaxamg_solve_cache"], mc["step_solve_cache"]
+
+            def fallback_cache():
+                # Resolved when the fallback first runs (``solve_linear_system``):
+                # deciding between JAX-AMG and pyamgx imports JAX (about 1 s,
+                # and JAX's GPU client), which a run that never falls back
+                # does not need.  It holds the two solve caches, not ``mc``
+                # (``mc`` -> gmg_cache -> this function -> ``mc`` would be a
+                # reference cycle keeping a replaced mesh alive until Python's
+                # full collection).
+                from .jax_amg_solver import resolve_amgx_backend
+
+                if fb in {"amgx", "jaxamg"} and resolve_amgx_backend(fb) == "jaxamg":
+                    return jaxamg_cache
+                return step_cache
+
+            cache["fallback_cache"] = fallback_cache
             mc["gmg_cache"] = cache
         return cache
 

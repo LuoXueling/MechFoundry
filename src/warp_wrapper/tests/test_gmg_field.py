@@ -69,6 +69,20 @@ def _gmg_used(s):
     return c
 
 
+def test_fallback_cache_is_lazy_and_does_not_hold_the_mesh_cache(tmp_path):
+    """The GMG cache's fallback solve cache is chosen when the fallback first
+    runs (choosing imports JAX), by a function that holds the two solve caches
+    but not the mesh cache: the mesh cache holds the GMG cache, so a reference
+    back would keep a replaced mesh alive until Python's full collection."""
+    s, _ = _solve(tmp_path, "gmg", False)
+    mc = s._mesh_cache
+    fb = _gmg_used(s)["fallback_cache"]
+    assert callable(fb)  # GMG never fell back: not resolved
+    held = [c.cell_contents for c in fb.__closure__ or ()]
+    assert all(x is not mc for x in held)
+    assert any(x is mc["step_solve_cache"] for x in held)
+
+
 @pytest.mark.parametrize("trim", [False, True])
 def test_forward_matches_native(tmp_path, trim):
     s_n, _ = _solve(tmp_path / "n", "native", trim)
