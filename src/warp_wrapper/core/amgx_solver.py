@@ -137,9 +137,18 @@ def _ensure_amgx_init():
     """Initialize pyamgx exactly once per process."""
     global _amgx_initialized, _atexit_registered
     if not _amgx_initialized:
+        import sys
+
         import pyamgx
 
-        pyamgx.initialize()
+        try:
+            pyamgx.initialize()
+        except pyamgx.AMGXError:
+            # JAX-AMG's extension links the same libamgxsh.so and initializes
+            # it itself; AMGX can be initialized once per process, so a second
+            # AMGX_initialize fails.  The library is ready: use it.
+            if "jaxamg._amgx" not in sys.modules:
+                raise
         _amgx_initialized = True
     if not _atexit_registered:
         atexit.register(_finalize_amgx_at_exit)

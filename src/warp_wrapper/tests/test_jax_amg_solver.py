@@ -347,3 +347,48 @@ def test_unit_diagonal_scaling_leaves_nonpositive_diagonal_rows_alone():
         jnp.asarray(np.ones(2)), jnp.asarray(rows),
     )
     np.testing.assert_allclose(np.asarray(scale), [0.5, 1.0], rtol=1e-6)
+
+
+_BOTH_BACKENDS = r"""
+import sys
+import numpy as np
+import warp as wp
+sys.path.insert(0, sys.argv[2])
+wp.init()
+from tests.test_preconditioners import _build_3d_laplacian_bsr
+from core.jax_amg_solver import solve_jaxamg
+from core.amgx_solver import _get_amgx_solver
+n = 64
+K = _build_3d_laplacian_bsr(n, device="cuda")
+b_np = np.random.default_rng(0).standard_normal((n, 3))
+first = {}
+for step in sys.argv[1].split(","):
+    b = wp.array(b_np, dtype=wp.vec3d, device="cuda")
+    if step == "jax":
+        x, _, _ = solve_jaxamg(K, b, use_mixed_precision=True, cache={}, device="cuda")
+    else:
+        s = _get_amgx_solver(block_dim=3, config_type="amg_vcycle_3d")
+        s.setup(K)
+        x = wp.zeros(n, dtype=wp.vec3d, device="cuda")
+        s.solve(b, x)
+    xn = x.numpy().astype(np.float64)
+    assert np.all(np.isfinite(xn)) and np.linalg.norm(xn) > 0, step
+    ref = first.setdefault(step, xn)
+    assert np.array_equal(xn, ref), step
+print("OK")
+"""
+
+
+@pytest.mark.parametrize("order", ["jax,pyamgx,jax", "pyamgx,jax,pyamgx"])
+def test_jaxamg_and_pyamgx_share_one_amgx_in_a_process(order):
+    """JAX-AMG's extension and pyamgx link the same libamgxsh.so, which can be
+    initialized once per process: whichever backend comes second must use the
+    library the first initialized (each solve's result as on its first use).
+    A fresh process, so the outcome does not depend on the suite's order."""
+    _require_jaxamg()
+    pytest.importorskip("pyamgx")
+    import subprocess
+
+    r = subprocess.run([sys.executable, "-c", _BOTH_BACKENDS, order, str(ROOT_DIR)],
+                       capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0 and "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]
