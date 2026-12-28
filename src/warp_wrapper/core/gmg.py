@@ -392,6 +392,44 @@ def _k_sub(out: wp.array(dtype=Any), a: wp.array(dtype=Any), b: wp.array(dtype=A
     out[i] = a[i] - b[i]
 
 
+_MV_LANES = 8  # threads per block row in ``_k_bsr_mv_lanes``
+
+
+def _lanes(n: int, device) -> int:
+    """Threads per row for the lane kernels: ``n`` on a GPU; 1 on the CPU,
+    where Warp runs a tile kernel's blocks one thread each."""
+    return int(n) if wp.get_device(device).is_cuda else 1
+
+
+@wp.kernel(enable_backward=False)
+def _k_bsr_mv_lanes(
+    offsets: wp.array(dtype=int), row_counts: wp.array(dtype=int), columns: wp.array(dtype=int),
+    values: wp.array(dtype=Any), x: wp.array(dtype=Any), alpha: Any, beta: Any, lanes: int,
+    y: wp.array(dtype=Any),
+):
+    # y = alpha A x + beta y for a 3×3 BSR matrix: one thread block of
+    # ``lanes`` per block row, the lanes over the row's blocks, summed in the
+    # block (fixed order: deterministic).  Warp's ``bsr_mv`` runs one thread
+    # per row through the whole row; on GMG's levels (~25 blocks a row) its
+    # serial loads leave the GPU waiting (``GMGHierarchy._mv``).
+    i, lane = wp.tid()
+    beg = offsets[i]
+    end = offsets[i + 1]
+    if row_counts:
+        end = beg + row_counts[i]
+    acc = type(y[i])()
+    k = beg + lane
+    while k < end:
+        acc = acc + values[k] * x[columns[k]]
+        k += lanes
+    s = wp.tile_sum(wp.tile(acc, preserve_type=True))
+    if lane == 0:
+        v = alpha * s[0]
+        if beta != type(beta)(0.0):
+            v = v + beta * y[i]
+        y[i] = v
+
+
 @wp.func
 def _probe_coord(a: wp.int64, s: wp.int64, d: int):
     if d < 0:
@@ -1678,16 +1716,36 @@ class GMGHierarchy:
             lev.x_flat.copy_(lev.y64.squeeze(1))
 
     # -- cycle --------------------------------------------------------------
+    def _mv(self, A: BsrMatrix, x, y, alpha: float, beta: float):
+        """y = alpha A x + beta y for the products with a level's matrix (the
+        smoother's, the residual after a coarse correction, PCG's ``K p``):
+        ``_k_bsr_mv_lanes``, Warp's ``bsr_mv`` with each block row's blocks
+        spread over a thread block of ``_MV_LANES``.  On the A6000 (float64,
+        ``tools/perf_scenes.py gmg`` of MechFoundry-IPC: a 5,753-node level,
+        24 blocks a row) it takes 48 µs against Warp's 77 µs, on a 251-node
+        coarse level 5 µs against 16 µs.  The transfers R and P keep Warp's
+        kernel: P has a few blocks a row and is faster there (6 against 25
+        µs).  Same products up to rounding (another summation order).
+        ``x`` and ``y`` must be distinct (else Warp's kernel)."""
+        if A.block_shape != (3, 3) or x.ptr == y.ptr:
+            bsr_mv(A, x, y, alpha=alpha, beta=beta)
+            return
+        L = _lanes(_MV_LANES, self.device)
+        sc = A.scalar_type
+        wp.launch(_k_bsr_mv_lanes, dim=(A.nrow, L),
+                  inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), L],
+                  outputs=[y], block_dim=L, device=self.device)
+
     def _smooth(self, lev: _Level, x, r, zero_init: bool, final_residual: bool):
         dev = self.device
         c0, coeffs = lev.cheb
         d = lev.d
         wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, x, d, c0, 0 if zero_init else 1], device=dev)
         for c1, c2 in coeffs:
-            bsr_mv(lev.A, d, r, alpha=-1.0, beta=1.0)
+            self._mv(lev.A, d, r, -1.0, 1.0)
             wp.launch(_k_cheb_step, dim=lev.n, inputs=[r, lev.dinv, x, d, c1, c2], device=dev)
         if final_residual:
-            bsr_mv(lev.A, d, r, alpha=-1.0, beta=1.0)
+            self._mv(lev.A, d, r, -1.0, 1.0)
 
     def _down(self):
         """First half of the V-cycle: pre-smoothing on each level and the
@@ -1707,7 +1765,7 @@ class GMGHierarchy:
             lev, c = self.levels[i], self.levels[i + 1]
             bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
             wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
-            bsr_mv(lev.A, lev.d, lev.r, alpha=-1.0, beta=1.0)
+            self._mv(lev.A, lev.d, lev.r, -1.0, 1.0)
             self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
         lev0 = self.levels[0]
         if lev0.dinv is not None:
@@ -1899,7 +1957,7 @@ def solve_gmg(
                 wp.copy(p, z)
             else:
                 wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
-            bsr_mv(K, p, q, alpha=1.0, beta=0.0)
+            hierarchy._mv(K, p, q, 1.0, 0.0)
             wp.utils.array_inner(p, q, out=pq_d)
             wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
             wp.utils.array_inner(r, r, out=rr_d)
@@ -1930,7 +1988,7 @@ def solve_gmg(
         else:
             wp.launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
         rz = rz_new
-        bsr_mv(K, p, q, alpha=1.0, beta=0.0)
+        hierarchy._mv(K, p, q, 1.0, 0.0)
         pq = float(wp.utils.array_inner(p, q))
         if pq <= 0.0:
             raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq:.3e})")
