@@ -1865,14 +1865,29 @@ class GMGHierarchy:
 
     def vcycle(self, r: wp.array, z: wp.array):
         """``z = M⁻¹ r`` with one V-cycle (``z`` and ``r`` may be f32 or f64)."""
-        lev0 = self.levels[0]
         if not self._values_ready:
             raise RuntimeError("call update_values first")
-        dev = self.device
+        self._vcycle_in(r)
+        self._vcycle_launch()
+        self._vcycle_out(z)
+
+    def _vcycle_in(self, r: wp.array):
+        lev0 = self.levels[0]
         if r.dtype == lev0.b.dtype:
             wp.copy(lev0.b, r)
         else:
             wp.utils.array_cast(in_array=r, out_array=lev0.b)
+
+    def _vcycle_out(self, z: wp.array):
+        lev0 = self.levels[0]
+        if z.dtype == lev0.x.dtype:
+            wp.copy(z, lev0.x)
+        else:
+            wp.utils.array_cast(in_array=lev0.x, out_array=z)
+
+    def _vcycle_launch(self):
+        """The V-cycle on level 0's ``b`` and ``x``: its CUDA graph(s), else op by op."""
+        dev = self.device
         if self.opts.cuda_graph and dev.is_cuda and self._graph is not False:
             if self._graph is None:
                 # The V-cycle is some 15 small launches per level; on small
@@ -1919,10 +1934,6 @@ class GMGHierarchy:
                 self._vcycle_body()
         else:
             self._vcycle_body()
-        if z.dtype == lev0.x.dtype:
-            wp.copy(z, lev0.x)
-        else:
-            wp.utils.array_cast(in_array=lev0.x, out_array=z)
 
     def as_preconditioner(self, dtype=None):
         """The V-cycle as a ``warp.optim.linear.LinearOperator`` (``use_cuda_graph=False``)."""
@@ -1987,6 +1998,152 @@ class GMGHierarchy:
 # ---------------------------------------------------------------------------
 
 
+def _pcg_work(n, vec, dev):
+    """PCG's direction vectors and device scalars, zeroed: ``(z, p, q, rz, rz_old, pq, rr, st)``."""
+    sc = _scalar_of(vec)
+    z = wp.zeros(n, dtype=vec, device=dev)
+    return (z, wp.zeros_like(z), wp.zeros_like(z), wp.zeros(1, dtype=sc, device=dev),
+            wp.zeros(1, dtype=sc, device=dev), wp.zeros(1, dtype=sc, device=dev),
+            wp.zeros(1, dtype=sc, device=dev), wp.zeros(3, dtype=wp.float64, device=dev))
+
+
+def _pcg_rest(hierarchy, K, x, r, work, first: bool):
+    """A PCG iteration's launches after the V-cycle (``z = M⁻¹ r``): direction,
+    ``K p``, update; r·z, p·Kp and r·r gathered into ``st``."""
+    z, p, q, rz_d, rz_old, pq_d, rr_d, st = work
+    dev = hierarchy.device
+    n = K.nrow
+    wp.utils.array_inner(r, z, out=rz_d)
+    if first:
+        wp.copy(p, z)
+    else:
+        wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
+    hierarchy._mv(K, p, q, 1.0, 0.0)
+    wp.utils.array_inner(p, q, out=pq_d)
+    wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
+    wp.utils.array_inner(r, r, out=rr_d)
+    wp.copy(rz_old, rz_d)
+    wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
+
+
+def _pcg_iteration(hierarchy, K, x, r, work, first: bool):
+    """One PCG iteration, op by op: the V-cycle, then ``_pcg_rest``."""
+    hierarchy.vcycle(r, work[0])
+    _pcg_rest(hierarchy, K, x, r, work, first)
+
+
+def _pcg_raise(rz_v: float, pq_v: float):
+    if not rz_v > 0.0:
+        raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
+    if not pq_v > 0.0:
+        raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq_v:.3e})")
+
+
+def _pcg_loop(step, st, target, maxiter, rnorm, bnorm, history):
+    """PCG's iterations with the stopping test on the host, one read of
+    ``st`` (r·z, p·Kp, r·r) per iteration; ``step(first)`` launches one
+    iteration (``_pcg_iteration``, or the V-cycle and ``_PCGGraph``'s graph)."""
+    it = 0
+    while rnorm > target and it < maxiter:
+        step(it == 0)
+        rz_v, pq_v, rr_v = (float(v) for v in st.numpy())
+        _pcg_raise(rz_v, pq_v)
+        rnorm = math.sqrt(max(rr_v, 0.0))
+        it += 1
+        if history is not None:
+            history.append(rnorm / bnorm)
+    return it, rnorm
+
+
+class _PCGGraph:
+    """A PCG iteration's launches between two V-cycles as one CUDA graph, two
+    of them (first iteration, later ones): the V-cycle's output copied out,
+    direction, ``K p``, update, r·z, p·Kp and r·r (``_pcg_rest``), and the new
+    residual copied in as the next V-cycle's right-hand side.  An iteration
+    is then two graph launches, the V-cycle's (``_vcycle_launch``) and this,
+    instead of every op, so the GPU waits less for the host after each
+    iteration's read-back.  The same kernels on the same data in the same
+    order (the residual is copied in at the end of an iteration instead of at
+    the start of the next): the same iterates bit for bit.
+
+    The read-back itself stays: a CUDA graph's conditional while node (the
+    stopping test on the device, no read per iteration) cannot hold Warp's
+    ``array_inner``, whose reduction allocates temporary memory inside the
+    graph; a reduction without one sums in another order (round-off).
+
+    The graphs hold ``K``'s arrays, level 0's ``b`` and ``x`` and their own
+    vectors (``x`` and ``r`` are copied in, ``x`` back), not the V-cycle, so a
+    full update (a new V-cycle graph) does not recapture them.  Kept on the
+    hierarchy while those arrays and the vector type stay the same; captured
+    at the second solve with the same arrays, so a ``K`` rebuilt for every
+    solve never pays a capture.
+    """
+
+    @classmethod
+    def get(cls, hierarchy, K, vec):
+        dev = hierarchy.device
+        if not (hierarchy.opts.cuda_graph and dev.is_cuda) or dev.is_capturing:
+            return None
+        if getattr(hierarchy, "_pcg_graph_off", False):
+            return None
+        lev0 = hierarchy.levels[0]
+        key = (K.offsets.ptr, K.columns.ptr, K.values.ptr, K.nrow, K.ncol, vec, lev0.b.ptr, lev0.x.ptr)
+        g = getattr(hierarchy, "_pcg_graph", None)
+        if g is not None and g.key == key:
+            return g
+        hierarchy._pcg_graph = None
+        if getattr(hierarchy, "_pcg_key", None) != key:
+            hierarchy._pcg_key = key  # first solve with these arrays: op by op
+            return None
+        try:
+            g = cls(hierarchy, K, vec, key)
+        except Exception as e:  # noqa: BLE001 - after a failed capture the iterations launch op by op
+            hierarchy._pcg_graph_off = True
+            hierarchy._timings["pcg_graph_error"] = f"{type(e).__name__}: {e}"[:300]
+            return None
+        hierarchy._pcg_graph = g
+        t = hierarchy._timings
+        t["pcg_graph_captures"] = t.get("pcg_graph_captures", 0) + 1
+        return g
+
+    def __init__(self, hierarchy, K, vec, key):
+        dev = hierarchy.device
+        lev0 = hierarchy.levels[0]
+        # K and level 0's vectors kept alive: the graphs hold their pointers
+        self.key, self.K, self.b0, self.x0 = key, K, lev0.b, lev0.x
+        self.x = wp.zeros(K.nrow, dtype=vec, device=dev)
+        self.r = wp.zeros_like(self.x)
+        self.work = _pcg_work(K.nrow, vec, dev)
+        self.st = self.work[-1]
+        graphs = []
+        for first in (True, False):
+            with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
+                if first:
+                    for a in self.work[1:]:  # fresh zeros, as the op-by-op loop's (z: the V-cycle's output)
+                        a.zero_()
+                hierarchy._vcycle_out(self.work[0])
+                _pcg_rest(hierarchy, K, self.x, self.r, self.work, first)
+                hierarchy._vcycle_in(self.r)
+            graphs.append(cap.graph)
+        self.g_first, self.g_next = graphs
+
+    def solve(self, hierarchy, x, r, target, maxiter, rnorm, bnorm, history):
+        """``_pcg_loop`` from ``x``, ``r`` (``x`` updated in place)."""
+        if not hierarchy._values_ready:
+            raise RuntimeError("call update_values first")
+        wp.copy(self.x, x)
+        wp.copy(self.r, r)
+        hierarchy._vcycle_in(self.r)
+
+        def step(first):
+            hierarchy._vcycle_launch()
+            wp.capture_launch(self.g_first if first else self.g_next)
+
+        out = _pcg_loop(step, self.st, target, maxiter, rnorm, bnorm, history)
+        wp.copy(x, self.x)
+        return out
+
+
 def solve_gmg(
     K: BsrMatrix,
     b: wp.array,
@@ -2020,9 +2177,10 @@ def solve_gmg(
     r = wp.clone(b)
     if x0 is not None:
         bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
-    z = wp.zeros_like(r)
-    p = wp.zeros_like(r)
-    q = wp.zeros_like(r)
+    if krylov != "cg":
+        z = wp.zeros_like(r)
+        p = wp.zeros_like(r)
+        q = wp.zeros_like(r)
     r_old = wp.zeros_like(r) if krylov == "fcg" else None
     bnorm = math.sqrt(float(wp.utils.array_inner(b, b)))
     if bnorm == 0.0:
@@ -2035,37 +2193,18 @@ def solve_gmg(
     target = tol * (rnorm if (relative_to_initial and x0 is not None) else bnorm)
     it = 0
     rz = None
-    if krylov == "cg":
+    if krylov == "cg" and rnorm > target and it < maxiter:
         # Scalars stay on the device; one host read per iteration (r·z, p·Kp
-        # and r·r together) instead of three, which dominates on small meshes.
-        sdt = sc
-        rz_d = wp.zeros(1, dtype=sdt, device=dev)
-        rz_old = wp.zeros(1, dtype=sdt, device=dev)
-        pq_d = wp.zeros(1, dtype=sdt, device=dev)
-        rr_d = wp.zeros(1, dtype=sdt, device=dev)
-        st = wp.zeros(3, dtype=wp.float64, device=dev)
-        while rnorm > target and it < maxiter:
-            hierarchy.vcycle(r, z)
-            wp.utils.array_inner(r, z, out=rz_d)
-            if it == 0:
-                wp.copy(p, z)
-            else:
-                wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
-            hierarchy._mv(K, p, q, 1.0, 0.0)
-            wp.utils.array_inner(p, q, out=pq_d)
-            wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
-            wp.utils.array_inner(r, r, out=rr_d)
-            wp.copy(rz_old, rz_d)
-            wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
-            rz_v, pq_v, rr_v = (float(v) for v in st.numpy())
-            if not rz_v > 0.0:
-                raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
-            if not pq_v > 0.0:
-                raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq_v:.3e})")
-            rnorm = math.sqrt(max(rr_v, 0.0))
-            it += 1
-            if history is not None:
-                history.append(rnorm / bnorm)
+        # and r·r together) instead of three, which dominates on small
+        # meshes.  An iteration's launches between V-cycles are one CUDA
+        # graph (``_PCGGraph``) from the second solve with the same K on.
+        g = _PCGGraph.get(hierarchy, K, vec)
+        if g is not None:
+            it, rnorm = g.solve(hierarchy, x, r, target, maxiter, rnorm, bnorm, history)
+        else:
+            work = _pcg_work(n, vec, dev)
+            it, rnorm = _pcg_loop(lambda first: _pcg_iteration(hierarchy, K, x, r, work, first), work[-1],
+                                  target, maxiter, rnorm, bnorm, history)
     while krylov != "cg" and rnorm > target and it < maxiter:
         hierarchy.vcycle(r, z)
         if krylov == "fcg" and rz is not None:
