@@ -173,8 +173,11 @@ def _residual_precision_name(R):
 class _LazyMeshCache(dict):
     """The per-mesh solver cache, with entries built at their first access.
 
-    ``lazy(key, build)`` registers an entry; indexing and ``get`` build it,
-    ``in`` counts it as present.  ``lazy_entry(mc, key)`` returns an entry only if it is built
+    ``lazy(key, build)`` registers an entry; indexing and ``get`` build it
+    (``build(cache)``: the builder gets the cache, so it need not close over
+    it -- a builder that did would make the cache a reference cycle, freed
+    with its mesh's arrays only by Python's full collection), ``in`` counts it
+    as present.  ``lazy_entry(mc, key)`` returns an entry only if it is built
     (else None), for arguments that are passed but not used."""
 
     def lazy(self, key, build):
@@ -182,7 +185,7 @@ class _LazyMeshCache(dict):
         self.__dict__.setdefault("_pending", {})[key] = build
 
     def _build(self, key):
-        value = self.__dict__["_pending"].pop(key)()
+        value = self.__dict__["_pending"].pop(key)(self)
         dict.__setitem__(self, key, value)
         return value
 
@@ -470,9 +473,9 @@ class AbstractField:
         mc["domain"] = fem.Cells(geometry=self.geo)
         mc["test"] = fem.make_test(space=self.space, domain=mc["domain"])
         mc["trial"] = fem.make_trial(space=self.space, domain=mc["domain"])
-        mc.lazy("boundary", lambda: fem.BoundarySides(self.geo))
-        mc.lazy("bd_test", lambda: fem.make_test(space=self.space, domain=mc["boundary"]))
-        mc.lazy("bd_trial", lambda: fem.make_trial(space=self.space, domain=mc["boundary"]))
+        mc.lazy("boundary", lambda c: fem.BoundarySides(self.geo))
+        mc.lazy("bd_test", lambda c: fem.make_test(space=self.space, domain=c["boundary"]))
+        mc.lazy("bd_trial", lambda c: fem.make_trial(space=self.space, domain=c["boundary"]))
 
         # Solver config
         mc["solver_type"] = str(self.params.get("linear_solver", "cg")).lower()
