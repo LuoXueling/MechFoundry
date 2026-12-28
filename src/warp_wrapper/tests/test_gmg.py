@@ -412,8 +412,13 @@ def test_depth_sweep_uniform_beam_gpu():
 
 
 @pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
-def test_vcycle_graph_writes_no_freed_torch_memory_gpu():
+@pytest.mark.parametrize("coarse", ["factor", "inverse"])
+def test_vcycle_graph_writes_no_freed_torch_memory_gpu(coarse):
     """The captured V-cycle writes only memory its hierarchy owns.
+
+    ``coarse="factor"``: the coarse solve with the Cholesky factor (coarse
+    levels above ``COARSE_INVERSE_MAX``), eager between two captured halves;
+    ``"inverse"``: the explicit inverse inside one captured cycle.
 
     The coarse solve is torch's cholesky_solve, which allocates column-major
     copies of the factor and the right-hand side.  Captured into the V-cycle's
@@ -430,8 +435,11 @@ def test_vcycle_graph_writes_no_freed_torch_memory_gpu():
         cut = box_cut(depth=5, device=dev)
         s = box_system(cut, device=dev, fixed_face=fixed)
         h = GMGHierarchy(GMGOptions(coarse_max_dofs=1500), device=dev)
+        if coarse == "factor":
+            h.COARSE_INVERSE_MAX = 0
         h.setup_topology(cut, s["free"])
         h.update_values(s["K"])
+        assert (h.levels[-1].coarse_inv_wp is not None) == (coarse == "inverse")
         systems.append((s, h))
     s, h = systems[0]
     nc = 3 * h.levels[-1].n
@@ -442,6 +450,7 @@ def test_vcycle_graph_writes_no_freed_torch_memory_gpu():
     h.vcycle(r, z)  # captures
     wp.synchronize()
     assert h._graph not in (None, False)
+    assert len(h._graph) == (1 if coarse == "inverse" else 2)
     z0 = wp.to_torch(z).clone()
     # on Warp's stream, where the coarse solve's torch work runs (torch's cache
     # hands a freed block only to the stream it was freed on)
@@ -705,3 +714,103 @@ def test_failed_lambda_reestimate_fails_one_solve_only(cuts):
     evidence = re.compile(r"\[GMG\] (?:solve failed|disabled on this mesh) \(.*?"
                           r"(?:not positive (?:semi-)?definite|non-positive diagonal)")
     assert any(evidence.search(m) for m in log), log
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_coarse_inverse_matches_factor_gpu(cuts, prec):
+    """The coarsest level by its explicit inverse: the coarse correction equals
+    the Cholesky solve's up to rounding, PCG needs the same iterations, and
+    the solution agrees to the solve's tolerance."""
+    dev = "cuda:0"
+    cut = box_cut(depth=6, base_level=2, toward="corner", width=2.0, device=dev)
+    s = box_system(cut, device=dev, precision=prec, fixed_face="x1")
+    out = {}
+    for coarse in ("factor", "inverse"):
+        h = GMGHierarchy(GMGOptions(coarse_max_dofs=300), device=dev)  # 5 levels, 375 coarse unknowns
+        if coarse == "factor":
+            h.COARSE_INVERSE_MAX = 0
+        h.setup_topology(cut, s["free"])
+        h.update_values(s["K"])
+        lev = h.levels[-1]
+        assert (lev.coarse_inv_wp is not None) == (coarse == "inverse"), lev.coarse_cond
+        lev.b_flat.copy_(torch.linspace(-1.0, 1.0, lev.b_flat.numel(), device=lev.b_flat.device))
+        h._coarse_solve(lev)
+        torch.cuda.synchronize()
+        y = lev.x_flat.to(torch.float64).clone()
+        tol = 1e-8 if prec == "f64" else 1e-5
+        x, its, res = solve_gmg(s["K"], s["b"], h, tol=tol, maxiter=100)
+        out[coarse] = (y, wp.to_torch(x).to(torch.float64).clone(), its, res, h.stats()["levels"][-1])
+    (y0, x0, i0, r0, _), (y1, x1, i1, r1, st) = out["factor"], out["inverse"]
+    assert st["coarse_inverse"] and st["coarse_cond_scaled_1"] < 1e10
+    assert float((y1 - y0).norm() / y0.norm()) < (1e-12 if prec == "f64" else 1e-6)
+    assert abs(i1 - i0) <= 1, (i0, i1)
+    assert float((x1 - x0).norm() / x0.norm()) < (1e-7 if prec == "f64" else 1e-4)
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+def test_coarse_inverse_falls_back_when_ill_conditioned_gpu(cuts):
+    """Above COARSE_INVERSE_COND_MAX the coarse solve keeps the factor (and the
+    V-cycle its two captured halves)."""
+    dev = "cuda:0"
+    cut = box_cut(depth=5, device=dev)
+    s = box_system(cut, device=dev, fixed_face="x0")
+    h = GMGHierarchy(GMGOptions(coarse_max_dofs=1500), device=dev)
+    h.COARSE_INVERSE_COND_MAX = 1.0
+    h.setup_topology(cut, s["free"])
+    h.update_values(s["K"])
+    lev = h.levels[-1]
+    assert lev.coarse_inv_wp is None and lev.coarse_cond > 1.0
+    x, its, res = solve_gmg(s["K"], s["b"], h, tol=1e-8, maxiter=100)
+    assert res < 2e-8 and len(h._graph) == 2
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_pcg_iteration_graph_is_bit_identical_gpu(cuts, prec):
+    """PCG with each iteration's launches between V-cycles replayed from a
+    CUDA graph gives the op-by-op loop's iterates bit for bit: the same x,
+    iteration count, residual history and true residual, also from x0 and
+    when stopped by maxiter.  The graphs are captured at the second solve with
+    the same K, replayed after, kept over a full update (a new V-cycle graph)
+    and over the coarse solve by the Cholesky factor (V-cycle in halves)."""
+    import core.gmg as gm
+
+    dev = "cuda:0"
+    cut = box_cut(depth=6, base_level=2, toward="edge", width=2.0, device=dev)
+    s = box_system(cut, device=dev, precision=prec, fixed_face="x1")
+    h = GMGHierarchy(GMGOptions(), device=dev)
+    h.setup_topology(cut, s["free"])
+    h.update_values(s["K"])
+    assert h._coarse_in_graph()
+    tol = 1e-8 if prec == "f64" else 1e-5
+    tdt = torch.float64 if prec == "f64" else torch.float32
+    x0 = wp.from_torch((0.01 * torch.ones(h.levels[0].n, 3, dtype=tdt, device=dev)
+                        * s["free"].to(dev).to(tdt)).contiguous(), dtype=s["b"].dtype)
+
+    def run(graph, **kw):
+        h._pcg_graph_off = not graph
+        hist, info = [], {}
+        kw.setdefault("tol", tol)
+        x, its, res = solve_gmg(s["K"], s["b"], h, maxiter=kw.pop("maxiter", 100), history=hist, info=info, **kw)
+        return wp.to_torch(x).clone(), its, res, hist, info
+
+    got = run(True)  # first solve with this K: op by op
+    assert h._pcg_graph is None and "pcg_graph_captures" not in h._timings
+    for kw in ({}, dict(x0=x0, relative_to_initial=True), dict(tol=1e-30, maxiter=3)):
+        ref = run(False, **dict(kw))
+        for _ in range(2):
+            got = run(True, **dict(kw))
+            assert isinstance(h._pcg_graph, gm._PCGGraph), h._timings.get("pcg_graph_error")
+            assert torch.equal(got[0], ref[0])
+            assert got[1:5] == ref[1:5]
+    assert ref[1] == 3
+    assert h._timings["pcg_graph_captures"] == 1  # replayed
+    h.update_values(s["K"])  # full update: a new V-cycle graph, the same K arrays
+    h.COARSE_INVERSE_MAX = 0
+    h.update_values(s["K"])  # coarse solve by the factor: the V-cycle in two halves
+    ref = run(False)
+    got = run(True)
+    assert not h._coarse_in_graph() and len(h._graph) == 2
+    assert h._timings["pcg_graph_captures"] == 1
+    assert torch.equal(got[0], ref[0]) and got[1:5] == ref[1:5]

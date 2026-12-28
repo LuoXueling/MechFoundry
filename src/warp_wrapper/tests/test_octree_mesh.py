@@ -399,6 +399,17 @@ def test_boundary_entries_are_built_at_first_use():
         assert torch.equal(R0, R1)
         s.load_octree_mesh(n0, e0, interpolate=False)
         assert lazy_entry(s._mesh_cache, "boundary") is None
+        # a replaced cache is freed by reference counting (no cycle through its lazy builders)
+        import gc
+        import weakref
+
+        ref = weakref.ref(s._mesh_cache)
+        gc.disable()
+        try:
+            s.load_octree_mesh(n0, e0, interpolate=False)
+            assert ref() is None
+        finally:
+            gc.enable()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

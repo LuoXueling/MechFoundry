@@ -315,7 +315,11 @@ def condense_bsr_inplace(K, constraint_groups, device):
         )
         wp.launch(col_kernels[k], dim=g["n"], inputs=inputs, device=device)
 
-    wp.synchronize()
+    # No host syncs: both passes launch on the device's current stream, so
+    # pass 2 starts after pass 1 has finished and every later use of K
+    # (Warp launches, torch on Warp's stream or on the legacy default stream,
+    # which Warp's blocking streams order against, host reads) after pass 2.
+    # Nothing here reads back to the host.
 
     # Pass 2: row condensation
     for g in constraint_groups:
@@ -326,8 +330,6 @@ def condense_bsr_inplace(K, constraint_groups, device):
             + [k_scalar(g["weight"]), bd2]
         )
         wp.launch(row_kernels[k], dim=g["n"], inputs=inputs, device=device)
-
-    wp.synchronize()
 
 
 # ---------------------------------------------------------------------------

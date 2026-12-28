@@ -49,7 +49,11 @@ Smoother, coarse solve, cycle
 Chebyshev of degree ``cheb_degree`` on 3×3 block Jacobi over
 ``[cheb_lo_ratio·λ, cheb_hi_factor·λ]``, ``λ`` from ``lanczos_steps`` steps of
 CG-Lanczos on ``D⁻¹A``.  The coarsest level is inverted densely (float64
-Cholesky in torch, solved with the factor on Warp's stream).  The V-cycle uses
+Cholesky in torch; up to ``GMGHierarchy.COARSE_INVERSE_MAX`` unknowns and a
+diagonally scaled condition number of ``COARSE_INVERSE_COND_MAX`` its explicit
+inverse is formed
+once per full update and applied by one Warp product, otherwise the factor
+solves on Warp's stream).  The V-cycle uses
 the same smoother before and after the coarse correction, so it is a
 symmetric positive definite preconditioner for CG (up to rounding).  In
 single precision the fine matrix itself is only symmetric to rounding, so
@@ -390,6 +394,66 @@ def _k_axpy(y: wp.array(dtype=Any), x: wp.array(dtype=Any), alpha: Any):
 def _k_sub(out: wp.array(dtype=Any), a: wp.array(dtype=Any), b: wp.array(dtype=Any)):
     i = wp.tid()
     out[i] = a[i] - b[i]
+
+
+_MV_LANES = 8  # threads per block row in ``_k_bsr_mv_lanes``
+
+
+def _lanes(n: int, device) -> int:
+    """Threads per row for the lane kernels: ``n`` on a GPU; 1 on the CPU,
+    where Warp runs a tile kernel's blocks one thread each."""
+    return int(n) if wp.get_device(device).is_cuda else 1
+
+
+@wp.kernel(enable_backward=False)
+def _k_bsr_mv_lanes(
+    offsets: wp.array(dtype=int), row_counts: wp.array(dtype=int), columns: wp.array(dtype=int),
+    values: wp.array(dtype=Any), x: wp.array(dtype=Any), alpha: Any, beta: Any, lanes: int,
+    y: wp.array(dtype=Any),
+):
+    # y = alpha A x + beta y for a 3×3 BSR matrix: one thread block of
+    # ``lanes`` per block row, the lanes over the row's blocks, summed in the
+    # block (fixed order: deterministic).  Warp's ``bsr_mv`` runs one thread
+    # per row through the whole row; on GMG's levels (~25 blocks a row) its
+    # serial loads leave the GPU waiting (``GMGHierarchy._mv``).
+    i, lane = wp.tid()
+    beg = offsets[i]
+    end = offsets[i + 1]
+    if row_counts:
+        end = beg + row_counts[i]
+    acc = type(y[i])()
+    k = beg + lane
+    while k < end:
+        acc = acc + values[k] * x[columns[k]]
+        k += lanes
+    s = wp.tile_sum(wp.tile(acc, preserve_type=True))
+    if lane == 0:
+        v = alpha * s[0]
+        if beta != type(beta)(0.0):
+            v = v + beta * y[i]
+        y[i] = v
+
+
+_DENSE_LANES = 32  # threads per row in ``_k_dense_mv_lanes`` (one warp)
+
+
+@wp.kernel(enable_backward=False)
+def _k_dense_mv_lanes(M: wp.array2d(dtype=wp.float64), x: wp.array(dtype=Any), lanes: int,
+                      y: wp.array(dtype=Any)):
+    # y = M x for the coarsest level's explicit inverse M (float64; x and y
+    # the level's flat float32 or float64 vectors): one thread block of
+    # ``lanes`` per row, the lanes over consecutive columns (coalesced reads
+    # of the row), summed in the block (fixed order: deterministic).
+    i, lane = wp.tid()
+    n = M.shape[1]
+    acc = wp.float64(0.0)
+    j = lane
+    while j < n:
+        acc = acc + M[i, j] * wp.float64(x[j])
+        j += lanes
+    s = wp.tile_sum(wp.tile(acc))
+    if lane == 0:
+        y[i] = type(y[i])(s[0])
 
 
 @wp.func
@@ -1147,7 +1211,8 @@ class _Level:
         self.dinv = None
         self.lam = None
         self.cheb = None
-        self.minv = None
+        self.minv = None  # Cholesky factor of the coarsest level's matrix
+        self.coarse_inv = self.coarse_inv_wp = None  # its explicit inverse (``_setup_coarse``)
         self.ritz = None  # top Ritz vector of D⁻¹A (Lanczos warm start)
         self.base_keys = None  # sorted keys of coarse_pattern(cut)
         self.galerkin_extra = 0  # blocks beyond it (Galerkin images of contact couplings)
@@ -1188,7 +1253,8 @@ class GMGHierarchy:
         self._timings = {}
         self._values_ready = False
         self._ext_stream = None
-        # captured V-cycle halves (down, up) around the eager coarse solve
+        # captured V-cycle: (whole cycle,) or, when the coarse solve cannot be
+        # captured, the halves (down, up) around the eager coarse solve
         # (None: capture on next use; False: off)
         self._graph = None
 
@@ -1319,7 +1385,7 @@ class GMGHierarchy:
         ``light=True`` (C5c, for a K close to the previous one: later Newton
         iterations, time steps) recomputes the Galerkin operators and the
         block-Jacobi inverses but keeps the Chebyshev intervals (λmax) and the
-        coarse Cholesky factor of the last full update.  The V-cycle stays a
+        coarse Cholesky factor (and inverse) of the last full update.  The V-cycle stays a
         fixed symmetric preconditioner, slightly less exact; the captured
         CUDA graph stays valid.  Ignored when there is no full update to reuse.
 
@@ -1632,6 +1698,7 @@ class GMGHierarchy:
         # diagonal shift is harmless.  A negative eigenvalue still fails.
         L, info = torch.linalg.cholesky_ex(Ad)
         lev.coarse_shift = 0.0
+        Af = Ad  # the matrix factored
         if int(info) != 0:
             dg = torch.diagonal(Ad).clone()
             if bool((dg <= 0).any()):
@@ -1640,19 +1707,40 @@ class GMGHierarchy:
             # supported part can be indefinite at the 1e-7 level) give an
             # approximate coarse correction, still SPD.
             for shift in (1e-12, 1e-10, 1e-8, 1e-6, 1e-5, 1e-4):
-                L, info = torch.linalg.cholesky_ex(Ad + torch.diag(shift * dg))
+                Af = Ad + torch.diag(shift * dg)
+                L, info = torch.linalg.cholesky_ex(Af)
                 if int(info) == 0:
                     lev.coarse_shift = shift
                     break
             else:
                 raise RuntimeError(f"GMG coarse matrix (level {lev.level}) is not positive semi-definite")
-        # Keep the factor and solve with it in every cycle.  An explicit
-        # inverse costs about 6x the factorization on the A6000 (float64:
-        # 62 ms against 11 ms at 2187 unknowns), while a solve with the factor
-        # costs well under a millisecond.
         lev.minv = L
         lev.b_flat = wp.to_torch(_flat_view(lev.b, scalar))
         lev.x_flat = wp.to_torch(_flat_view(lev.x, scalar))
+        lev.b_flat_wp = _flat_view(lev.b, scalar)
+        lev.x_flat_wp = _flat_view(lev.x, scalar)
+        # The explicit inverse (``_coarse_solve``): formed once here, then one
+        # matrix-vector product per V-cycle instead of two triangular solves.
+        lev.coarse_inv = lev.coarse_inv_wp = None
+        lev.coarse_cond = None
+        if L.shape[0] <= self.COARSE_INVERSE_MAX and self._own_coarse_solve():
+            Mi = torch.cholesky_inverse(L)
+            Mi = 0.5 * (Mi + Mi.T)  # exactly symmetric: the V-cycle stays a symmetric operator
+            # κ₁ of D A D, D = diag(A)^-1/2 (exact, from the inverse at hand).
+            # The errors of the Cholesky factor, its inverse and the product
+            # scale with D (van der Sluis), so they grow like this κ ε, not
+            # like the unscaled one: contact and barrier terms spread the
+            # diagonal over decades (sphere_roll: κ₁ 1e10 - 6e12, scaled 70 -
+            # 1.5e4, the product within 2e-15 of the solve).  Above the limit
+            # (a nearly singular coarse matrix, e.g. a trimmed cut's shifted
+            # one) the solve with the factor is kept.
+            dg = torch.diagonal(Af).rsqrt()
+            cond = float(torch.linalg.matrix_norm(dg[:, None] * Af * dg[None, :], ord=1)
+                         * torch.linalg.matrix_norm(Mi / (dg[:, None] * dg[None, :]), ord=1))
+            lev.coarse_cond = cond
+            if math.isfinite(cond) and cond <= self.COARSE_INVERSE_COND_MAX:
+                lev.coarse_inv = Mi.contiguous()
+                lev.coarse_inv_wp = wp.from_torch(lev.coarse_inv, dtype=wp.float64)
         # float64 work vectors of the coarse solve.  cholesky_solve still
         # allocates (column-major copies of L and b), so the coarse solve stays
         # outside the V-cycle's CUDA graphs (``vcycle``).
@@ -1669,7 +1757,28 @@ class GMGHierarchy:
             self._ext_stream = (ws.cuda_stream, ext)
         return torch.cuda.stream(self._ext_stream[1])
 
+    COARSE_INVERSE_MAX = 1200
+    """Coarse unknowns up to which ``_setup_coarse`` forms the coarse matrix's
+    explicit inverse and ``_coarse_solve`` multiplies by it (``_k_dense_mv_lanes``)
+    instead of solving with the Cholesky factor.  On the A6000 (float64) the
+    inverse costs 5 / 12 / 28 / 61 ms once per full update at 753 / 1200 /
+    1500 / 2187 unknowns, and saves 272 / 431 / 515 / 758 µs per V-cycle
+    (cholesky_solve 281 / 453 / 557 / 825 µs against the product's 9 / 22 /
+    42 / 67 µs in a graph): it pays off after 19 / 28 / 54 / 81 V-cycles.  A
+    full update serves some 50 (sphere_float: 1,998 V-cycles over 39 full
+    updates), so the limit stops where 30 would no longer do."""
+    COARSE_INVERSE_COND_MAX = 1e10
+    """Largest 1-norm condition number of the Jacobi-scaled coarse matrix
+    (``diag(A)^-1/2 A diag(A)^-1/2``) for which the explicit inverse is used
+    (else the Cholesky solve)."""
+
     def _coarse_solve(self, lev: _Level):
+        if getattr(lev, "coarse_inv_wp", None) is not None:
+            L = _lanes(_DENSE_LANES, self.device)
+            wp.launch(_k_dense_mv_lanes, dim=(lev.coarse_inv_wp.shape[0], L),
+                      inputs=[lev.coarse_inv_wp, lev.b_flat_wp, L], outputs=[lev.x_flat_wp],
+                      block_dim=L, device=self.device)
+            return
         with self._torch_stream():
             lev.b64.copy_(lev.b_flat.unsqueeze(1))
             # cholesky_solve: 1.7 ms at 4000 unknowns on the A6000, against
@@ -1678,16 +1787,36 @@ class GMGHierarchy:
             lev.x_flat.copy_(lev.y64.squeeze(1))
 
     # -- cycle --------------------------------------------------------------
+    def _mv(self, A: BsrMatrix, x, y, alpha: float, beta: float):
+        """y = alpha A x + beta y for the products with a level's matrix (the
+        smoother's, the residual after a coarse correction, PCG's ``K p``):
+        ``_k_bsr_mv_lanes``, Warp's ``bsr_mv`` with each block row's blocks
+        spread over a thread block of ``_MV_LANES``.  On the A6000 (float64,
+        ``tools/perf_scenes.py gmg`` of MechFoundry-IPC: a 5,753-node level,
+        24 blocks a row) it takes 48 µs against Warp's 77 µs, on a 251-node
+        coarse level 5 µs against 16 µs.  The transfers R and P keep Warp's
+        kernel: P has a few blocks a row and is faster there (6 against 25
+        µs).  Same products up to rounding (another summation order).
+        ``x`` and ``y`` must be distinct (else Warp's kernel)."""
+        if A.block_shape != (3, 3) or x.ptr == y.ptr:
+            bsr_mv(A, x, y, alpha=alpha, beta=beta)
+            return
+        L = _lanes(_MV_LANES, self.device)
+        sc = A.scalar_type
+        wp.launch(_k_bsr_mv_lanes, dim=(A.nrow, L),
+                  inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), L],
+                  outputs=[y], block_dim=L, device=self.device)
+
     def _smooth(self, lev: _Level, x, r, zero_init: bool, final_residual: bool):
         dev = self.device
         c0, coeffs = lev.cheb
         d = lev.d
         wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, x, d, c0, 0 if zero_init else 1], device=dev)
         for c1, c2 in coeffs:
-            bsr_mv(lev.A, d, r, alpha=-1.0, beta=1.0)
+            self._mv(lev.A, d, r, -1.0, 1.0)
             wp.launch(_k_cheb_step, dim=lev.n, inputs=[r, lev.dinv, x, d, c1, c2], device=dev)
         if final_residual:
-            bsr_mv(lev.A, d, r, alpha=-1.0, beta=1.0)
+            self._mv(lev.A, d, r, -1.0, 1.0)
 
     def _down(self):
         """First half of the V-cycle: pre-smoothing on each level and the
@@ -1707,7 +1836,7 @@ class GMGHierarchy:
             lev, c = self.levels[i], self.levels[i + 1]
             bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
             wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
-            bsr_mv(lev.A, lev.d, lev.r, alpha=-1.0, beta=1.0)
+            self._mv(lev.A, lev.d, lev.r, -1.0, 1.0)
             self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
         lev0 = self.levels[0]
         if lev0.dinv is not None:
@@ -1717,6 +1846,17 @@ class GMGHierarchy:
             )
         # a single-level hierarchy is a direct solve of K, fixed rows included
 
+    def _own_coarse_solve(self) -> bool:
+        """Whether ``_coarse_solve`` is this class's.  A subclass that replaces
+        it gets no explicit inverse from ``_setup_coarse`` and keeps the two
+        captured halves of the V-cycle around its (eager) coarse solve."""
+        return type(self)._coarse_solve is GMGHierarchy._coarse_solve
+
+    def _coarse_in_graph(self) -> bool:
+        """Whether the coarse solve is a Warp launch that a CUDA graph can hold
+        (the explicit inverse)."""
+        return getattr(self.levels[-1], "coarse_inv_wp", None) is not None and self._own_coarse_solve()
+
     def _vcycle_body(self):
         """``levels[0].x = M⁻¹ levels[0].b``, launched op by op."""
         self._down()
@@ -1725,23 +1865,40 @@ class GMGHierarchy:
 
     def vcycle(self, r: wp.array, z: wp.array):
         """``z = M⁻¹ r`` with one V-cycle (``z`` and ``r`` may be f32 or f64)."""
-        lev0 = self.levels[0]
         if not self._values_ready:
             raise RuntimeError("call update_values first")
-        dev = self.device
+        self._vcycle_in(r)
+        self._vcycle_launch()
+        self._vcycle_out(z)
+
+    def _vcycle_in(self, r: wp.array):
+        lev0 = self.levels[0]
         if r.dtype == lev0.b.dtype:
             wp.copy(lev0.b, r)
         else:
             wp.utils.array_cast(in_array=r, out_array=lev0.b)
+
+    def _vcycle_out(self, z: wp.array):
+        lev0 = self.levels[0]
+        if z.dtype == lev0.x.dtype:
+            wp.copy(z, lev0.x)
+        else:
+            wp.utils.array_cast(in_array=lev0.x, out_array=z)
+
+    def _vcycle_launch(self):
+        """The V-cycle on level 0's ``b`` and ``x``: its CUDA graph(s), else op by op."""
+        dev = self.device
         if self.opts.cuda_graph and dev.is_cuda and self._graph is not False:
             if self._graph is None:
                 # The V-cycle is some 15 small launches per level; on small
-                # meshes their launch cost dominates, so its two halves are
-                # captured once per update_values (the Chebyshev coefficients
-                # are baked in) and replayed.  Any capture failure falls back
-                # to launching.
+                # meshes their launch cost dominates, so it is captured once
+                # per update_values (the Chebyshev coefficients are baked in)
+                # and replayed.  Any capture failure falls back to launching.
+                # With the coarse level's explicit inverse (a Warp launch,
+                # ``_coarse_in_graph``) the whole cycle is one graph;
+                # otherwise its two halves are captured.
                 #
-                # The coarse solve between them runs eagerly: it is torch's
+                # The coarse solve between the halves runs eagerly: it is torch's
                 # cholesky_solve, which allocates column-major copies of the
                 # factor and the right-hand side from torch's caching
                 # allocator and frees after the call.  Captured, the graph
@@ -1753,15 +1910,22 @@ class GMGHierarchy:
                 # illegal address at the first V-cycle of the first system
                 # after the second was built, reported by the next bsr_mm).
                 try:
-                    with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
-                        self._down()
-                    g_down = cap.graph
-                    with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
-                        self._up()
-                    self._graph = (g_down, cap.graph)
+                    if self._coarse_in_graph():
+                        with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
+                            self._vcycle_body()
+                        self._graph = (cap.graph,)
+                    else:
+                        with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
+                            self._down()
+                        g_down = cap.graph
+                        with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
+                            self._up()
+                        self._graph = (g_down, cap.graph)
                 except Exception:  # noqa: BLE001
                     self._graph = False
-            if self._graph is not False:
+            if self._graph is not False and len(self._graph) == 1:
+                wp.capture_launch(self._graph[0])
+            elif self._graph is not False:
                 g_down, g_up = self._graph
                 wp.capture_launch(g_down)
                 self._coarse_solve(self.levels[-1])
@@ -1770,10 +1934,6 @@ class GMGHierarchy:
                 self._vcycle_body()
         else:
             self._vcycle_body()
-        if z.dtype == lev0.x.dtype:
-            wp.copy(z, lev0.x)
-        else:
-            wp.utils.array_cast(in_array=lev0.x, out_array=z)
 
     def as_preconditioner(self, dtype=None):
         """The V-cycle as a ``warp.optim.linear.LinearOperator`` (``use_cuda_graph=False``)."""
@@ -1815,6 +1975,9 @@ class GMGHierarchy:
                 "coarsened_by": lev.coarsened_by,
                 "coarse_shift": getattr(lev, "coarse_shift", None),
             }
+            if i == len(self.levels) - 1:
+                d["coarse_inverse"] = getattr(lev, "coarse_inv_wp", None) is not None
+                d["coarse_cond_scaled_1"] = getattr(lev, "coarse_cond", None)
             if lev.P is not None:
                 d["P_nnz_blocks"] = int(lev.P.nnz)
             out["levels"].append(d)
@@ -1833,6 +1996,152 @@ class GMGHierarchy:
 # ---------------------------------------------------------------------------
 # Krylov driver
 # ---------------------------------------------------------------------------
+
+
+def _pcg_work(n, vec, dev):
+    """PCG's direction vectors and device scalars, zeroed: ``(z, p, q, rz, rz_old, pq, rr, st)``."""
+    sc = _scalar_of(vec)
+    z = wp.zeros(n, dtype=vec, device=dev)
+    return (z, wp.zeros_like(z), wp.zeros_like(z), wp.zeros(1, dtype=sc, device=dev),
+            wp.zeros(1, dtype=sc, device=dev), wp.zeros(1, dtype=sc, device=dev),
+            wp.zeros(1, dtype=sc, device=dev), wp.zeros(3, dtype=wp.float64, device=dev))
+
+
+def _pcg_rest(hierarchy, K, x, r, work, first: bool):
+    """A PCG iteration's launches after the V-cycle (``z = M⁻¹ r``): direction,
+    ``K p``, update; r·z, p·Kp and r·r gathered into ``st``."""
+    z, p, q, rz_d, rz_old, pq_d, rr_d, st = work
+    dev = hierarchy.device
+    n = K.nrow
+    wp.utils.array_inner(r, z, out=rz_d)
+    if first:
+        wp.copy(p, z)
+    else:
+        wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
+    hierarchy._mv(K, p, q, 1.0, 0.0)
+    wp.utils.array_inner(p, q, out=pq_d)
+    wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
+    wp.utils.array_inner(r, r, out=rr_d)
+    wp.copy(rz_old, rz_d)
+    wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
+
+
+def _pcg_iteration(hierarchy, K, x, r, work, first: bool):
+    """One PCG iteration, op by op: the V-cycle, then ``_pcg_rest``."""
+    hierarchy.vcycle(r, work[0])
+    _pcg_rest(hierarchy, K, x, r, work, first)
+
+
+def _pcg_raise(rz_v: float, pq_v: float):
+    if not rz_v > 0.0:
+        raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
+    if not pq_v > 0.0:
+        raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq_v:.3e})")
+
+
+def _pcg_loop(step, st, target, maxiter, rnorm, bnorm, history):
+    """PCG's iterations with the stopping test on the host, one read of
+    ``st`` (r·z, p·Kp, r·r) per iteration; ``step(first)`` launches one
+    iteration (``_pcg_iteration``, or the V-cycle and ``_PCGGraph``'s graph)."""
+    it = 0
+    while rnorm > target and it < maxiter:
+        step(it == 0)
+        rz_v, pq_v, rr_v = (float(v) for v in st.numpy())
+        _pcg_raise(rz_v, pq_v)
+        rnorm = math.sqrt(max(rr_v, 0.0))
+        it += 1
+        if history is not None:
+            history.append(rnorm / bnorm)
+    return it, rnorm
+
+
+class _PCGGraph:
+    """A PCG iteration's launches between two V-cycles as one CUDA graph, two
+    of them (first iteration, later ones): the V-cycle's output copied out,
+    direction, ``K p``, update, r·z, p·Kp and r·r (``_pcg_rest``), and the new
+    residual copied in as the next V-cycle's right-hand side.  An iteration
+    is then two graph launches, the V-cycle's (``_vcycle_launch``) and this,
+    instead of every op, so the GPU waits less for the host after each
+    iteration's read-back.  The same kernels on the same data in the same
+    order (the residual is copied in at the end of an iteration instead of at
+    the start of the next): the same iterates bit for bit.
+
+    The read-back itself stays: a CUDA graph's conditional while node (the
+    stopping test on the device, no read per iteration) cannot hold Warp's
+    ``array_inner``, whose reduction allocates temporary memory inside the
+    graph; a reduction without one sums in another order (round-off).
+
+    The graphs hold ``K``'s arrays, level 0's ``b`` and ``x`` and their own
+    vectors (``x`` and ``r`` are copied in, ``x`` back), not the V-cycle, so a
+    full update (a new V-cycle graph) does not recapture them.  Kept on the
+    hierarchy while those arrays and the vector type stay the same; captured
+    at the second solve with the same arrays, so a ``K`` rebuilt for every
+    solve never pays a capture.
+    """
+
+    @classmethod
+    def get(cls, hierarchy, K, vec):
+        dev = hierarchy.device
+        if not (hierarchy.opts.cuda_graph and dev.is_cuda) or dev.is_capturing:
+            return None
+        if getattr(hierarchy, "_pcg_graph_off", False):
+            return None
+        lev0 = hierarchy.levels[0]
+        key = (K.offsets.ptr, K.columns.ptr, K.values.ptr, K.nrow, K.ncol, vec, lev0.b.ptr, lev0.x.ptr)
+        g = getattr(hierarchy, "_pcg_graph", None)
+        if g is not None and g.key == key:
+            return g
+        hierarchy._pcg_graph = None
+        if getattr(hierarchy, "_pcg_key", None) != key:
+            hierarchy._pcg_key = key  # first solve with these arrays: op by op
+            return None
+        try:
+            g = cls(hierarchy, K, vec, key)
+        except Exception as e:  # noqa: BLE001 - after a failed capture the iterations launch op by op
+            hierarchy._pcg_graph_off = True
+            hierarchy._timings["pcg_graph_error"] = f"{type(e).__name__}: {e}"[:300]
+            return None
+        hierarchy._pcg_graph = g
+        t = hierarchy._timings
+        t["pcg_graph_captures"] = t.get("pcg_graph_captures", 0) + 1
+        return g
+
+    def __init__(self, hierarchy, K, vec, key):
+        dev = hierarchy.device
+        lev0 = hierarchy.levels[0]
+        # K and level 0's vectors kept alive: the graphs hold their pointers
+        self.key, self.K, self.b0, self.x0 = key, K, lev0.b, lev0.x
+        self.x = wp.zeros(K.nrow, dtype=vec, device=dev)
+        self.r = wp.zeros_like(self.x)
+        self.work = _pcg_work(K.nrow, vec, dev)
+        self.st = self.work[-1]
+        graphs = []
+        for first in (True, False):
+            with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
+                if first:
+                    for a in self.work[1:]:  # fresh zeros, as the op-by-op loop's (z: the V-cycle's output)
+                        a.zero_()
+                hierarchy._vcycle_out(self.work[0])
+                _pcg_rest(hierarchy, K, self.x, self.r, self.work, first)
+                hierarchy._vcycle_in(self.r)
+            graphs.append(cap.graph)
+        self.g_first, self.g_next = graphs
+
+    def solve(self, hierarchy, x, r, target, maxiter, rnorm, bnorm, history):
+        """``_pcg_loop`` from ``x``, ``r`` (``x`` updated in place)."""
+        if not hierarchy._values_ready:
+            raise RuntimeError("call update_values first")
+        wp.copy(self.x, x)
+        wp.copy(self.r, r)
+        hierarchy._vcycle_in(self.r)
+
+        def step(first):
+            hierarchy._vcycle_launch()
+            wp.capture_launch(self.g_first if first else self.g_next)
+
+        out = _pcg_loop(step, self.st, target, maxiter, rnorm, bnorm, history)
+        wp.copy(x, self.x)
+        return out
 
 
 def solve_gmg(
@@ -1868,9 +2177,10 @@ def solve_gmg(
     r = wp.clone(b)
     if x0 is not None:
         bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
-    z = wp.zeros_like(r)
-    p = wp.zeros_like(r)
-    q = wp.zeros_like(r)
+    if krylov != "cg":
+        z = wp.zeros_like(r)
+        p = wp.zeros_like(r)
+        q = wp.zeros_like(r)
     r_old = wp.zeros_like(r) if krylov == "fcg" else None
     bnorm = math.sqrt(float(wp.utils.array_inner(b, b)))
     if bnorm == 0.0:
@@ -1883,37 +2193,18 @@ def solve_gmg(
     target = tol * (rnorm if (relative_to_initial and x0 is not None) else bnorm)
     it = 0
     rz = None
-    if krylov == "cg":
+    if krylov == "cg" and rnorm > target and it < maxiter:
         # Scalars stay on the device; one host read per iteration (r·z, p·Kp
-        # and r·r together) instead of three, which dominates on small meshes.
-        sdt = sc
-        rz_d = wp.zeros(1, dtype=sdt, device=dev)
-        rz_old = wp.zeros(1, dtype=sdt, device=dev)
-        pq_d = wp.zeros(1, dtype=sdt, device=dev)
-        rr_d = wp.zeros(1, dtype=sdt, device=dev)
-        st = wp.zeros(3, dtype=wp.float64, device=dev)
-        while rnorm > target and it < maxiter:
-            hierarchy.vcycle(r, z)
-            wp.utils.array_inner(r, z, out=rz_d)
-            if it == 0:
-                wp.copy(p, z)
-            else:
-                wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
-            bsr_mv(K, p, q, alpha=1.0, beta=0.0)
-            wp.utils.array_inner(p, q, out=pq_d)
-            wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
-            wp.utils.array_inner(r, r, out=rr_d)
-            wp.copy(rz_old, rz_d)
-            wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
-            rz_v, pq_v, rr_v = (float(v) for v in st.numpy())
-            if not rz_v > 0.0:
-                raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_v:.3e})")
-            if not pq_v > 0.0:
-                raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq_v:.3e})")
-            rnorm = math.sqrt(max(rr_v, 0.0))
-            it += 1
-            if history is not None:
-                history.append(rnorm / bnorm)
+        # and r·r together) instead of three, which dominates on small
+        # meshes.  An iteration's launches between V-cycles are one CUDA
+        # graph (``_PCGGraph``) from the second solve with the same K on.
+        g = _PCGGraph.get(hierarchy, K, vec)
+        if g is not None:
+            it, rnorm = g.solve(hierarchy, x, r, target, maxiter, rnorm, bnorm, history)
+        else:
+            work = _pcg_work(n, vec, dev)
+            it, rnorm = _pcg_loop(lambda first: _pcg_iteration(hierarchy, K, x, r, work, first), work[-1],
+                                  target, maxiter, rnorm, bnorm, history)
     while krylov != "cg" and rnorm > target and it < maxiter:
         hierarchy.vcycle(r, z)
         if krylov == "fcg" and rz is not None:
@@ -1930,7 +2221,7 @@ def solve_gmg(
         else:
             wp.launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
         rz = rz_new
-        bsr_mv(K, p, q, alpha=1.0, beta=0.0)
+        hierarchy._mv(K, p, q, 1.0, 0.0)
         pq = float(wp.utils.array_inner(p, q))
         if pq <= 0.0:
             raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq:.3e})")

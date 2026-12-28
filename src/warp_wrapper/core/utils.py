@@ -1111,6 +1111,8 @@ def solve_linear_system(
                 return du
             fb = (_cache or {}).get("fallback", "amgx")
             fb_cache = (_cache or {}).get("fallback_cache", None)
+            if callable(fb_cache):  # resolved lazily (``AbstractField._gmg_cache``)
+                fb_cache = _cache["fallback_cache"] = fb_cache()
             if fb == "gmg":
                 raise ValueError("gmg_fallback must name another backend")
             return solve_linear_system(
