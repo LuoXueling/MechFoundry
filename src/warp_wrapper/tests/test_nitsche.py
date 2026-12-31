@@ -954,3 +954,92 @@ class TestChunkedVsFlat:
         beta_flat = flat_solver._beta_element.cpu().numpy()
         beta_chunk = chunked_solver._beta_element.cpu().numpy()
         np.testing.assert_allclose(beta_flat, beta_chunk, rtol=1e-5)
+
+
+# ===================================================================
+# BC masks without BC regions
+# ===================================================================
+class TestNoBcMasks:
+    """With no Dirichlet and no Neumann region, ``_build_nitsche_bc_masks``
+    takes its zero path; its arrays equal the general path's bit for bit
+    (flat and chunked quadratures)."""
+
+    @pytest.fixture(autouse=True)
+    def _tmp(self, tmp_path):
+        self.tmp = str(tmp_path)
+
+    _ATTRS = ("_u_bar_nodal", "_t_bar_nodal", "_psi_D_nodal", "_psi_N_nodal", "_neumann_t_count")
+    _QP = ("u_bar_qp", "t_bar_qp", "psi_D_qp", "psi_N_qp", "n_face_qp")
+
+    def _arrays(self, s):
+        out = {k: getattr(s, k).clone() for k in self._ATTRS}
+        out["regions"] = list(s._neumann_regions)
+        holders = [(f"chunk{i}.", c, "") for i, c in enumerate(s._nitsche_chunks)] or [("", s, "_")]
+        for name, h, pre in holders:
+            for k in self._QP:
+                a = getattr(h, pre + k)
+                out[name + k] = (str(a.dtype), tuple(a.shape), wp.to_torch(a).clone())
+        return out
+
+    def _check(self, s):
+        assert not s._original_dirichlet_bcs_dict and not s._original_neumann_bcs_dict
+        s._build_nitsche_bc_masks()
+        fast = self._arrays(s)
+        with s._widened_bc_isclose():
+            s._build_nitsche_bc_masks_inner(s._node_positions_torch(), s.space.node_count())
+        full = self._arrays(s)
+        assert fast.keys() == full.keys()
+        for k in fast:
+            a, b = fast[k], full[k]
+            if isinstance(a, tuple):
+                assert a[:2] == b[:2], k
+                a, b = a[2], b[2]
+            if isinstance(a, torch.Tensor):
+                assert a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b), k
+            else:
+                assert a == b, k
+
+    def test_flat(self):
+        from core.nitsche_field import NitscheNeoHookean
+
+        nodes, elements = _make_cube_octree_mesh(n=4)
+        s = NitscheNeoHookean(
+            "configs.config_nitsche_example",
+            override_params={
+                "output_root": self.tmp,
+                "octree_mesh": {"nodes": nodes, "elements": elements, "sdf": _make_sdf_for_inner_cube(nodes)},
+                "phase_field_epsilon": 0.05,
+                "dirichlet_bcs_dict": {},
+                "neumann_bcs_dict": {},
+                **_OVERRIDES,
+            },
+        )
+        assert not s._nitsche_chunks
+        self._check(s)
+
+    @pytest.mark.skipif(not HAS_TRIMESH, reason="needs trimesh")
+    def test_chunked(self):
+        from core.nitsche_field import NitscheNeoHookean
+
+        mesh = __import__("trimesh").creation.icosphere(subdivisions=3, radius=0.5)
+        coarse = trimesh_sdf.trimesh_to_octree(
+            mesh, bounds=(-1.005,) * 3 + (1.005,) * 3, init_octree_depth=3, octree_depth=3,
+            domain_length=2.0, device="cuda",
+        )
+        s = NitscheNeoHookean(
+            "configs.config_nitsche_example",
+            override_params={
+                "output_root": self.tmp,
+                "octree_mesh": coarse,
+                "geometric_func": trimesh_sdf.make_trimesh_geometric_func(mesh, device="cuda"),
+                "quad_refinement_depth": 2,
+                "phase_field_epsilon": 0.02,
+                "heuristic_beta": True,
+                "dirichlet_bcs_dict": {},
+                "neumann_bcs_dict": {},
+                "_force_chunked": True,
+                **_OVERRIDES,
+            },
+        )
+        assert s._nitsche_chunks
+        self._check(s)

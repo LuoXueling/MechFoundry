@@ -132,6 +132,35 @@ def test_lattice_frame_positions_and_keys():
         keys_from_positions(torch.tensor([[1.125, 0.0, 0.0]]), fr)  # outside the cube
 
 
+def test_frame_vectors_and_node_ijk_are_cached_exactly():
+    """``LatticeFrame._vec`` hands out one tensor per vector and device,
+    keyed by the exact bits (an origin of -0.0 keeps its sign), and
+    ``OctreeCut.node_ijk`` is kept until ``node_keys`` is replaced or
+    changed in place."""
+    from core.octree_cut import OctreeCut
+
+    a = LatticeFrame((-0.0, 0.0, 1.0), (0.5, 0.5, 0.5), 3)
+    b = LatticeFrame((0.0, 0.0, 1.0), (0.5, 0.5, 0.5), 3)
+    va, vb = a._vec(a.origin, "cpu"), b._vec(b.origin, "cpu")
+    assert va is a._vec(a.origin, "cpu") and va is not vb
+    assert torch.signbit(va).tolist() == [True, False, False]
+    assert torch.signbit(vb).tolist() == [False, False, False]
+    assert torch.equal(a.positions(torch.zeros(1, 3, dtype=torch.int64)), va.unsqueeze(0))
+
+    depth = 3
+    ijk = torch.tensor([[0, 0, 0], [8, 8, 8], [1, 2, 3]])
+    z = torch.zeros(0, dtype=torch.int64)
+    c = OctreeCut(depth=depth, frame=a, node_keys=node_key(ijk, depth), elements=z.reshape(0, 8),
+                  elem_level=z.to(torch.int8), elem_code=z, zorder=z,
+                  edge_hanging=z.reshape(0, 3), face_hanging=z.reshape(0, 5))
+    first = c.node_ijk
+    assert torch.equal(first, ijk) and c.node_ijk is first
+    c.node_keys = node_key(ijk[:2], depth)  # replaced
+    assert torch.equal(c.node_ijk, ijk[:2])
+    c.node_keys[1] = node_key(ijk[2:], depth)[0]  # changed in place
+    assert torch.equal(c.node_ijk, ijk[[0, 2]])
+
+
 def test_check_hanging_tables():
     eh = torch.tensor([[10, 1, 2], [11, 2, 3]])
     fh = torch.tensor([[12, 1, 2, 3, 4]])
@@ -146,3 +175,39 @@ def test_check_hanging_tables():
     rep = check_hanging_tables(torch.tensor([[10, 1, 2], [10, 3, 4]]), torch.tensor([[10, 5, 6, 7, 8]]))
     assert rep.multi_row_slaves.tolist() == [10] and rep.slaves_in_both.tolist() == [10]
     assert check_hanging_tables(None, None).ok
+
+
+def test_caches_under_inference_mode():
+    """A cut made under ``torch.inference_mode`` (no version counters) still
+    gives ``node_ijk`` and ``leaf_keys``; a frame vector or a device table
+    first made under it stays usable by autograd afterwards."""
+    from core.octree_cut import OctreeCut
+
+    depth = 3
+    ijk = torch.tensor([[0, 0, 0], [8, 8, 8], [1, 2, 3]])
+    frame = LatticeFrame((0.125, -0.375, 2.0), (0.0625, 0.0625, 0.0625), depth)  # values no other test uses
+    with torch.inference_mode():
+        z = torch.zeros(0, dtype=torch.int64)
+        code = torch.tensor([0, 1], dtype=torch.int64)
+        level = torch.tensor([1, 2], dtype=torch.int8)
+        c = OctreeCut(depth=depth, frame=frame, node_keys=node_key(ijk, depth), elements=z.reshape(0, 8),
+                      elem_level=level, elem_code=code, zorder=z,
+                      edge_hanging=z.reshape(0, 3), face_hanging=z.reshape(0, 5))
+        frame.positions(ijk)  # first use of the frame's vectors
+    assert torch.equal(c.node_ijk, ijk)
+    assert torch.equal(c.leaf_keys, (torch.ones_like(code) << (3 * level.long())) | code)
+    p = torch.tensor([[0.5, 0.25, 2.5]], dtype=torch.float64, requires_grad=True)
+    frame.to_lattice(p).sum().backward()
+    assert p.grad is not None
+
+
+def test_device_tables_made_outside_inference_mode(monkeypatch):
+    # nitsche_field's Gauss and trilinear tables (shared per device)
+    import core.nitsche_field as nf
+
+    monkeypatch.setattr(nf, "_DEVICE_CONSTANTS", {})
+    with torch.inference_mode():
+        g = nf._gauss_points(torch.float64, "cpu")
+        t = nf._trilinear_interp("cpu")
+    assert not torch.is_inference(g) and not torch.is_inference(t)
+    assert nf._gauss_points(torch.float64, torch.device("cpu")) is g

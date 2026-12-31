@@ -650,18 +650,15 @@ def build_bc_projector(
         if bc_nodes.shape[0] == 0:
             return bd_matrix
 
-        bc_nodes_i32 = bc_nodes.to(dtype=torch.int32)
-        rows = wp.from_torch(bc_nodes_i32.contiguous(), dtype=wp.int32)
-        cols = wp.from_torch(bc_nodes_i32.contiguous(), dtype=wp.int32)
+        bc_nodes_i32 = bc_nodes.to(dtype=torch.int32).contiguous()
+        rows = wp.from_torch(bc_nodes_i32, dtype=wp.int32)  # rows and columns alike
 
-        n_bc = bc_nodes.shape[0]
         torch_dtype = torch.float64 if scalar_type == wp.float64 else torch.float32
-        blocks_t = torch.zeros(n_bc, dim, dim, dtype=torch_dtype, device=device)
-        for d in range(dim):
-            blocks_t[:, d, d] = bc_mask[bc_nodes, d].to(dtype=torch_dtype)
-        blocks_wp = wp.from_torch(blocks_t.contiguous(), dtype=block_type)
+        # block i: diag(bc_mask[bc_nodes[i]]), zeros elsewhere
+        blocks_t = torch.diag_embed(bc_mask[bc_nodes].to(device=device, dtype=torch_dtype)).contiguous()
+        blocks_wp = wp.from_torch(blocks_t, dtype=block_type)
 
-        bsr_set_from_triplets(bd_matrix, rows, cols, blocks_wp)
+        bsr_set_from_triplets(bd_matrix, rows, rows, blocks_wp)
         return bd_matrix
 
     # Numpy path (backward compat)

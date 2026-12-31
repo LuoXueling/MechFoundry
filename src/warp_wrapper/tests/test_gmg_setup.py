@@ -558,6 +558,34 @@ def test_interp_rows_match_torch_rows(cuts):
     assert n_hang > 0
 
 
+def test_rows_scatter_and_slave_mask_match_torch(cuts):
+    """``InterpRows.to_csr`` (one kernel) gives the rows of a boolean mask
+    over the padded slots and, with ``rows=True``, each entry's row;
+    ``slave_mask`` is ``slave_expansion``'s mask (its triplets repeat each
+    slave once per master)."""
+    from core.transfer import ROW_W, interp_rows
+
+    for name in ALL_CASES:
+        cut = cuts[name]
+        rows = interp_rows(cut, cut.node_ijk.to(torch.float64))
+        mask = torch.arange(ROW_W).unsqueeze(0) < rows.cnt.unsqueeze(1)
+        cnt = rows.cnt.long()
+        for n_nnz in (None, int(cnt.sum())):
+            indptr, rr, cols, ws = rows.to_csr(n_nnz, rows=True)
+            _eq(indptr[1:], torch.cumsum(cnt, 0), f"{name} indptr")
+            _eq(cols, rows.cols[mask], f"{name} cols")
+            _eq(ws, rows.w[mask], f"{name} weights")
+            _eq(rr, torch.repeat_interleave(torch.arange(cnt.numel()), cnt), f"{name} rows")
+            _eq(rows.to_csr(n_nnz)[1], cols, f"{name} cols without rows")
+        is_s, masters = gm.slave_mask(cut)
+        s, r, c, w = slave_expansion(cut)
+        _eq(is_s, s, f"{name} slave mask")
+        eh, fh = cut.edge_hanging.long(), cut.face_hanging.long()
+        n_keep = cut.n_nodes - eh.shape[0] - fh.shape[0]
+        _eq(r[n_keep:], torch.cat([eh[:, 0].repeat_interleave(2), fh[:, 0].repeat_interleave(4)]), f"{name} slave rows")
+        _eq(c[n_keep:], masters, f"{name} masters")
+
+
 def test_parity_prolongation_matches_reference(cuts):
     from core.octree_cut import clamp_cut
 

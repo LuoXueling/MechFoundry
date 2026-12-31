@@ -1841,3 +1841,11 @@ def test_masked_f32_cast_of_k_equals_a_fresh_copy(cuts, monkeypatch):
     a = wp.to_torch(A0.values)[: A0.nnz].contiguous().view(torch.uint8)
     b = wp.to_torch(ref.values)[: ref.nnz].contiguous().view(torch.uint8)
     assert torch.equal(a, b)
+
+
+def test_slaves_from_groups_takes_any_index_shape():
+    # (slaves, masters, weight) tuples with [k, 1] slaves, as is_slave[s] = True took them
+    from core.gmg import _slaves_from_groups
+
+    got = _slaves_from_groups([(torch.tensor([[1], [4]]), None, None), (torch.tensor([6]), None, None)], 8, "cpu")
+    assert got.tolist() == [False, True, False, False, True, False, True, False]

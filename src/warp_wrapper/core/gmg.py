@@ -145,6 +145,7 @@ from .octree_cut import (
     OctreeCut,
     SortedKeySet,
     _compact1by2_w,
+    _find_w,
     _part1by2_w,
     referenced_cut,
     clamp_cut,
@@ -162,6 +163,7 @@ __all__ = [
     "is_gpu_error",
     "parity_prolongation_triplets",
     "slave_expansion",
+    "slave_mask",
     "coarse_pattern",
     "coarsen_families",
     "family_prolongation_triplets",
@@ -832,6 +834,131 @@ def _k_touch(
                                 wp.atomic_add(hits, int(perm[lo]), 1)
 
 
+@wp.kernel(enable_backward=False)
+def _k_level_masks(
+    nG: int, fkeys: wp.array(dtype=wp.int64), nF: int, gkeys: wp.array(dtype=wp.int64),
+    cur_dir: wp.array2d(dtype=wp.uint8), slave: wp.array(dtype=wp.uint8), dir_g: wp.array2d(dtype=wp.uint8),
+    free_g: wp.array2d(dtype=wp.uint8), fr: wp.array(dtype=wp.int64), fc: wp.array(dtype=wp.int64),
+    fw: wp.array(dtype=wp.float64), cur_free: wp.array2d(dtype=wp.uint8), colpos: wp.array2d(dtype=wp.uint8),
+):
+    # Threads [0, nG): a coarse node's Dirichlet components (those of the fine
+    # node with its key, unless it is a slave) and its free components before
+    # the column test.  Threads [nG, nG + nnz): the columns with a positive
+    # weight from a free fine component (the column sums of the weights over
+    # free fine components are positive exactly there: the weights are not
+    # negative).
+    t = wp.tid()
+    if t < nG:
+        f = _find_w(fkeys, 0, nF, gkeys[t])
+        s = slave[t]
+        for c in range(3):
+            d = wp.uint8(0)
+            if f >= 0 and s == wp.uint8(0):
+                if cur_dir[f, c] != wp.uint8(0):
+                    d = wp.uint8(1)
+            dir_g[t, c] = d
+            fg = wp.uint8(0)
+            if d == wp.uint8(0) and s == wp.uint8(0):
+                fg = wp.uint8(1)
+            free_g[t, c] = fg
+        return
+    e = t - nG
+    r = int(fr[e])
+    for c in range(3):
+        cf = wp.float64(0.0)
+        if cur_free[r, c] != wp.uint8(0):
+            cf = wp.float64(1.0)
+        if fw[e] * cf > wp.float64(0.0):
+            colpos[int(fc[e]), c] = wp.uint8(1)
+
+
+@wp.kernel(enable_backward=False)
+def _k_level_weights(
+    nG: int, free_g: wp.array2d(dtype=wp.uint8), colpos: wp.array2d(dtype=wp.uint8), fr: wp.array(dtype=wp.int64),
+    fc: wp.array(dtype=wp.int64), fw: wp.array(dtype=wp.float64), cur_free: wp.array2d(dtype=wp.uint8),
+    wv: wp.array2d(dtype=wp.float64), live: wp.array(dtype=wp.uint8), counts: wp.array(dtype=wp.int32),
+):
+    # Threads [0, nG): free components without a positive column cleared, and
+    # counted.  Threads [nG, nG + nnz): each weight times its fine and coarse
+    # free flags (as 1.0 / 0.0, in that order), and whether any is positive
+    # (counted).  A coarse flag is read as (free before the column test) and
+    # (positive column), whichever of the two writes of thread nG's half it
+    # sees.
+    t = wp.tid()
+    if t < nG:
+        n = int(0)
+        for c in range(3):
+            if free_g[t, c] != wp.uint8(0):
+                if colpos[t, c] == wp.uint8(0):
+                    free_g[t, c] = wp.uint8(0)
+                else:
+                    n += 1
+        if n > 0:
+            wp.atomic_add(counts, 0, n)
+        return
+    e = t - nG
+    r = int(fr[e])
+    g = int(fc[e])
+    any_pos = int(0)
+    for c in range(3):
+        cf = wp.float64(0.0)
+        if cur_free[r, c] != wp.uint8(0):
+            cf = wp.float64(1.0)
+        cg = wp.float64(0.0)
+        if free_g[g, c] != wp.uint8(0) and colpos[g, c] != wp.uint8(0):
+            cg = wp.float64(1.0)
+        v = (fw[e] * cf) * cg
+        wv[e, c] = v
+        if v > wp.float64(0.0):
+            any_pos = 1
+    live[e] = wp.uint8(any_pos)
+    if any_pos != 0:
+        wp.atomic_add(counts, 1, 1)
+
+
+def _level_masks(F: OctreeCut, G: OctreeCut, f_dir, f_free, g_slave, fr, fc, fw):
+    """The masks and weights of a coarsening step in two launches: ``G``'s
+    Dirichlet and free components (from the fine node with the same key, no
+    slaves, a free component needs a positive column of the weights over
+    free fine components), the weights times the free flags of both ends,
+    which entries stay (a positive weight), and the counts of free
+    components and kept entries (device).  As the torch formulation
+    (``node_keyset.find``, ``index_add_``), with the column test exact
+    because the interpolation weights are not negative."""
+    from .transfer import _w as _wt  # descriptors (a fraction of wp.from_torch's host time)
+
+    dev = G.device
+    nG, nnz = G.n_nodes, int(fr.numel())
+    wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+    u8 = torch.uint8
+    dir_g = torch.empty((nG, 3), dtype=u8, device=dev)
+    free_g = torch.empty((nG, 3), dtype=u8, device=dev)
+    colpos = torch.zeros((nG, 3), dtype=u8, device=dev)
+    wv = torch.empty((max(nnz, 1), 3), dtype=torch.float64, device=dev)
+    live = torch.empty(max(nnz, 1), dtype=u8, device=dev)
+    counts = torch.zeros(2, dtype=torch.int32, device=dev)
+    fr, fc, fw = fr.long().contiguous(), fc.long().contiguous(), fw.to(torch.float64).contiguous()
+    fdir = f_dir.contiguous().view(u8)
+    ffree = f_free.contiguous().view(u8)
+    if nG + nnz:
+        a_fr, a_fc, a_fw = _wt(_nz1(fr), wp.int64), _wt(_nz1(fc), wp.int64), _wt(_nz1(fw), wp.float64)
+        a_free, a_col, a_ffree = _wt(_nz1(free_g), wp.uint8), _wt(_nz1(colpos), wp.uint8), _wt(_nz1(ffree), wp.uint8)
+        wp.launch(_k_level_masks, dim=nG + nnz, device=wdev, stream=stream, inputs=[
+            nG, _wt(_nz1(F.node_keys.contiguous()), wp.int64), F.n_nodes, _wt(_nz1(G.node_keys.contiguous()), wp.int64),
+            _wt(_nz1(fdir), wp.uint8), _wt(_nz1(g_slave.contiguous().view(u8)), wp.uint8),
+            _wt(_nz1(dir_g), wp.uint8), a_free, a_fr, a_fc, a_fw, a_ffree, a_col])
+        wp.launch(_k_level_weights, dim=nG + nnz, device=wdev, stream=stream, inputs=[
+            nG, a_free, a_col, a_fr, a_fc, a_fw, a_ffree, _wt(wv, wp.float64), _wt(live, wp.uint8),
+            _wt(counts, wp.int32)])
+    return dir_g.view(torch.bool), free_g.view(torch.bool), wv[:nnz], live[:nnz].view(torch.bool), counts
+
+
+def _nz1(t):
+    """A tensor with at least one element (Warp gets a valid pointer)."""
+    return t if t.numel() else torch.zeros((1,) + tuple(t.shape[1:]), dtype=t.dtype, device=t.device)
+
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
@@ -1164,8 +1291,40 @@ def _slaves_from_groups(constraint_groups, n, device) -> Optional[torch.Tensor]:
             s = wp.to_torch(g["slave"]).long().to(device)
         else:
             s = torch.as_tensor(g[0]).long().to(device)
-        is_slave[s] = True
+        is_slave.index_fill_(0, s.reshape(-1), True)  # any shape, as is_slave[s] = True took it
     return is_slave
+
+
+def _slave_flags(cut: OctreeCut):
+    """``(is_slave[V], masters, flags)``: :func:`slave_mask` before its host
+    read, ``flags`` the device pair (slave count, a master is a slave) that
+    :func:`_check_slaves` takes."""
+    n = cut.n_nodes
+    dev = cut.device
+    eh, fh = cut.edge_hanging.long(), cut.face_hanging.long()
+    # (index_fill_: an index assignment of a Python scalar copies it to the
+    # device and waits for the stream)
+    is_slave = torch.zeros(n, dtype=torch.bool, device=dev)
+    is_slave.index_fill_(0, eh[:, 0], True).index_fill_(0, fh[:, 0], True)
+    masters = torch.cat([eh[:, 1:].reshape(-1), fh[:, 1:].reshape(-1)])
+    return is_slave, masters, torch.stack([is_slave.sum(), is_slave[masters].any().long()])
+
+
+def _check_slaves(cut: OctreeCut, n_slave: int, bad: int):
+    """The checks of :func:`slave_mask` on the values of its flags."""
+    if n_slave != cut.edge_hanging.shape[0] + cut.face_hanging.shape[0]:
+        raise ValueError("a node appears in more than one hanging row")
+    if bad:
+        raise ValueError("a hanging master is itself a slave (cut is not vertex balanced)")
+
+
+def slave_mask(cut: OctreeCut):
+    """The slave mask of :func:`slave_expansion` with its checks, without the
+    triplets: ``(is_slave[V], masters)`` (``masters``: the edge rows'
+    masters, then the face rows').  One host read (both checks)."""
+    is_slave, masters, flags = _slave_flags(cut)
+    _check_slaves(cut, *flags.tolist())
+    return is_slave, masters
 
 
 def slave_expansion(cut: OctreeCut):
@@ -1173,23 +1332,18 @@ def slave_expansion(cut: OctreeCut):
 
     Non-slaves map to themselves (weight 1); an edge slave to its two masters
     (½ each); a face slave to its four masters (¼ each).
-    Returns ``(is_slave[V], rows, cols, weights)``.
+    Returns ``(is_slave[V], rows, cols, weights)``.  One host read
+    (:func:`slave_mask`; its count sizes the non-slave list).
     """
     n = cut.n_nodes
     dev = cut.device
     eh, fh = cut.edge_hanging.long(), cut.face_hanging.long()
-    is_slave = torch.zeros(n, dtype=torch.bool, device=dev)
-    is_slave[eh[:, 0]] = True
-    is_slave[fh[:, 0]] = True
-    masters = torch.cat([eh[:, 1:].reshape(-1), fh[:, 1:].reshape(-1)])
-    # both checks in one read; the count sizes the non-slave list
-    n_slave, bad = torch.stack([is_slave.sum(), is_slave[masters].any().long()]).tolist()
-    if n_slave != eh.shape[0] + fh.shape[0]:
-        raise ValueError("a node appears in more than one hanging row")
-    if bad:
-        raise ValueError("a hanging master is itself a slave (cut is not vertex balanced)")
+    is_slave, masters = slave_mask(cut)
+    n_slave = eh.shape[0] + fh.shape[0]
     keep = torch.nonzero_static(~is_slave, size=n - n_slave).squeeze(1)  # torch.nonzero(~is_slave)
-    rows = torch.cat([keep, eh[:, 0].repeat_interleave(2), fh[:, 0].repeat_interleave(4)])
+    # each slave once per master (repeat_interleave by a constant, without its host read)
+    rows = torch.cat([keep, eh[:, 0].unsqueeze(1).expand(-1, 2).reshape(-1),
+                      fh[:, 0].unsqueeze(1).expand(-1, 4).reshape(-1)])
     cols = torch.cat([keep, masters])
     w = torch.cat(
         [
@@ -1539,7 +1693,7 @@ def coarsen_families(cut: OctreeCut):
     if bool(partial.any()):
         blocked = _parents_touching_finer(cut, ul[partial], uc[partial])
         idx = torch.nonzero(partial).squeeze(1)
-        merge[idx[blocked]] = False
+        merge.index_fill_(0, idx[blocked], False)
     # Undo the merges that would make a hanging master a slave, until none
     # does (usually no round: the check is one gather on the new cut).
     while True:
@@ -1549,7 +1703,7 @@ def coarsen_families(cut: OctreeCut):
         undo = _parents_in_chains(new, uc[merge], ul[merge])
         if undo is None:
             return new, (uc[merge], ul[merge])
-        merge[torch.nonzero(merge).squeeze(1)[undo]] = False
+        merge.index_fill_(0, torch.nonzero(merge).squeeze(1)[undo], False)
 
 
 def _merge_families(cut: OctreeCut, merge, inv, uc, ul) -> OctreeCut:
@@ -1561,7 +1715,7 @@ def _merge_families(cut: OctreeCut, merge, inv, uc, ul) -> OctreeCut:
     has_parent = lv >= 1
     leaf_idx = torch.nonzero(has_parent).squeeze(1)
     merged_leaf = torch.zeros(cut.n_elems, dtype=torch.bool, device=code.device)
-    merged_leaf[leaf_idx[merge[inv]]] = True
+    merged_leaf.index_fill_(0, leaf_idx[merge[inv]], True)
     codes = torch.cat([code[~merged_leaf], uc[merge]])
     levels = torch.cat([lv[~merged_leaf], ul[merge]])
     new = leaves_to_mesh(codes, levels, D, cut.frame)
@@ -1619,8 +1773,7 @@ def _parents_in_chains(new: OctreeCut, pcode: torch.Tensor, plev: torch.Tensor) 
     """
     eh, fh = new.edge_hanging.long(), new.face_hanging.long()
     is_slave = torch.zeros(new.n_nodes, dtype=torch.bool, device=eh.device)
-    is_slave[eh[:, 0]] = True
-    is_slave[fh[:, 0]] = True
+    is_slave.index_fill_(0, eh[:, 0], True).index_fill_(0, fh[:, 0], True)
     bad_e = is_slave[eh[:, 1:]].any(dim=1)
     bad_f = is_slave[fh[:, 1:]].any(dim=1)
     if not bool(bad_e.any() | bad_f.any()):
@@ -1666,9 +1819,7 @@ def family_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, parents=Non
     nnz, miss = torch.stack([rows.cnt.sum().long(), (rows.elem < 0).sum()]).tolist()
     if miss:
         raise ValueError("a fine node lies outside the coarse cut")
-    indptr, cols, w = rows.to_csr(nnz)
-    r = torch.repeat_interleave(torch.arange(fine.n_nodes, device=cols.device), indptr[1:] - indptr[:-1],
-                                output_size=cols.numel())
+    _, r, cols, w = rows.to_csr(nnz, rows=True)
     return r, cols, w
 
 
@@ -1809,15 +1960,20 @@ class GMGHierarchy:
             raise ValueError(f"cut is on {cut.device}, hierarchy on {tdev}")
         n0 = cut.n_nodes
         free0 = _as_free_mask(free_mask, n0, tdev)
-        is_slave0, _, _, _ = slave_expansion(cut)
+        # the slave checks (slave_mask), the groups' slaves and the level's
+        # counts in one host read, the checks in slave_mask's order first
+        is_slave0, _, sflags = _slave_flags(cut)
         gs = _slaves_from_groups(constraint_groups, n0, tdev)
-        if gs is not None and not bool((gs == is_slave0).all()):
-            raise ValueError("constraint_groups slaves differ from the cut's hanging rows")
+        gbad = (gs != is_slave0).any().long() if gs is not None else sflags[1]
         free0 = free0 & ~is_slave0.unsqueeze(1)
         dir0 = ~free0 & ~is_slave0.unsqueeze(1)
 
         opts = self.opts
-        lv_max, n_free0 = torch.stack([cut.elem_level.max().long(), free0.sum()]).tolist()
+        n_slave, bad, gbad, lv_max, n_free0 = torch.cat(
+            [sflags, torch.stack([gbad, cut.elem_level.max().long(), free0.sum()])]).tolist()
+        _check_slaves(cut, n_slave, bad)
+        if gs is not None and gbad:
+            raise ValueError("constraint_groups slaves differ from the cut's hanging rows")
         levels = [_Level(lv_max, cut, free0, n_free0)]
         cur_cut, cur_free, cur_dir = cut, free0, dir0
         kept = levels[0]
@@ -1825,19 +1981,15 @@ class GMGHierarchy:
         pending_skipped = []
         while kept.n_free > opts.coarse_max_dofs and lv_max > 0:  # lv_max: cur_cut's finest level
             G, fr, fc, fw, how = self._coarsen(cur_cut)
-            is_slave_g, _, _, _ = slave_expansion(G)
-            # Dirichlet components of G: those of the coincident fine node
-            fidx = cur_cut.node_keyset.find(G.node_keys)
-            hit = (fidx >= 0).unsqueeze(1)
-            dir_g = hit & cur_dir[fidx.clamp(min=0)]
-            dir_g &= ~is_slave_g.unsqueeze(1)
-            free_g = ~dir_g & ~is_slave_g.unsqueeze(1)
-            wv = fw.unsqueeze(1) * cur_free[fr].to(torch.float64)
-            colw = torch.zeros(G.n_nodes, 3, dtype=torch.float64, device=tdev).index_add_(0, fc, wv)
-            free_g &= colw > 0
-            wv = wv * free_g[fc].to(torch.float64)
-            live = (wv > 0).any(dim=1)
-            L, n_free_g, n_keep = torch.stack([G.elem_level.max().long(), free_g.sum(), live.sum()]).tolist()
+            is_slave_g, _, sflags = _slave_flags(G)
+            # Dirichlet components of G: those of the coincident fine node (not
+            # slaves); free: the others with a positive column of the weights
+            # over free fine components; the weights times both ends' free flags
+            dir_g, free_g, wv, live, cnt = _level_masks(cur_cut, G, cur_dir, cur_free, is_slave_g, fr, fc, fw)
+            # one host read: G's slave checks (slave_mask's, first), its counts
+            n_slave, bad, L, n_free_g, n_keep = torch.cat(
+                [sflags, torch.stack([G.elem_level.max().long(), cnt[0].long(), cnt[1].long()])]).tolist()
+            _check_slaves(G, n_slave, bad)
             keep = torch.nonzero_static(live, size=n_keep).squeeze(1)  # torch.nonzero(live), sized by the read
             chain.append((fr[keep], fc[keep], wv[keep], cur_cut.n_nodes, G.n_nodes))
             lv_max = L

@@ -128,6 +128,40 @@ for _qi in range(8):
         _Nz = _zeta if _z0 == 1 else (1.0 - _zeta)
         _TRILINEAR_INTERP_8x8[_qi, _ni] = _Nx * _Ny * _Nz
 
+_DEVICE_CONSTANTS = {}
+
+
+def _device_key(device) -> torch.device:
+    # bare "cuda" is the current device (as torch.tensor(..., device="cuda") takes it)
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+def _gauss_points(dtype, device):
+    """``_STD_GAUSS_PTS`` as an (8, 3) tensor on ``device``, made once per
+    (dtype, device): a host-to-device copy waits for the stream, and every
+    mesh build needs these.  Shared, so read only."""
+    device = _device_key(device)
+    key = ("gauss", dtype, device)
+    t = _DEVICE_CONSTANTS.get(key)
+    if t is None:
+        with torch.inference_mode(False):  # a normal tensor whoever asks first
+            t = _DEVICE_CONSTANTS[key] = torch.tensor(_STD_GAUSS_PTS, dtype=dtype, device=device)
+    return t
+
+
+def _trilinear_interp(device):
+    """``_TRILINEAR_INTERP_8x8`` on ``device``, copied once (read only)."""
+    device = _device_key(device)
+    key = ("interp", device)
+    t = _DEVICE_CONSTANTS.get(key)
+    if t is None:
+        with torch.inference_mode(False):
+            t = _DEVICE_CONSTANTS[key] = _TRILINEAR_INTERP_8x8.to(device=device)
+    return t
+
 
 def bc_match_tolerance(epsilon: float, min_element_size: float) -> float:
     """Distance within which a BC region claims points off its surface.
@@ -1180,15 +1214,11 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         boundary_elem_indices = torch.where(is_boundary)[0].to(dtype=torch.int32)
         self._boundary_elem_indices = boundary_elem_indices
 
-        std_gauss_pts = torch.tensor(
-            _STD_GAUSS_PTS, dtype=torch.float32, device=self.device
-        )
+        std_gauss_pts = _gauss_points(torch.float32, self.device)
         std_gauss_w = _STD_GAUSS_W
         # Exact points for the plain Gauss quadratures below, which are stored
         # in the quadrature's own precision (float64 under mixed precision).
-        exact_gauss_pts = torch.tensor(
-            _STD_GAUSS_PTS, dtype=torch.float64, device=self.device
-        )
+        exact_gauss_pts = _gauss_points(torch.float64, self.device)
 
         if geometric_func is None:
             # No refinement: use standard quadrature for all elements
@@ -1223,8 +1253,8 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         # all at eps = h/2 on the bunny at depth 7 because of 5 185 level-6
         # elements).  quad_refinement_depth, when set, still forces one depth.
         eps = self._epsilon
-        n_boundary = int(is_boundary.sum().item())
-        boundary_idx = torch.where(is_boundary)[0]
+        boundary_idx = boundary_elem_indices.long()  # torch.where(is_boundary)[0]
+        n_boundary = int(boundary_idx.shape[0])
         bnd_h = self._elem_h[boundary_idx]
         _forced = self.params.get("quad_refinement_depth", None)
         if _forced is not None:
@@ -2070,13 +2100,11 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
 
         n_elems = self._prev_octree_elements.shape[0]
         # float64 so that mixed-precision quadratures hold the exact points.
-        std_gauss_pts = torch.tensor(
-            _STD_GAUSS_PTS, dtype=torch.float64, device=self.device
-        )
+        std_gauss_pts = _gauss_points(torch.float64, self.device)
         std_gauss_w = _STD_GAUSS_W
 
         # --- Compute phi_weight at each standard QP via trilinear interpolation ---
-        interp = _TRILINEAR_INTERP_8x8.to(device=self.device)
+        interp = _trilinear_interp(self.device)
 
         elements = self._prev_octree_elements.long()  # (n_elems, 8)
         phi_elem = self._phi_nodal[elements]  # (n_elems, 8)
@@ -2120,9 +2148,9 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         """
 
         n_coarse = self._prev_octree_elements.shape[0]
-        n_boundary = int(self._boundary_elem_mask.sum().item())
         domain = self._mesh_cache["domain"]
         boundary_idx = torch.where(self._boundary_elem_mask)[0]
+        n_boundary = int(boundary_idx.shape[0])
 
         if hasattr(self, "_nitsche_chunks") and self._nitsche_chunks:
             self.log(
@@ -2306,9 +2334,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             qp_per_cell = self._qp_per_cell
             total = n_coarse_elems * qp_per_cell
 
-            std_pts = torch.tensor(
-                _STD_GAUSS_PTS, dtype=torch.float32, device=self.device
-            )
+            std_pts = _gauss_points(torch.float32, self.device)
 
             source_elem = torch.arange(
                 n_coarse_elems, device=self.device, dtype=torch.int32
@@ -2430,10 +2456,38 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         to ``_bc_match_tolerance()`` for the predicates to reach its QPs.
         """
 
-        node_positions = self._node_positions_torch()
         n_nodes = self.space.node_count()
+        if not self._original_dirichlet_bcs_dict and not self._original_neumann_bcs_dict:
+            # No BC regions: every mask and value is zero (what the general
+            # path below returns then), without the node and QP positions,
+            # the tolerance or the predicates' context.
+            self._zero_nitsche_bc_masks(n_nodes)
+            return
+        node_positions = self._node_positions_torch()
         with self._widened_bc_isclose():
             self._build_nitsche_bc_masks_inner(node_positions, n_nodes)
+
+    def _zero_nitsche_bc_masks(self, n_nodes):
+        """``_build_nitsche_bc_masks`` with no Dirichlet and no Neumann region:
+        the same arrays (float32 zeros of the same shapes, the per-chunk
+        arrays slices of the concatenated ones), no Neumann regions and a zero
+        Neumann count."""
+        dev = self.device
+        _torch_dtype = torch.float64 if self.use_mixed_precision else torch.float32
+        self._u_bar_nodal = torch.zeros(n_nodes, 3, dtype=torch.float32, device=dev)
+        self._t_bar_nodal = torch.zeros(n_nodes, 3, dtype=torch.float32, device=dev)
+        self._psi_D_nodal = torch.zeros(n_nodes, dtype=torch.float32, device=dev)
+        self._psi_N_nodal = torch.zeros(n_nodes, dtype=torch.float32, device=dev)
+        chunks = getattr(self, "_nitsche_chunks", None)
+        if chunks:
+            total = sum(int(wp.to_torch(c.qp_active_wp).shape[0]) for c in chunks)
+        else:
+            total = int(wp.to_torch(self._qp_active_wp).shape[0])
+        self._neumann_regions = []
+        self._neumann_t_count = torch.zeros(total, 3, dtype=_torch_dtype, device=dev)
+        z3 = torch.zeros(total, 3, dtype=torch.float32, device=dev)
+        z1 = torch.zeros(total, dtype=torch.float32, device=dev)
+        self._store_bc_masks(z3, z3.clone(), z3.clone(), z1, z3.clone())
 
     @contextlib.contextmanager
     def _widened_bc_isclose(self):
@@ -2780,7 +2834,19 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
         u_bar, t_bar, psi_D, psi_N, n_face = self._evaluate_bcs_at_positions(
             qp_phys, all_active, all_grad_phi, qp_elem=all_parent_elem, qp_phi=all_phi
         )
+        self._store_bc_masks(u_bar, t_bar, psi_D, psi_N, n_face)
 
+    def _store_bc_masks(self, u_bar, t_bar, psi_D, psi_N, n_face):
+        """The per-QP BC arrays (float32, over every QP of the flat
+        quadrature or of the chunks concatenated) as the Warp arrays the
+        integrands read (per chunk: its slice)."""
+        if not (hasattr(self, "_nitsche_chunks") and self._nitsche_chunks):
+            self._u_bar_qp = wp.from_torch(u_bar.contiguous(), dtype=wp.vec3)
+            self._t_bar_qp = wp.from_torch(t_bar.contiguous(), dtype=wp.vec3)
+            self._psi_D_qp = wp.from_torch(psi_D.contiguous(), dtype=wp.vec3)
+            self._psi_N_qp = wp.from_torch(psi_N.contiguous(), dtype=wp.float32)
+            self._n_face_qp = wp.from_torch(n_face.contiguous(), dtype=wp.vec3)
+            return
         # Scatter back into per-chunk warp arrays
         offset = 0
         for chunk in self._nitsche_chunks:
@@ -2821,12 +2887,7 @@ class NitscheNeoHookean(OctreeField, NeoHookean):
             qp_elem=qp_elem,
             qp_phi=wp.to_torch(self._phi_qp),
         )
-
-        self._u_bar_qp = wp.from_torch(u_bar.contiguous(), dtype=wp.vec3)
-        self._t_bar_qp = wp.from_torch(t_bar.contiguous(), dtype=wp.vec3)
-        self._psi_D_qp = wp.from_torch(psi_D.contiguous(), dtype=wp.vec3)
-        self._psi_N_qp = wp.from_torch(psi_N.contiguous(), dtype=wp.float32)
-        self._n_face_qp = wp.from_torch(n_face.contiguous(), dtype=wp.vec3)
+        self._store_bc_masks(u_bar, t_bar, psi_D, psi_N, n_face)
 
     def _neumann_region_area(self, boundary_spec):
         """Surface area a Neumann region's traction is meant to load.
