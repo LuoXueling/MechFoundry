@@ -141,6 +141,7 @@ from warp.sparse import (
     bsr_zeros,
 )
 
+from .launch_cache import launch as _launch
 from .octree_cut import (
     OctreeCut,
     SortedKeySet,
@@ -154,6 +155,7 @@ from .octree_cut import (
     morton_encode,
     node_key,
 )
+from .utils import array_cast as _array_cast
 
 __all__ = [
     "GMGOptions",
@@ -1169,19 +1171,20 @@ def _pattern_product(x: BsrMatrix, y: BsrMatrix) -> BsrMatrix:
     return bsr_mm(x, y) if z is None else z
 
 
-def _bsr_mv_launch(A: BsrMatrix, x: wp.array, y: wp.array):
-    """A recorded launch (``wp.launch(record_cmd=True)``) of the kernel that
-    Warp's ``bsr_mv(A, x, y, alpha=1, beta=0)`` launches, with the same
-    arguments (the same product bit for bit), for a loop that repeats the
-    product on the same vectors without ``bsr_mv``'s checks and dispatch
-    (~0.1 ms of host time a call); None where ``bsr_mv`` would do something
-    else (aliased vectors, a non-CUDA device) or Warp's internals differ."""
+def _bsr_mv_spec(A: BsrMatrix, x: wp.array, y: wp.array, alpha: float, beta: float):
+    """The launch Warp's ``bsr_mv(A, x, y, alpha=alpha, beta=beta)`` makes,
+    as ``(kernel, dim, block_dim, inputs)`` (the same kernel and arguments:
+    the same product bit for bit); None where ``bsr_mv`` would do something
+    else (aliased vectors, a non-CUDA device, a scaled matrix expression) or
+    Warp's internals differ."""
     try:
         from warp._src.sparse import _vec_array_view, make_bsr_mv_kernel, make_bsr_mv_tiled_kernel
     except ImportError:
         return None
+    if not isinstance(A, BsrMatrix):
+        return None
     dev = A.values.device
-    if not isinstance(A, BsrMatrix) or not dev.is_cuda or x.ptr == y.ptr or x.device != dev or y.device != dev:
+    if not dev.is_cuda or x.ptr == y.ptr or x.device != dev or y.device != dev:
         return None
     br, bc = A.block_shape
     try:
@@ -1189,16 +1192,38 @@ def _bsr_mv_launch(A: BsrMatrix, x: wp.array, y: wp.array):
         yv = _vec_array_view(y, A.scalar_type, expected_scalar_count=A.nrow * br)
     except ValueError:
         return None
-    alpha, beta = A.scalar_type(1.0), A.scalar_type(0.0)
+    alpha, beta = A.scalar_type(alpha), A.scalar_type(beta)
     # bsr_mv's choice (tile_size=0)
     tile = 64
     if A.nnz * A.block_size > 2 * tile * A.shape[0]:
-        return wp.launch(make_bsr_mv_tiled_kernel(tile), device=dev, dim=(A.nrow, br, tile), block_dim=tile,
-                         inputs=[alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, xv, beta, yv],
-                         record_cmd=True)
-    return wp.launch(make_bsr_mv_kernel(block_cols=bc), device=dev, dim=(A.nrow, br),
-                     inputs=[alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, xv, beta, yv],
-                     record_cmd=True)
+        return (make_bsr_mv_tiled_kernel(tile), (A.nrow, br, tile), tile,
+                [alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, xv, beta, yv])
+    return (make_bsr_mv_kernel(block_cols=bc), (A.nrow, br), 256,
+            [alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, xv, beta, yv])
+
+
+def _bsr_mv_launch(A: BsrMatrix, x: wp.array, y: wp.array):
+    """A recorded launch (``wp.launch(record_cmd=True)``) of the kernel that
+    Warp's ``bsr_mv(A, x, y, alpha=1, beta=0)`` launches, with the same
+    arguments (``_bsr_mv_spec``), for a loop that repeats the product on the
+    same vectors without ``bsr_mv``'s checks and dispatch (~0.1 ms of host
+    time a call); None where ``_bsr_mv_spec`` is."""
+    spec = _bsr_mv_spec(A, x, y, 1.0, 0.0)
+    if spec is None:
+        return None
+    kernel, dim, block_dim, inputs = spec
+    return wp.launch(kernel, device=A.values.device, dim=dim, block_dim=block_dim, inputs=inputs, record_cmd=True)
+
+
+def _bsr_mv(A: BsrMatrix, x: wp.array, y: wp.array, alpha: float = 1.0, beta: float = 0.0):
+    """``bsr_mv(A, x, y, alpha=alpha, beta=beta)``: its launch
+    (``_bsr_mv_spec``) through ``launch_cache``, else ``bsr_mv`` itself."""
+    spec = _bsr_mv_spec(A, x, y, alpha, beta)
+    if spec is None:
+        bsr_mv(A, x, y, alpha=alpha, beta=beta)
+        return
+    kernel, dim, block_dim, inputs = spec
+    _launch(kernel, dim=dim, block_dim=block_dim, inputs=inputs, device=A.values.device)
 
 
 def _inner_at(a: wp.array, b: wp.array):
@@ -2142,8 +2167,8 @@ class GMGHierarchy:
             f, c = self.levels[i], self.levels[i + 1]
             self._mm_masked(f.A, f.P, f.AP, f.mm_plans[0])
             self._mm_masked(f.R, f.AP, c.A, f.mm_plans[1])
-            wp.launch(_k_add_diag, dim=c.n, inputs=[c.A.values, c.diag_idx, c.fixed_vec], device=dev)
-            wp.launch(_k_symmetrize, dim=c.A.nnz, inputs=[c.A.values, c.tpos, half], device=dev)
+            _launch(_k_add_diag, dim=c.n, inputs=[c.A.values, c.diag_idx, c.fixed_vec], device=dev)
+            _launch(_k_symmetrize, dim=c.A.nnz, inputs=[c.A.values, c.tpos, half], device=dev)
         self._timings["rap_s"] = time.perf_counter() - tn
         light = bool(light) and self._values_ready and not symbolic and all(
             lev.cheb is not None and lev.dinv is not None for lev in self.levels[:-1]
@@ -2234,7 +2259,7 @@ class GMGHierarchy:
         if plan is None:
             bsr_mm(x, y, z, topology="masked")
             return
-        wp.launch(_k_mm_plan, dim=(z.nnz, 9), device=self.device, inputs=[
+        _launch(_k_mm_plan, dim=(z.nnz, 9), device=self.device, inputs=[
             z.scalar_type(1.0), plan.offsets, plan.pairs, plan.flat(x.values), plan.flat(y.values),
             plan.flat(z.values)])
 
@@ -2377,10 +2402,10 @@ class GMGHierarchy:
         if shift is None:
             shift = 1e-6 if self._precision == "f32" else 1e-12
         if isinstance(diag, BsrMatrix):  # the matrix itself: its diagonal blocks read in the same launch
-            wp.launch(_k_invert_diag_blocks, dim=out.shape[0], device=self.device,
-                      inputs=[diag.offsets, diag.row_counts, diag.columns, diag.values, wp.float64(shift), out])
+            _launch(_k_invert_diag_blocks, dim=out.shape[0], device=self.device,
+                   inputs=[diag.offsets, diag.row_counts, diag.columns, diag.values, wp.float64(shift), out])
             return
-        wp.launch(_k_invert_blocks, dim=out.shape[0], inputs=[diag, wp.float64(shift), out], device=self.device)
+        _launch(_k_invert_blocks, dim=out.shape[0], inputs=[diag, wp.float64(shift), out], device=self.device)
 
     def _lanczos_launches(self, lev: _Level, r, z, p, q, sc):
         """The recorded commands of ``_lanczos_lambda_max``'s loop on a GPU:
@@ -2728,10 +2753,10 @@ class GMGHierarchy:
             # x = L⁻ᵀ (L⁻¹ b), the intermediate in float64
             L = _lanes(_DENSE_LANES, self.device)
             C = lev.coarse_inv_wp
-            wp.launch(_k_tri_mv_lanes, dim=(C.shape[0], L), inputs=[C, lev.b_flat_wp, L, 0],
-                      outputs=[lev.coarse_t64], block_dim=L, device=self.device)
-            wp.launch(_k_tri_mv_lanes, dim=(C.shape[0], L), inputs=[C, lev.coarse_t64, L, 1],
-                      outputs=[lev.x_flat_wp], block_dim=L, device=self.device)
+            _launch(_k_tri_mv_lanes, dim=(C.shape[0], L), inputs=[C, lev.b_flat_wp, L, 0],
+                   outputs=[lev.coarse_t64], block_dim=L, device=self.device)
+            _launch(_k_tri_mv_lanes, dim=(C.shape[0], L), inputs=[C, lev.coarse_t64, L, 1],
+                   outputs=[lev.x_flat_wp], block_dim=L, device=self.device)
             return
         with self._torch_stream():
             lev.b64.copy_(lev.b_flat.unsqueeze(1))
@@ -2762,28 +2787,28 @@ class GMGHierarchy:
         2,427 rows 9.8 against 22 µs, 797 rows 7.4 against 9.9 µs; at 251 -
         276 rows both take ~6 µs (one row per thread block slightly faster)."""
         if A.block_shape != (3, 3) or x.ptr == y.ptr:
-            bsr_mv(A, x, y, alpha=alpha, beta=beta)
+            _bsr_mv(A, x, y, alpha=alpha, beta=beta)
             return
         sc = A.scalar_type
         if self.device.is_cuda and A.nrow >= _MV_ROWS_MIN:
             R = int(_MV_ROWS)
-            wp.launch(_k_bsr_mv_rows, dim=((A.nrow + R - 1) // R, R * _MV_LANES),
-                      inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), A.nrow],
-                      outputs=[y], block_dim=R * _MV_LANES, device=self.device)
+            _launch(_k_bsr_mv_rows, dim=((A.nrow + R - 1) // R, R * _MV_LANES),
+                   inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), A.nrow],
+                   outputs=[y], block_dim=R * _MV_LANES, device=self.device)
             return
         L = _lanes(_MV_LANES, self.device)
-        wp.launch(_k_bsr_mv_lanes, dim=(A.nrow, L),
-                  inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), L],
-                  outputs=[y], block_dim=L, device=self.device)
+        _launch(_k_bsr_mv_lanes, dim=(A.nrow, L),
+               inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), L],
+               outputs=[y], block_dim=L, device=self.device)
 
     def _smooth(self, lev: _Level, x, r, zero_init: bool, final_residual: bool):
         dev = self.device
         c0, coeffs = lev.cheb
         d = lev.d
-        wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, x, d, c0, 0 if zero_init else 1], device=dev)
+        _launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, x, d, c0, 0 if zero_init else 1], device=dev)
         for c1, c2 in coeffs:
             self._mv(lev.A, d, r, -1.0, 1.0)
-            wp.launch(_k_cheb_step, dim=lev.n, inputs=[r, lev.dinv, x, d, c1, c2], device=dev)
+            _launch(_k_cheb_step, dim=lev.n, inputs=[r, lev.dinv, x, d, c1, c2], device=dev)
         if final_residual:
             self._mv(lev.A, d, r, -1.0, 1.0)
 
@@ -2803,13 +2828,13 @@ class GMGHierarchy:
         dev = self.device
         for i in range(len(self.levels) - 2, -1, -1):
             lev, c = self.levels[i], self.levels[i + 1]
-            bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
-            wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
+            _bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
+            _launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
             self._mv(lev.A, lev.d, lev.r, -1.0, 1.0)
             self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
         lev0 = self.levels[0]
         if lev0.dinv is not None:
-            wp.launch(
+            _launch(
                 _k_fixed_out, dim=lev0.n,
                 inputs=[lev0.x, lev0.b, lev0.dinv, lev0.free_vec, lev0.fixed_vec], device=dev,
             )
@@ -2845,14 +2870,14 @@ class GMGHierarchy:
         if r.dtype == lev0.b.dtype:
             wp.copy(lev0.b, r)
         else:
-            wp.utils.array_cast(in_array=r, out_array=lev0.b)
+            _array_cast(r, lev0.b)
 
     def _vcycle_out(self, z: wp.array):
         lev0 = self.levels[0]
         if z.dtype == lev0.x.dtype:
             wp.copy(z, lev0.x)
         else:
-            wp.utils.array_cast(in_array=lev0.x, out_array=z)
+            _array_cast(lev0.x, z)
 
     def _vcycle_launch(self):
         """The V-cycle on level 0's ``b`` and ``x``: its CUDA graph(s), else op by op."""
@@ -2916,9 +2941,9 @@ class GMGHierarchy:
         def matvec(x, y, z, alpha, beta):
             self.vcycle(x, tmp)
             if float(beta) == 0.0:
-                wp.launch(_k_scale, dim=lev0.n, inputs=[z, tmp, sc(alpha)], device=self.device)
+                _launch(_k_scale, dim=lev0.n, inputs=[z, tmp, sc(alpha)], device=self.device)
             else:
-                wp.launch(_k_lincomb, dim=lev0.n, inputs=[z, tmp, y, sc(alpha), sc(beta)], device=self.device)
+                _launch(_k_lincomb, dim=lev0.n, inputs=[z, tmp, y, sc(alpha), sc(beta)], device=self.device)
 
         return LinearOperator(shape=(3 * lev0.n, 3 * lev0.n), dtype=dtype, device=self.device, matvec=matvec)
 
@@ -3002,24 +3027,24 @@ def _pcg_rest(hierarchy, K, x, r, work, first: bool):
     wp.utils.array_inner(r, z, out=rz_d)
     if rzt is not None:
         if first:
-            wp.launch(_k_rz_target, dim=1, inputs=[rz_d, rzt], device=dev)
-        wp.launch(_k_rz_decide, dim=1, inputs=[rz_d, rr_d, rzt], device=dev)
+            _launch(_k_rz_target, dim=1, inputs=[rz_d, rzt], device=dev)
+        _launch(_k_rz_decide, dim=1, inputs=[rz_d, rr_d, rzt], device=dev)
     if first:
         wp.copy(p, z)
     else:
-        wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
+        _launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
     hierarchy._mv(K, p, q, 1.0, 0.0)
     wp.utils.array_inner(p, q, out=pq_d)
     if rzt is None:
-        wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
+        _launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
     else:
-        wp.launch(_k_pcg_update_dev_rz, dim=n, inputs=[x, r, p, q, rz_d, pq_d, rzt], device=dev)
+        _launch(_k_pcg_update_dev_rz, dim=n, inputs=[x, r, p, q, rz_d, pq_d, rzt], device=dev)
     wp.utils.array_inner(r, r, out=rr_d)
     wp.copy(rz_old, rz_d)
     if rzt is None:
-        wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
+        _launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
     else:
-        wp.launch(_k_gather4, dim=1, inputs=[rz_d, pq_d, rr_d, rzt, st], device=dev)
+        _launch(_k_gather4, dim=1, inputs=[rz_d, pq_d, rr_d, rzt, st], device=dev)
 
 
 def _pcg_iteration(hierarchy, K, x, r, work, first: bool):
@@ -3233,7 +3258,7 @@ def solve_gmg(
     x = wp.zeros(n, dtype=vec, device=dev) if x0 is None else wp.clone(x0)
     r = wp.clone(b)
     if x0 is not None:
-        bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
+        _bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
     if krylov != "cg":
         z = wp.zeros_like(r)
         p = wp.zeros_like(r)
@@ -3265,7 +3290,7 @@ def solve_gmg(
     while krylov != "cg" and rnorm > target and it < maxiter:
         hierarchy.vcycle(r, z)
         if krylov == "fcg" and rz is not None:
-            wp.launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
+            _launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
             rz_new = float(wp.utils.array_inner(r, z))
             beta = float(wp.utils.array_inner(z, q)) / rz
         else:
@@ -3276,7 +3301,7 @@ def solve_gmg(
         if rz is None:
             wp.copy(p, z)
         else:
-            wp.launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
+            _launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
         rz = rz_new
         hierarchy._mv(K, p, q, 1.0, 0.0)
         pq = float(wp.utils.array_inner(p, q))
@@ -3285,13 +3310,13 @@ def solve_gmg(
         alpha = (float(wp.utils.array_inner(p, r)) if krylov == "fcg" else rz) / pq
         if r_old is not None:
             wp.copy(r_old, r)
-        wp.launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
+        _launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
         rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
         it += 1
         if history is not None:
             history.append(rnorm / bnorm)
     rt = wp.clone(b)
-    bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
+    _bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
     true_res = math.sqrt(float(wp.utils.array_inner(rt, rt))) / bnorm
     if info is not None:
         info.update(converged=bool(rnorm <= target), recursive_rel=rnorm / bnorm, target_rel=target / bnorm)
@@ -3309,7 +3334,7 @@ def _solve_gmg_rz(K, b, hierarchy, tol, maxiter, x0, krylov, history, info, rz_c
     x = wp.zeros(n, dtype=vec, device=dev) if x0 is None else wp.clone(x0)
     r = wp.clone(b)
     if x0 is not None:
-        bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
+        _bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
     bnorm = math.sqrt(float(wp.utils.array_inner(b, b)))
     if bnorm == 0.0:
         if info is not None:
@@ -3363,9 +3388,9 @@ def _solve_gmg_rz(K, b, hierarchy, tol, maxiter, x0, krylov, history, info, rz_c
             if rz is None:
                 wp.copy(p, z)
             else:
-                wp.launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
+                _launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
                 beta = float(wp.utils.array_inner(z, q)) / rz
-                wp.launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
+                _launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
             rz = rz_new
             hierarchy._mv(K, p, q, 1.0, 0.0)
             pq = float(wp.utils.array_inner(p, q))
@@ -3373,14 +3398,14 @@ def _solve_gmg_rz(K, b, hierarchy, tol, maxiter, x0, krylov, history, info, rz_c
                 raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq:.3e})")
             alpha = float(wp.utils.array_inner(p, r)) / pq
             wp.copy(r_old, r)
-            wp.launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
+            _launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
             rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
             it += 1
             conv = rnorm == 0.0
             if history is not None:
                 history.append(rnorm / bnorm)
     rt = wp.clone(b)
-    bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
+    _bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
     true_res = math.sqrt(float(wp.utils.array_inner(rt, rt))) / bnorm
     if info is not None:
         info.update(converged=bool(conv), recursive_rel=rnorm / bnorm, target_rel=tol, stop="rz", rz_rel=rz_rel,
@@ -3628,13 +3653,13 @@ def _solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None, then
         bb = b
         if b.dtype != vec:
             bb = wp.empty(len(b), dtype=vec, device=b.device)
-            wp.utils.array_cast(in_array=b, out_array=bb)
+            _array_cast(b, bb)
         xx = None
         if x0 is not None:
             xx = x0
             if x0.dtype != vec:
                 xx = wp.empty(len(x0), dtype=vec, device=x0.device)
-                wp.utils.array_cast(in_array=x0, out_array=xx)
+                _array_cast(x0, xx)
         tol = cache["tol"]
         if tol is None and h.opts.stop == "rz":
             tol = 1e-4  # rᵀz ≤ 1e-4 r₀ᵀz₀, libuipc's (GMGOptions.stop)

@@ -14,6 +14,7 @@ Provides:
 
 import numpy as np
 import warp as wp
+from .launch_cache import launch as _launch
 from warp.sparse import BsrMatrix, bsr_zeros, bsr_set_from_triplets
 from warp._src.types import Any
 
@@ -289,7 +290,7 @@ def condense_bsr_inplace(K, constraint_groups, device):
             + g["masters"]
             + [k_scalar(g["weight"]), bd2]
         )
-        wp.launch(col_kernels[k], dim=(g["n"], _LANES), inputs=inputs, device=device)
+        _launch(col_kernels[k], dim=(g["n"], _LANES), inputs=inputs, device=device)
 
     # No host syncs: both passes launch on the device's current stream, so
     # pass 2 starts after pass 1 has finished and every later use of K
@@ -305,7 +306,7 @@ def condense_bsr_inplace(K, constraint_groups, device):
             + g["masters"]
             + [k_scalar(g["weight"]), bd2]
         )
-        wp.launch(row_kernels[k], dim=(g["n"], _LANES), inputs=inputs, device=device)
+        _launch(row_kernels[k], dim=(g["n"], _LANES), inputs=inputs, device=device)
 
 
 # ---------------------------------------------------------------------------
@@ -731,7 +732,7 @@ def scatter_to_extended(K_std, K_ext, scatter_mapping_wp, actual_nnz_std, device
         copy=False,
     )
 
-    wp.launch(
+    _launch(
         _scatter_bsr_values_kernel,
         dim=actual_nnz_std,
         inputs=[src_sv, dst_sv, scatter_mapping_wp, bd2],

@@ -146,6 +146,7 @@ import time
 import numpy as np
 import torch
 import warp as wp
+from .launch_cache import launch as _launch
 import warp.fem as fem
 from warp.sparse import bsr_get_diag, bsr_set_from_triplets, bsr_zeros
 
@@ -1075,7 +1076,7 @@ def psd_point_tangent(Fs, mu, kappa, project=True, dtype=wp.float64, device="cud
     F_t = torch.as_tensor(np.asarray(Fs), dtype=tdt, device=device).reshape(-1, 3, 3).contiguous()
     n = int(F_t.shape[0])
     out = wp.zeros((n, 9, 9), dtype=dtype, device=device)
-    wp.launch(
+    _launch(
         kern, dim=n,
         inputs=[wp.from_torch(F_t, dtype=mat33), dtype(mu), dtype(kappa), 1 if project else 0, out],
         device=device,
@@ -2466,7 +2467,7 @@ class ValuesOnlyTangent(_QuadratureTables):
         if self.Hb.shape[0] < n_d:
             self.Hb = wp.empty((n_d, 81), dtype=self.cd, device=field.device)
         self._qidx_t = idx.contiguous()
-        wp.launch(
+        _launch(
             self.hessian_kernel,
             dim=n_d,
             inputs=[
@@ -2502,7 +2503,7 @@ class ValuesOnlyTangent(_QuadratureTables):
         psd_on, psd_slot, _, psd_buf, psd_rec = self._psd_state(field, pat.n_elem * 8)
         kappa = self.cd(field.kappa)
         K.values.zero_()
-        wp.launch(
+        _launch(
             self.qp_kernel,
             dim=pat.n_elem * 8,
             inputs=[
@@ -2536,7 +2537,7 @@ class ValuesOnlyTangent(_QuadratureTables):
         )
         if not skip:
             self._hessian(field)
-        wp.launch(
+        _launch(
             self.element_kernel,
             dim=pat.n_elem * 36,
             inputs=[
@@ -2559,7 +2560,7 @@ class ValuesOnlyTangent(_QuadratureTables):
             ],
             device=field.device,
         )
-        wp.launch(
+        _launch(
             self.gather_kernel,
             dim=pat.n_owners,
             inputs=[pat.owners, pat.mirror, pat.cstart, pat.contrib, self.Eb, K.values],
@@ -2636,7 +2637,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
         if self.Hb.shape[0] < n_d:
             self.Hb = wp.empty((n_d, 81), dtype=self.cd, device=field.device)
         self._qidx_t = idx.contiguous()
-        wp.launch(
+        _launch(
             self.rag_hessian_kernel,
             dim=n_d,
             inputs=[
@@ -2672,7 +2673,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
         )
         kappa = self.cd(field.kappa)
         K.values.zero_()
-        wp.launch(
+        _launch(
             self.qp_kernel,
             dim=base,
             inputs=[
@@ -2689,7 +2690,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                 if j1 == j0:
                     continue
                 v = seg.values
-                wp.launch(
+                _launch(
                     self.rag_qp_kernel,
                     dim=j1 - j0,
                     inputs=[
@@ -2705,7 +2706,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                 )
             if not skip:
                 self._hessian(field, p1 - p0)
-            wp.launch(
+            _launch(
                 self.rag_element_kernel,
                 dim=(e1 - e0) * 36,
                 inputs=[
@@ -2716,7 +2717,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                 ],
                 device=dev,
             )
-        wp.launch(
+        _launch(
             self.gather_kernel,
             dim=pat.n_owners,
             inputs=[pat.owners, pat.mirror, pat.cstart, pat.contrib, self.Eb, K.values],
@@ -2910,7 +2911,7 @@ class ValuesOnlyResidual(_QuadratureTables):
         thr = float(field.params.get("nitsche_phi_threshold", pf))
         B = tuple(float(b) for b in field._nitsche_stress_B) + (0.0, 0.0, 0.0)
         vec3s = wp.types.vector(length=3, dtype=sd)
-        wp.launch(
+        _launch(
             self.rqp_kernel,
             dim=self.n_elem * 8,
             inputs=[
@@ -2944,14 +2945,14 @@ class ValuesOnlyResidual(_QuadratureTables):
             ],
             device=dev,
         )
-        wp.launch(
+        _launch(
             self.relement_kernel,
             dim=self.n_elem * 8,
             inputs=[self.qpbuf, self.dN, self.Nv, self.Eb],
             device=dev,
         )
         R = wp.empty(self.n_nodes, dtype=self.vec3o, device=dev)
-        wp.launch(
+        _launch(
             self.rgather_kernel,
             dim=self.n_nodes,
             inputs=[self.nstart, self.inc, self.Eb, R],
@@ -2999,7 +3000,7 @@ class RaggedValuesOnlyResidual(_RaggedTables, ValuesOnlyResidual):
             sd(field.mu), sd(field.kappa), sd(pf), sd(1.0 - pf), sd(thr), sd(1.0),
             body, sd(field.current_load_scale), self.qpbuf,
         ]
-        wp.launch(
+        _launch(
             self.rqp_kernel,
             dim=base,
             inputs=[
@@ -3015,7 +3016,7 @@ class RaggedValuesOnlyResidual(_RaggedTables, ValuesOnlyResidual):
                 if j1 == j0:
                     continue
                 v = seg.values
-                wp.launch(
+                _launch(
                     self.rag_rqp_kernel,
                     dim=j1 - j0,
                     inputs=[
@@ -3027,14 +3028,14 @@ class RaggedValuesOnlyResidual(_RaggedTables, ValuesOnlyResidual):
                     ] + common,
                     device=dev,
                 )
-            wp.launch(
+            _launch(
                 self.rag_relement_kernel,
                 dim=(e1 - e0) * 8,
                 inputs=[self.qpbuf, self.dN, self.Nv, rag.rstart, rag.ref, base, e0, p0, self.Eb],
                 device=dev,
             )
         R = wp.empty(self.n_nodes, dtype=self.vec3o, device=dev)
-        wp.launch(
+        _launch(
             self.rgather_kernel,
             dim=self.n_nodes,
             inputs=[self.nstart, self.inc, self.Eb, R],
@@ -3077,7 +3078,7 @@ class P1ValuesOnlyTangent:
         K = pat.target
         dev = field.device
         K.values.zero_()
-        wp.launch(
+        _launch(
             self.tangent_kernel,
             dim=pat.n_elem,
             inputs=[
@@ -3092,7 +3093,7 @@ class P1ValuesOnlyTangent:
             ],
             device=dev,
         )
-        wp.launch(
+        _launch(
             self.gather_kernel,
             dim=pat.n_owners,
             inputs=[pat.owners, pat.mirror, pat.cstart, pat.contrib, self.Eb, K.values],
@@ -3147,7 +3148,7 @@ class P1ValuesOnlyResidual:
         gives)."""
         dev = field.device
         sd = self.sd
-        wp.launch(
+        _launch(
             self.residual_kernel,
             dim=self.n_elem,
             inputs=[
@@ -3161,7 +3162,7 @@ class P1ValuesOnlyResidual:
             device=dev,
         )
         R = wp.empty(self.n_nodes, dtype=self.vec3o, device=dev)
-        wp.launch(
+        _launch(
             self.rgather_kernel,
             dim=self.n_nodes,
             inputs=[self.nstart, self.inc, self.Eb, R],
@@ -3273,8 +3274,8 @@ def project_system_matrix_values_only(K, P, cache):
         st["flag"] = wp.empty(n, dtype=wp.int32, device=dev)
     K.uncompress_rows(out=st["block_row"])
     bsr_get_diag(P, out=st["pdiag"])
-    wp.launch(flag_kernel, dim=n, inputs=[st["pdiag"], st["flag"]], device=dev)
-    wp.launch(
+    _launch(flag_kernel, dim=n, inputs=[st["pdiag"], st["flag"]], device=dev)
+    _launch(
         project_kernel,
         dim=nnz,
         inputs=[st["block_row"], K.columns, st["flag"], st["pdiag"], K.values],
@@ -3326,7 +3327,7 @@ def scale_bc_values(full_flat, scale, out_flat, device):
     kernel that read the previous values, which a torch write would not.
     """
     kernel = _scale_bc_values_f64 if out_flat.dtype == wp.float64 else _scale_bc_values_f32
-    wp.launch(
+    _launch(
         kernel,
         dim=out_flat.shape[0],
         inputs=[full_flat, wp.float64(scale), out_flat],
@@ -3356,5 +3357,5 @@ def masked_dot(a, b, mask, device, result_buf=None):
         result_buf = wp.zeros(1, dtype=wp.float64, device=device)
     else:
         result_buf.zero_()
-    wp.launch(_masked_dot, dim=a.shape[0], inputs=[a, b, mask, result_buf], device=device)
+    _launch(_masked_dot, dim=a.shape[0], inputs=[a, b, mask, result_buf], device=device)
     return float(result_buf.numpy()[0])

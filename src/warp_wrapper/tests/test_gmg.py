@@ -1376,6 +1376,49 @@ def test_bsr_mv_rows_equals_one_row_kernel_gpu(prec):
     assert torch.equal(wp.to_torch(y), wp.to_torch(yl))
 
 
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_bsr_mv_through_launch_cache_equals_bsr_mv_gpu(prec):
+    """``_bsr_mv`` (Warp's ``bsr_mv`` launch, ``_bsr_mv_spec``, through
+    ``launch_cache``) gives ``bsr_mv``'s products bit for bit: short rows (Warp's
+    one-row kernel) and long rows (its tiled kernel), square and rectangular
+    matrices, ``alpha``/``beta`` as GMG uses them, repeated calls on the same
+    and on other vectors (replays), and aliased vectors (``bsr_mv`` itself)."""
+    import core.gmg as gm
+
+    dev = "cuda:0"
+    scalar, vec, mat, tdt = gm._types(prec)
+    g = torch.Generator(device="cpu").manual_seed(5)
+    for n, m, per_row in ((300, 300, 4), (60, 25, 3), (40, 400, 120)):
+        rows = torch.arange(n).repeat_interleave(per_row)
+        cols = torch.randint(0, m, (rows.numel(),), generator=g)
+        vals = torch.randn(rows.numel(), 3, 3, generator=g, dtype=torch.float64).to(tdt)
+        A = gm.bsr_from_torch(n, m, rows.to(dev), cols.to(dev), vals.to(dev), mat, dev)
+        tiled = A.nnz * A.block_size > 2 * 64 * A.shape[0]
+        assert tiled == (per_row == 120)
+        xs = [wp.from_torch(torch.randn(m, 3, generator=g, dtype=torch.float64).to(tdt).to(dev).contiguous(),
+                            dtype=vec) for _ in range(2)]
+        y0 = torch.randn(n, 3, generator=g, dtype=torch.float64).to(tdt).to(dev)
+        for _ in range(2):
+            for x in xs:
+                for alpha, beta in ((1.0, 0.0), (-1.0, 1.0), (0.7, -0.3)):
+                    ys = []
+                    for f in (gm._bsr_mv, bsr_mv):
+                        y = wp.from_torch(y0.clone().contiguous(), dtype=vec)
+                        f(A, x, y, alpha=alpha, beta=beta)
+                        ys.append(wp.to_torch(y).clone())
+                    assert torch.equal(ys[0], ys[1]), (prec, n, m, alpha, beta)
+    # aliased vectors: bsr_mv itself (its work buffer)
+    A = gm.bsr_from_torch(n, n, rows.to(dev) % n, cols.to(dev) % n, vals.to(dev), mat, dev)
+    v0 = torch.randn(n, 3, generator=g, dtype=torch.float64).to(tdt).to(dev)
+    outs = []
+    for f in (gm._bsr_mv, bsr_mv):
+        v = wp.from_torch(v0.clone().contiguous(), dtype=vec)
+        f(A, v, v, alpha=-1.0, beta=1.0)
+        outs.append(wp.to_torch(v).clone())
+    assert torch.equal(outs[0], outs[1])
+
+
 def _check_mm_masked(h):
     """``GMGHierarchy._mm_masked`` from the product plans against
     ``bsr_mm(..., topology="masked")`` on every Galerkin product of ``h``: the
