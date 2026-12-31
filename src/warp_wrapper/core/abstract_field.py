@@ -7,6 +7,7 @@ All functionality is self-contained with inlined methods from Warp modules.
 
 import dataclasses
 import warp as wp
+from .launch_cache import launch as _launch
 import warp.fem as fem
 import numpy as np
 import torch
@@ -23,6 +24,8 @@ import pandas as pd
 import math
 from typing import Union, Callable, List, Optional, Any
 from .utils import (
+    array_axpy as _array_axpy,
+    array_cast as _array_cast,
     log,
     FlexibleBC,
     process_flexible_bc,
@@ -1102,7 +1105,7 @@ class AbstractField:
                 + g["masters"]
                 + [_u_scalar(g["weight"])]
             )
-            wp.launch(
+            _launch(
                 g["enforce_kernel"], dim=g["n"], inputs=inputs, device=self.device
             )
 
@@ -1116,7 +1119,7 @@ class AbstractField:
         )
         for g in self._constraint_groups:
             inputs = [v, g["slave"]] + g["masters"] + [_v_scalar(g["weight"])]
-            wp.launch(
+            _launch(
                 g["prolong_kernel"], dim=g["n"], inputs=inputs, device=self.device
             )
 
@@ -1129,11 +1132,11 @@ class AbstractField:
         )
         for g in self._constraint_groups:
             inputs = [v_in, v_out, g["slave"]] + g["masters"] + [_v_scalar(g["weight"])]
-            wp.launch(
+            _launch(
                 g["restrict_kernel"], dim=g["n"], inputs=inputs, device=self.device
             )
         if self._all_slaves_wp is not None:
-            wp.launch(
+            _launch(
                 _zero_slave_entries,
                 dim=self._n_all_slaves,
                 inputs=[v_out, self._all_slaves_wp],
@@ -1425,7 +1428,7 @@ class AbstractField:
                         self._prolongate_vector(mc["x_masked_buf"])
                     else:
                         # Mask constrained DOFs (float64)
-                        wp.launch(
+                        _launch(
                             _copy_masked,
                             dim=n_nodes,
                             inputs=[
@@ -1468,7 +1471,7 @@ class AbstractField:
                     if mc["has_cond"]:
                         wp.copy(src=mc["Kx_buf"], dest=mc["cond_buf_a"])
                         self._restrict_into(mc["Kx_buf"], mc["cond_buf_a"])
-                        wp.launch(
+                        _launch(
                             _matvec_bc_combine,
                             dim=n_nodes,
                             inputs=[
@@ -1485,7 +1488,7 @@ class AbstractField:
                         )
                     else:
                         # BC combine: free -> Kx, constrained -> identity
-                        wp.launch(
+                        _launch(
                             _matvec_bc_combine,
                             dim=n_nodes,
                             inputs=[
@@ -1506,7 +1509,7 @@ class AbstractField:
                     try:
                         wp.copy(src=b, dest=mc["b_fixed_buf"])
                         b_fixed = mc["b_fixed_buf"]
-                        wp.launch(
+                        _launch(
                             _mask_inplace,
                             dim=n_nodes,
                             inputs=[b_fixed, self.free_mask_wp],
@@ -1541,7 +1544,7 @@ class AbstractField:
                 b = -R
                 K = self._assemble_tangent()
                 _ptok = _prof.start("projection")
-                wp.launch(
+                _launch(
                     _mask_inplace,
                     dim=n_nodes,
                     inputs=[b, self.free_mask_wp],
@@ -1691,7 +1694,7 @@ class AbstractField:
                     adj_b = wp.zeros(nn, dtype=vecd_type, device=device)
                     wp.utils.array_cast(in_array=u_dof.grad, out_array=adj_b)
                     # 2) Negate: solve K·x = -(dL/du) so x = -λ = R.grad
-                    wp.launch(
+                    _launch(
                         _scale_inplace,
                         dim=nn,
                         inputs=[
@@ -1707,7 +1710,7 @@ class AbstractField:
                         wp.copy(src=adj_b_raw, dest=adj_b)
                         self._restrict_into(adj_b_raw, adj_b)
                     # 4) Mask Dirichlet BCs only (NOT hanging nodes)
-                    wp.launch(
+                    _launch(
                         _mask_inplace,
                         dim=nn,
                         inputs=[adj_b, free_mask],
@@ -1721,7 +1724,7 @@ class AbstractField:
                     # 7) Write to R_tape.grad (cast if lam dtype differs, e.g. f64→f32)
                     wp.utils.array_cast(in_array=lam, out_array=R_tape.grad)
                     # 8) Mask Dirichlet in R_tape.grad
-                    wp.launch(
+                    _launch(
                         _mask_inplace,
                         dim=nn,
                         inputs=[R_tape.grad, free_mask],
@@ -1768,7 +1771,7 @@ class AbstractField:
                         if hasattr(du.dtype, "_wp_scalar_type_")
                         else du.dtype
                     )
-                    wp.launch(
+                    _launch(
                         _scale_inplace,
                         dim=n_nodes,
                         inputs=[du, _du_scalar(scale)],
@@ -1776,7 +1779,7 @@ class AbstractField:
                     )
 
             # Cast solver dtype → float32 for field update (stays on GPU)
-            wp.utils.array_cast(in_array=du, out_array=mc["du_update"])
+            _array_cast(du, mc["du_update"])
 
             # Negative curvature of the exact tangent.  Neither backend reports
             # it: JAX-AMG/AMGX PCG returns only a status and Warp's CG only an
@@ -1804,7 +1807,7 @@ class AbstractField:
             debug_fn = self.log if self.params.get("debug_line_search", False) else None
 
             def move_step(alpha_trial):
-                fem.linalg.array_axpy(
+                _array_axpy(
                     x=mc["du_update"],
                     y=self.u.dof_values,
                     alpha=alpha_trial,
@@ -1853,7 +1856,7 @@ class AbstractField:
                 return residual_trial, relative_trial
 
             def revert_step(alpha_trial):
-                fem.linalg.array_axpy(
+                _array_axpy(
                     x=mc["du_update"],
                     y=self.u.dof_values,
                     alpha=-alpha_trial,
@@ -1968,7 +1971,7 @@ class AbstractField:
         # Scale Dirichlet BCs by current load
         self._scale_dirichlet_bc_values(self.current_load_scale)
 
-        wp.launch(
+        _launch(
             _apply_bc_to_field,
             dim=self.space.node_count(),
             inputs=[
@@ -2349,7 +2352,7 @@ class AbstractField:
             _bounds_dtype = (
                 wp.float64 if self.design_dtype == wp.float64 else wp.float32
             )
-            wp.launch(
+            _launch(
                 _clamp_inplace,
                 dim=n_e,
                 inputs=[self.e.dof_values, _bounds_dtype(lo), _bounds_dtype(hi)],
@@ -3035,7 +3038,7 @@ class AbstractField:
         vecd_type = wp.types.vector(length=self._design_dim, dtype=_design_scalar)
         _grad = wp.zeros(self.space.node_count(), dtype=vecd_type, device=self.device)
         wp.utils.array_cast(in_array=grad, out_array=_grad)
-        wp.launch(
+        _launch(
             _mask_inplace,
             dim=self.e_space.node_count(),
             inputs=[_grad, self._e_free_mask],
@@ -3347,7 +3350,7 @@ class AbstractField:
             buf = wp.empty_like(x0)
             mc["x0_buf"] = buf
         wp.copy(dest=buf, src=x0)
-        wp.launch(
+        _launch(
             _mask_inplace,
             dim=buf.shape[0],
             inputs=[buf, self.free_mask_wp],
@@ -3721,7 +3724,7 @@ class OctreeField(AbstractField):
         )
 
         n_nodes = self.space.node_count()
-        wp.launch(
+        _launch(
             _apply_bc_to_field,
             dim=n_nodes,
             inputs=[

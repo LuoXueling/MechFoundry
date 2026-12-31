@@ -109,6 +109,7 @@ Nothing here runs by default; producers call it when they get an
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 import time
 import warnings
@@ -118,6 +119,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Union
 import numpy as np
 import torch
 import warp as wp
+from warp._src import context as _wp_context
 
 __all__ = [
     # keyed leaf mesher
@@ -596,6 +598,26 @@ def _morton_w(x: wp.int64, y: wp.int64, z: wp.int64):
     return (_part1by2_w(x) << wp.int64(2)) | (_part1by2_w(y) << wp.int64(1)) | _part1by2_w(z)
 
 
+@wp.kernel(enable_backward=False)
+def _k_morton_rows(c: wp.array2d(dtype=wp.int64), out: wp.array(dtype=wp.int64)):
+    i = wp.tid()
+    out[i] = _morton_w(c[i, 0], c[i, 1], c[i, 2])
+
+
+def _morton_rows(c: torch.Tensor) -> torch.Tensor:
+    """``morton_encode(c, level)`` of int64 rows ``c [n, 3]`` already in
+    ``[0, 2**level)``, in one launch on torch's stream (CUDA; the same bit
+    operations, ``_morton_w``)."""
+    if c.device.type != "cuda" or c.shape[0] == 0:
+        return morton_encode(c, 0 if c.shape[0] == 0 else MAX_DEPTH)
+    c = c.contiguous()
+    out = torch.empty(c.shape[0], dtype=torch.int64, device=c.device)
+    wp.launch(_k_morton_rows, dim=c.shape[0], device=wp.device_from_torch(c.device),
+              stream=wp.stream_from_torch(torch.cuda.current_stream(c.device)),
+              inputs=[wp.from_torch(c, dtype=wp.int64), wp.from_torch(out, dtype=wp.int64)])
+    return out
+
+
 def _check_level(level):
     if isinstance(level, torch.Tensor):
         if level.numel() and (int(level.min()) < 0 or int(level.max()) > MAX_DEPTH):
@@ -705,6 +727,20 @@ class SortedKeySet:
 # ---------------------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=64)
+def _frame_vec_bits(bits: tuple, device: torch.device) -> torch.Tensor:
+    # a normal tensor even when first asked for under torch.inference_mode (shared by
+    # every later caller, autograd included)
+    with torch.inference_mode(False):
+        return torch.tensor([float.fromhex(b) for b in bits], dtype=torch.float64, device=device)
+
+
+def _frame_vec(v: tuple, device: torch.device) -> torch.Tensor:
+    """``torch.tensor(v, float64, device)``, kept (``LatticeFrame._vec``); by
+    the values' exact bits (0.0 and -0.0 are two keys)."""
+    return _frame_vec_bits(tuple(float(x).hex() for x in v), device)
+
+
 @dataclass(frozen=True)
 class LatticeFrame:
     """Map between finest-lattice coordinates and positions.
@@ -772,7 +808,13 @@ class LatticeFrame:
         return 1 << self.depth
 
     def _vec(self, v, device):
-        return torch.tensor(v, dtype=torch.float64, device=device)
+        # The frame's origin or spacing as a float64 tensor, made once per
+        # device (each copy from the host waits for the device's queue); the
+        # callers only read it.
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        return _frame_vec(v, device)
 
     def positions(self, ijk: torch.Tensor) -> torch.Tensor:
         """Exact float64 positions of lattice coordinates ``ijk[..., 3]``."""
@@ -1054,45 +1096,105 @@ def _check_tables_torch(rep, edge, face, n_examples):
         rep.example_bad_slaves = tmp.example_bad_slaves
 
 
+_CHK_BIG = 1 << 30  # lowest level at a node is stored as _CHK_BIG - level (atomic max over zeros)
+
+
+@wp.kernel
+def _k_chk_rows(t: wp.array2d(dtype=wp.int64), k: int, side: int, n: wp.int64, nb: wp.array2d(dtype=wp.int32),
+                stats: wp.array(dtype=wp.int64)):
+    # one hanging row: count its slave, mark its table (side) and its masters;
+    # a node id outside [0, n) marks stats[5] instead (the caller then takes
+    # the sorted-set check, which reports it as before)
+    r = wp.tid()
+    for j in range(k + 1):
+        v64 = t[r, j]
+        if v64 < wp.int64(0) or v64 >= n:
+            stats[5] = wp.int64(1)
+            return
+    s = int(t[r, 0])
+    wp.atomic_add(nb, s, 0, 1)
+    nb[s, side] = 1
+    for j in range(1, k + 1):
+        nb[int(t[r, j]), 1] = 1
+
+
+@wp.kernel
+def _k_chk_elems(el: wp.array2d(dtype=wp.int64), lev: wp.array(dtype=wp.int64), n: wp.int64,
+                 nb: wp.array2d(dtype=wp.int32), stats: wp.array(dtype=wp.int64)):
+    # lowest and highest leaf level at each corner node; a node id outside
+    # [0, n) or a level outside [0, 62] (a degenerate element) marks stats[5]
+    e = wp.tid()
+    l64 = lev[e]
+    if l64 < wp.int64(0) or l64 > wp.int64(62):
+        stats[5] = wp.int64(1)
+        return
+    for c in range(8):
+        v64 = el[e, c]
+        if v64 < wp.int64(0) or v64 >= n:
+            stats[5] = wp.int64(1)
+            return
+    lv = int(l64)
+    for c in range(8):
+        v = int(el[e, c])
+        wp.atomic_max(nb, v, 4, _CHK_BIG - lv)
+        wp.atomic_max(nb, v, 5, lv + 1)
+
+
+@wp.kernel
+def _k_chk_nodes(nb: wp.array2d(dtype=wp.int32), stats: wp.array(dtype=wp.int64)):
+    # the counts of _check_by_masks: slaves with several rows, masters that
+    # are slaves, slaves in both tables, largest level jump, jumps above one
+    i = wp.tid()
+    cnt = nb[i, 0]
+    if cnt > 1:
+        wp.atomic_add(stats, 0, wp.int64(1))
+    if nb[i, 1] != 0 and cnt > 0:
+        wp.atomic_add(stats, 1, wp.int64(1))
+    if nb[i, 2] != 0 and nb[i, 3] != 0:
+        wp.atomic_add(stats, 2, wp.int64(1))
+    hi1 = nb[i, 5]
+    if hi1 > 0:
+        jump = wp.int64((hi1 - 1) - (_CHK_BIG - nb[i, 4]))
+        wp.atomic_max(stats, 3, jump)
+        if jump > wp.int64(1):
+            wp.atomic_add(stats, 4, wp.int64(1))
+
+
 def _check_by_masks(rep, edge, face, elements, nodes) -> bool:
-    """The counts of ``check_hanging_invariants`` from node masks and
-    scatter-min/max, with one host read (every mesh build runs the check).
+    """The counts of ``check_hanging_invariants`` from node marks and
+    atomic min/max (three launches; integer counts, so the same in any
+    order), with one host read (every mesh build runs the check).
     Returns False on a violation; the caller then runs the sorted-set
     version, which also gives examples."""
     nodes_t = torch.as_tensor(nodes)
     elems = torch.as_tensor(elements, device=nodes_t.device).long()
     dev = elems.device
+    wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
     n = int(nodes_t.shape[0])
     if edge is not None and face is not None:
         face = face.to(edge.device)
-    ts = [t for t in (edge, face) if t is not None]
-    slaves = torch.cat([t[:, 0] for t in ts]).to(dev).long()
-    masters = torch.cat([t[:, 1:].reshape(-1) for t in ts]).to(dev).long()
-    cnt = torch.zeros(n, dtype=torch.int32, device=dev)
-    cnt.index_add_(0, slaves, torch.ones_like(slaves, dtype=torch.int32))
-    is_master = torch.zeros(n, dtype=torch.bool, device=dev)
-    is_master[masters] = True
-    stats = [(cnt > 1).sum(), (is_master & (cnt > 0)).sum()]
-    if edge is not None and face is not None:
-        se = torch.zeros(n, dtype=torch.bool, device=dev)
-        se[edge[:, 0].to(dev).long()] = True
-        sf = torch.zeros(n, dtype=torch.bool, device=dev)
-        sf[face[:, 0].to(dev).long()] = True
-        stats.append((se & sf).sum())
-    else:
-        stats.append(torch.zeros((), dtype=torch.int64, device=dev))
+    # per node: slave rows, master, edge-table slave, face-table slave,
+    # _CHK_BIG - lowest level, highest level + 1 (0: no element)
+    nb = torch.zeros((max(n, 1), 6), dtype=torch.int32, device=dev)
+    w_nb = wp.from_torch(nb, dtype=wp.int32)
+    # the counts (below), and [5]: a node id or level out of range
+    stats = torch.zeros(6, dtype=torch.int64, device=dev)
+    w_stats = wp.from_torch(stats, dtype=wp.int64)
+    for t, side in ((edge, 2), (face, 3)):
+        if t is not None and t.shape[0]:
+            tl = t.to(device=dev, dtype=torch.int64).contiguous()
+            wp.launch(_k_chk_rows, dim=tl.shape[0], device=wdev, stream=stream,
+                      inputs=[wp.from_torch(tl, dtype=wp.int64), int(tl.shape[1]) - 1, side, n, w_nb, w_stats])
     if elems.numel():
-        lev = element_levels(nodes_t, elems)
-        idx = elems.reshape(-1)
-        lv8 = lev.long().repeat_interleave(8)
-        lo = torch.full((n,), 1 << 30, dtype=torch.int64, device=dev).scatter_reduce(0, idx, lv8, "amin")
-        hi = torch.full((n,), -1, dtype=torch.int64, device=dev).scatter_reduce(0, idx, lv8, "amax")
-        jump = torch.where(hi >= 0, hi - lo, torch.zeros_like(hi))
-        stats += [jump.max(), (jump > 1).sum()]
-    else:
-        stats += [torch.zeros((), dtype=torch.int64, device=dev)] * 2
-    multi, mis, both, mj, viol = torch.stack([x.long() for x in stats]).tolist()
-    if multi or mis or viol:
+        lev = element_levels(nodes_t, elems).contiguous()
+        wp.launch(_k_chk_elems, dim=elems.shape[0], device=wdev, stream=stream,
+                  inputs=[wp.from_torch(elems.contiguous(), dtype=wp.int64), wp.from_torch(lev, dtype=wp.int64), n, w_nb,
+                          w_stats])
+    if n:
+        wp.launch(_k_chk_nodes, dim=n, device=wdev, stream=stream, inputs=[w_nb, w_stats])
+    multi, mis, both, mj, viol, bad = stats.tolist()
+    if multi or mis or viol or bad:
         return False
     rep.slaves_with_multiple_rows = multi
     rep.masters_that_are_slaves = mis
@@ -1305,8 +1407,18 @@ class OctreeCut:
 
     @property
     def node_ijk(self) -> torch.Tensor:
-        """``[V, 3]`` finest-lattice coordinates of the nodes."""
-        return key_to_ijk(self.node_keys, self.depth)
+        """``[V, 3]`` finest-lattice coordinates of the nodes.  Kept while
+        ``node_keys`` (the same tensor, unchanged) and ``depth`` are; shared
+        by every caller, so read only."""
+        k = self.node_keys
+        if torch.is_inference(k):  # no version counter to tell a change: not kept
+            return key_to_ijk(k, self.depth)
+        c = self.__dict__.get("_ijk_cache")
+        if c is not None and c[0] is k and c[1] == k._version and c[2] == self.depth:
+            return c[3]
+        ijk = key_to_ijk(k, self.depth)
+        self.__dict__["_ijk_cache"] = (k, k._version, self.depth, ijk)
+        return ijk
 
     @property
     def node_keyset(self) -> SortedKeySet:
@@ -1329,8 +1441,18 @@ class OctreeCut:
         """``[M]`` int64 location codes ``(1 << 3*level) | code``: one integer
         per leaf that is unique across levels (the sentinel bit marks the
         level).  Two cuts of the same lattice share a leaf iff they share its
-        location code; ``cut_delta`` diffs cuts with it."""
-        return (torch.ones_like(self.elem_code) << (3 * self.elem_level.long())) | self.elem_code
+        location code; ``cut_delta`` diffs cuts with it.  Kept while
+        ``elem_code`` and ``elem_level`` (the same tensors, unchanged) are;
+        shared by every caller, so read only."""
+        c, l = self.elem_code, self.elem_level
+        if torch.is_inference(c) or torch.is_inference(l):  # no version counters: not kept
+            return (torch.ones_like(c) << (3 * l.long())) | c
+        k = self.__dict__.get("_leaf_keys_cache")
+        if k is not None and k[0] is c and k[1] is l and k[2] == c._version and k[3] == l._version:
+            return k[4]
+        t = (torch.ones_like(c) << (3 * l.long())) | c
+        self.__dict__["_leaf_keys_cache"] = (c, l, c._version, l._version, t)
+        return t
 
     @property
     def elem_zstart(self) -> torch.Tensor:
@@ -1490,7 +1612,7 @@ def exact_node_positions(d: dict, tol: float = 1e-3) -> Optional[torch.Tensor]:
         # in this frame; check that on the device (a caller that moved the
         # nodes and kept the cut falls through to the search)
         pos = c.frame.positions(c.node_ijk)
-        sp = torch.tensor(c.frame.spacing, dtype=pos.dtype, device=pos.device)
+        sp = c.frame._vec(c.frame.spacing, pos.device)  # float64, as pos
         dev = (nodes.to(device=pos.device, dtype=pos.dtype) - pos).abs() / sp
         if bool(dev.amax() <= tol):
             return pos
@@ -2094,7 +2216,7 @@ class _RegionTest:
         self.depth = depth
         self.level = req.test_level
         self.device = device
-        self.sp = torch.tensor(frame.spacing, dtype=torch.float64, device=device)
+        self.sp = frame._vec(frame.spacing, device)
         self.dilate = float(req.dilate)
         reg = req.region
         self.kind = None
@@ -2161,7 +2283,7 @@ class _RegionTest:
             lo = c.to(torch.float64) * s
             gap = torch.clamp(torch.maximum(lo - u[i : i + chunk].unsqueeze(1), u[i : i + chunk].unsqueeze(1) - (lo + s)), min=0)
             ok &= (gap * self.sp).norm(dim=-1) <= dilate * (1 + 1e-12) + 1e-300
-            out.append(morton_encode(c[ok], L))
+            out.append(_morton_rows(c[ok]))
         return torch.sort(torch.cat(out))[0]
 
     def meets(self, codes: torch.Tensor, l: int) -> torch.Tensor:
@@ -2890,6 +3012,10 @@ def _dense_masks(hier, spec: CutSpec):
     need = torch.zeros(D, dtype=torch.int32, device=dev)
     wf, wc = _wt(flags, wp.uint8), _wt(cls_d, wp.uint8)
     wbad, wneed = _wt(bad, wp.int32), _wt(need, wp.int32)
+    # One launch per level of each kernel, the same kernel with the same
+    # arguments but the level's: the first is recorded and the others change
+    # only the level's parameters (``_LevelLaunches``).
+    split = _LevelLaunches(_k_split, wdev, stream, (0, 2, 3, 6, 7, 8, 9, 10, 11, 12))
     dflt = [-1 if v is None else int(v) for v in (spec.default_band, spec.default_inside, spec.default_outside)]
     eta_on = 1 if spec.eta_tol is not None else 0
     # float32, as the host path compares the float32 eta with it
@@ -2897,19 +3023,55 @@ def _dense_masks(hier, spec: CutSpec):
     check_bad = 1 if spec.can_coarsen() else 0
     for l in range(D):
         mode, hc, hn, h0, hcl, hp, he = hv.levels[l]
-        wp.launch(_k_split, dim=8**l, device=wdev, stream=stream, inputs=[
+        split.launch(8**l, [
             l, D, offs[l], offs[l - 1] if l > 0 else 0, wf, wc,
             mode, hc, hn, h0, hcl, hp, he,
             dflt[0], dflt[1], dflt[2], eta_on, eta_tol, 1 if spec.keep_topology else 0, check_bad,
             sv.nreq, sv.rint, sv.rflt, sv.rcodes, sv.sp, wbad])
+    balance = _LevelLaunches(_k_balance, wdev, stream, (0, 1, 2, 4, 5, 6, 7, 8, 9))
     for l in range(D - 1, -1, -1):
         mode, hc, hn, h0, _, _, _ = hv.levels[l]
         if l == 0 and B > 0:
             break
-        wp.launch(_k_balance, dim=8**l, device=wdev, stream=stream, inputs=[
+        balance.launch(8**l, [
             l, offs[l], offs[l - 1] if l > 0 else 0, wf, 1 if l > 0 else 0,
             1 if l >= B else 0, mode, hc, hn, h0, wneed])
     return flags, bad, need
+
+
+class _LevelLaunches:
+    """Launches of one kernel whose arguments change only at the indices
+    ``varying`` from one launch to the next: the first launch is recorded
+    (``wp.launch(..., record_cmd=True)``) and the next ones set the launch
+    size and those arguments only, so the other arguments are packed once.
+    The kernel and its packed parameters are the ones ``wp.launch`` passes.
+    On the CPU, under Warp's deterministic mode or while a tape records, every
+    launch is a plain ``wp.launch``."""
+
+    def __init__(self, kernel, device, stream, varying):
+        self.kernel, self.device, self.stream, self.varying = kernel, device, stream, varying
+        self.cmd = None
+        rt = _wp_context.runtime
+        self.plain = (device.is_cpu or wp.config.deterministic is not wp.DeterministicMode.NOT_GUARANTEED
+                      or (rt is not None and rt.tape is not None))
+
+    def launch(self, dim, inputs):
+        if self.plain:
+            wp.launch(self.kernel, dim=dim, device=self.device, stream=self.stream, inputs=inputs)
+            return
+        cmd = self.cmd
+        if cmd is None:
+            cmd = wp.launch(self.kernel, dim=dim, device=self.device, inputs=inputs, record_cmd=True)
+            if type(cmd) is not _wp_context.Launch:
+                self.plain = True  # Warp's own launch path for this kernel
+                wp.launch(self.kernel, dim=dim, device=self.device, stream=self.stream, inputs=inputs)
+                return
+            self.cmd = cmd
+        else:
+            cmd.set_dim(dim)
+            for i in self.varying:
+                cmd.set_param_at_index(i, inputs[i])
+        cmd.launch(self.stream)
 
 
 def _dense_leaves(hier, spec: CutSpec, masks=None):

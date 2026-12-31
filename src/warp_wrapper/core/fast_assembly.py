@@ -146,6 +146,7 @@ import time
 import numpy as np
 import torch
 import warp as wp
+from .launch_cache import launch as _launch
 import warp.fem as fem
 from warp.sparse import bsr_get_diag, bsr_set_from_triplets, bsr_zeros
 
@@ -240,6 +241,9 @@ def _q1_shape_func(t):
 # ---------------------------------------------------------------------------
 
 _TANGENT_KERNELS = {}
+_CORNER_KERNELS = {}
+# Elements per corner_kernel / element_corner_kernel launch (ValuesOnlyTangent.assemble).
+_CORNER_CHUNK = 16384
 _QP_STRUCTS = {}
 
 
@@ -296,6 +300,30 @@ def _psd_struct(cd):
 
         _PSD_STRUCTS[cd] = PSDCorr
     return _PSD_STRUCTS[cd]
+
+
+_CORNER_STRUCTS = {}
+
+
+def _corner_struct(cd):
+    """One (element, point, corner)'s products for the element kernel
+    (``_tangent_kernels``' corner kernel): g = J^-T dN, F^-T g,
+    (F - I1/3 F^-T) g, F g and V^T g (the PSD correction's frame).  One
+    struct per scalar type, as the kernels of every precision combination
+    with that type share it (as QPData and PSDCorr)."""
+    if cd not in _CORNER_STRUCTS:
+        vec3c = wp.types.vector(length=3, dtype=cd)
+
+        @wp.struct
+        class CornerData:
+            g: vec3c
+            cx: vec3c
+            Ax: vec3c
+            Fx: vec3c
+            xr: vec3c
+
+        _CORNER_STRUCTS[cd] = CornerData
+    return _CORNER_STRUCTS[cd]
 
 
 _NH_BLOCK_FUNCS = {}
@@ -1048,6 +1076,138 @@ def _tangent_kernels(sd, od):
                     for k in range(3):
                         out[t, 3 * i + J, 3 * k + L] = B[i, k]
 
+    # --- Corner products (8-point layout, ValuesOnlyTangent.assemble): the
+    # matrix-vector products of each (element, point, corner) that
+    # element_block evaluates in every pair the corner is in (8 of them), once
+    # per corner instead.  nh_block_corner / psd_block_corner are nh_block /
+    # psd_block with those products as inputs: the same operations on the same
+    # values, so element_corner_kernel's blocks are element_kernel's bit for
+    # bit (element_kernel stays as the reference the tests compare against).
+    CornerData = _corner_struct(cd)
+
+    @wp.func
+    def nh_block_corner(muJ23: cd, lnJ: cd, I1_3: cd, kappa: cd, x: vec3c, y: vec3c, Ax: vec3c, cx: vec3c,
+                     cy: vec3c, Fy: vec3c):
+        iso = (
+            _m23c * wp.outer(Ax, cy)
+            + wp.dot(x, y) * wp.identity(n=3, dtype=cd)
+            + _m23c * wp.outer(cx, Fy)
+            + I1_3 * wp.outer(cy, cx)
+        )
+        vol = wp.outer(cx, cy) - lnJ * wp.outer(cy, cx)
+        return muJ23 * iso + kappa * vol
+
+    @wp.func
+    def psd_block_corner(c: PSDCorr, xr: vec3c, yr: vec3c):
+        B = mat33c()
+        for i in range(3):
+            for k in range(3):
+                B[i, k] = xr[i] * c.S[i, k] * yr[k]
+        for m in range(3):
+            i = int(0)
+            j = int(1)
+            if m == 1:
+                j = 2
+            if m == 2:
+                i = 1
+                j = 2
+            B[i, i] = B[i, i] + c.P[m, 0] * xr[j] * yr[j]
+            B[j, j] = B[j, j] + c.P[m, 1] * xr[i] * yr[i]
+            B[i, j] = B[i, j] + c.P[m, 2] * xr[j] * yr[i]
+            B[j, i] = B[j, i] + c.P[m, 2] * xr[i] * yr[j]
+        return c.U * B * wp.transpose(c.U)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def corner_kernel(
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        qpd: wp.array(dtype=QPData),
+        dN: wp.array2d(dtype=vec3c),
+        psd_on: int,
+        psd_rec: wp.array(dtype=wp.int32),
+        psd_buf: wp.array(dtype=PSDCorr),
+        out: wp.array(dtype=CornerData),
+        e0: int,
+    ):
+        # One thread per (element, point, corner) of the elements e0, e0 + 1, ...:
+        # g = J^-T dN, F^-T g, (F - I1/3 F^-T) g, F g and, at a point with a PSD
+        # correction, V^T g.  Record t of this chunk.
+        t = wp.tid()
+        el = t // 64
+        r = t - 64 * el
+        e = e0 + el
+        q = r // 8
+        a = r - 8 * q
+        JiT = to_c33(wp.transpose(wp.inverse(elem_jacobian(pos, conn, e))))
+        d = qpd[8 * e + q]
+        g = JiT * dN[q, a]
+        A = d.F - d.I1_3 * d.FiT
+        o = CornerData()
+        o.g = g
+        o.cx = d.FiT * g
+        o.Ax = A * g
+        o.Fx = d.F * g
+        if psd_on != 0:
+            c = int(psd_rec[8 * e + q])
+            if c >= 0:
+                o.xr = wp.transpose(psd_buf[c].V) * g
+        out[t] = o
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def element_corner_kernel(
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        qpd: wp.array(dtype=QPData),
+        dN: wp.array2d(dtype=vec3c),
+        Nv: wp.array2d(dtype=cd),
+        pair_a: wp.array(dtype=wp.int32),
+        pair_b: wp.array(dtype=wp.int32),
+        kappa: cd,
+        sym_sign: cd,
+        skip_d2p: int,
+        hidx: wp.array(dtype=wp.int32),
+        Hb: wp.array2d(dtype=cd),
+        Eb: wp.array(dtype=mat33o),
+        psd_on: int,
+        psd_rec: wp.array(dtype=wp.int32),
+        psd_buf: wp.array(dtype=PSDCorr),
+        corner: wp.array(dtype=CornerData),
+        e0: int,
+    ):
+        # element_kernel for the elements e0, e0 + 1, ... with the corner
+        # products read from corner_kernel's records of the same chunk; a point
+        # with a Nitsche term takes point_block as before.
+        el = wp.tid() // 36
+        p = wp.tid() - 36 * el
+        e = e0 + el
+        t = 36 * e + p
+        a = pair_a[p]
+        b = pair_b[p]
+        blk = mat33c()
+        for q in range(8):
+            c = int(-1)
+            if psd_on != 0:
+                c = int(psd_rec[8 * e + q])
+            d = qpd[8 * e + q]
+            ca = corner[64 * el + 8 * q + a]
+            cb = corner[64 * el + 8 * q + b]
+            if d.w_nit != _zeroc:
+                blk = point_block(
+                    blk, d, ca.g, cb.g, Nv[q, a], Nv[q, b], kappa, sym_sign, skip_d2p,
+                    hidx[8 * e + q], Hb, c, psd_buf,
+                )
+            else:
+                vb = nh_block_corner(d.muJ23, d.lnJ, d.I1_3, kappa, ca.g, cb.g, ca.Ax, ca.cx, cb.cx, cb.Fx)
+                if c >= 0:
+                    vb = vb + psd_block_corner(psd_buf[c], ca.xr, cb.xr)
+                blk = blk + d.w_vol * vb
+        Eb[t] = mat33o(
+            od(blk[0, 0]), od(blk[0, 1]), od(blk[0, 2]),
+            od(blk[1, 0]), od(blk[1, 1]), od(blk[1, 2]),
+            od(blk[2, 0]), od(blk[2, 1]), od(blk[2, 2]),
+        )
+
+    _CORNER_KERNELS[key] = (CornerData, corner_kernel, element_corner_kernel)
     _PSD_PROBE_KERNELS[key] = psd_probe_kernel
     _TANGENT_KERNELS[key] = (QPData, qp_kernel, hessian_kernel, element_kernel, gather_kernel)
     _RAGGED_TANGENT_KERNELS[key] = (rag_qp_kernel, rag_hessian_kernel, rag_element_kernel)
@@ -1075,7 +1235,7 @@ def psd_point_tangent(Fs, mu, kappa, project=True, dtype=wp.float64, device="cud
     F_t = torch.as_tensor(np.asarray(Fs), dtype=tdt, device=device).reshape(-1, 3, 3).contiguous()
     n = int(F_t.shape[0])
     out = wp.zeros((n, 9, 9), dtype=dtype, device=device)
-    wp.launch(
+    _launch(
         kern, dim=n,
         inputs=[wp.from_torch(F_t, dtype=mat33), dtype(mu), dtype(kappa), 1 if project else 0, out],
         device=device,
@@ -2329,7 +2489,11 @@ class ValuesOnlyTangent(_QuadratureTables):
     """Per-iteration values-only assembly into ``pattern.target``.
 
     Per-QP inputs are read from the field on every call
-    (see :class:`_QuadratureTables`).
+    (see :class:`_QuadratureTables`).  Per call: the qp kernel (one thread
+    per point), the corner kernel (one per element, point and corner: the
+    products J^-T dN, F^-T g, (F - I1/3 F^-T) g, F g and V^T g of the 8 pairs
+    the corner is in), the element kernel (one per element and corner pair
+    a <= b) and the gather kernel (fixed-order sums into K).
     """
 
     def __init__(self, field, pattern):
@@ -2344,6 +2508,8 @@ class ValuesOnlyTangent(_QuadratureTables):
             self.element_kernel,
             self.gather_kernel,
         ) = _tangent_kernels(self.sd, self.od)
+        self.CornerData, self.corner_kernel, self.element_corner_kernel = _CORNER_KERNELS[(self.sd, self.od)]
+        self._corner = None  # the corner products (assemble), allocated at the first call
         self.cd = wp.float64 if wp.float64 in (self.sd, self.od) else wp.float32
         iu = np.triu_indices(8)
         self._pair_a = wp.array(iu[0].astype(np.int32), dtype=wp.int32, device=field.device)
@@ -2466,7 +2632,7 @@ class ValuesOnlyTangent(_QuadratureTables):
         if self.Hb.shape[0] < n_d:
             self.Hb = wp.empty((n_d, 81), dtype=self.cd, device=field.device)
         self._qidx_t = idx.contiguous()
-        wp.launch(
+        _launch(
             self.hessian_kernel,
             dim=n_d,
             inputs=[
@@ -2502,7 +2668,7 @@ class ValuesOnlyTangent(_QuadratureTables):
         psd_on, psd_slot, _, psd_buf, psd_rec = self._psd_state(field, pat.n_elem * 8)
         kappa = self.cd(field.kappa)
         K.values.zero_()
-        wp.launch(
+        _launch(
             self.qp_kernel,
             dim=pat.n_elem * 8,
             inputs=[
@@ -2536,30 +2702,50 @@ class ValuesOnlyTangent(_QuadratureTables):
         )
         if not skip:
             self._hessian(field)
-        wp.launch(
-            self.element_kernel,
-            dim=pat.n_elem * 36,
-            inputs=[
-                pat.conn,
-                field.geo.positions,
-                self.qpbuf,
-                self.dN,
-                self.Nv,
-                self._pair_a,
-                self._pair_b,
-                self.cd(field.kappa),
-                self.cd(1.0),
-                skip,
-                self.hidx,
-                self.Hb,
-                self.Eb,
-                psd_on,
-                psd_rec,
-                psd_buf,
-            ],
-            device=field.device,
-        )
-        wp.launch(
+        # The corner products of at most _CORNER_CHUNK elements at a time (64
+        # records of 5 vectors each, 7.5 KiB an element in float64): the buffer
+        # stays bounded on large meshes.  Elements are independent, so the
+        # blocks are the same whatever the chunking.
+        chunk = min(pat.n_elem, _CORNER_CHUNK)
+        if self._corner is None or self._corner.shape[0] < chunk * 64:
+            self._corner = wp.empty(chunk * 64, dtype=self.CornerData, device=field.device)
+        cd_kappa = self.cd(field.kappa)
+        cd_one = self.cd(1.0)
+        for e0 in range(0, pat.n_elem, max(chunk, 1)):
+            ne = min(chunk, pat.n_elem - e0)
+            _launch(
+                self.corner_kernel,
+                dim=ne * 64,
+                inputs=[pat.conn, field.geo.positions, self.qpbuf, self.dN, psd_on, psd_rec, psd_buf, self._corner,
+                        e0],
+                device=field.device,
+            )
+            _launch(
+                self.element_corner_kernel,
+                dim=ne * 36,
+                inputs=[
+                    pat.conn,
+                    field.geo.positions,
+                    self.qpbuf,
+                    self.dN,
+                    self.Nv,
+                    self._pair_a,
+                    self._pair_b,
+                    cd_kappa,
+                    cd_one,
+                    skip,
+                    self.hidx,
+                    self.Hb,
+                    self.Eb,
+                    psd_on,
+                    psd_rec,
+                    psd_buf,
+                    self._corner,
+                    e0,
+                ],
+                device=field.device,
+            )
+        _launch(
             self.gather_kernel,
             dim=pat.n_owners,
             inputs=[pat.owners, pat.mirror, pat.cstart, pat.contrib, self.Eb, K.values],
@@ -2636,7 +2822,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
         if self.Hb.shape[0] < n_d:
             self.Hb = wp.empty((n_d, 81), dtype=self.cd, device=field.device)
         self._qidx_t = idx.contiguous()
-        wp.launch(
+        _launch(
             self.rag_hessian_kernel,
             dim=n_d,
             inputs=[
@@ -2672,7 +2858,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
         )
         kappa = self.cd(field.kappa)
         K.values.zero_()
-        wp.launch(
+        _launch(
             self.qp_kernel,
             dim=base,
             inputs=[
@@ -2689,7 +2875,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                 if j1 == j0:
                     continue
                 v = seg.values
-                wp.launch(
+                _launch(
                     self.rag_qp_kernel,
                     dim=j1 - j0,
                     inputs=[
@@ -2705,7 +2891,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                 )
             if not skip:
                 self._hessian(field, p1 - p0)
-            wp.launch(
+            _launch(
                 self.rag_element_kernel,
                 dim=(e1 - e0) * 36,
                 inputs=[
@@ -2716,7 +2902,7 @@ class RaggedValuesOnlyTangent(_RaggedTables, ValuesOnlyTangent):
                 ],
                 device=dev,
             )
-        wp.launch(
+        _launch(
             self.gather_kernel,
             dim=pat.n_owners,
             inputs=[pat.owners, pat.mirror, pat.cstart, pat.contrib, self.Eb, K.values],
@@ -2910,7 +3096,7 @@ class ValuesOnlyResidual(_QuadratureTables):
         thr = float(field.params.get("nitsche_phi_threshold", pf))
         B = tuple(float(b) for b in field._nitsche_stress_B) + (0.0, 0.0, 0.0)
         vec3s = wp.types.vector(length=3, dtype=sd)
-        wp.launch(
+        _launch(
             self.rqp_kernel,
             dim=self.n_elem * 8,
             inputs=[
@@ -2944,14 +3130,14 @@ class ValuesOnlyResidual(_QuadratureTables):
             ],
             device=dev,
         )
-        wp.launch(
+        _launch(
             self.relement_kernel,
             dim=self.n_elem * 8,
             inputs=[self.qpbuf, self.dN, self.Nv, self.Eb],
             device=dev,
         )
         R = wp.empty(self.n_nodes, dtype=self.vec3o, device=dev)
-        wp.launch(
+        _launch(
             self.rgather_kernel,
             dim=self.n_nodes,
             inputs=[self.nstart, self.inc, self.Eb, R],
@@ -2999,7 +3185,7 @@ class RaggedValuesOnlyResidual(_RaggedTables, ValuesOnlyResidual):
             sd(field.mu), sd(field.kappa), sd(pf), sd(1.0 - pf), sd(thr), sd(1.0),
             body, sd(field.current_load_scale), self.qpbuf,
         ]
-        wp.launch(
+        _launch(
             self.rqp_kernel,
             dim=base,
             inputs=[
@@ -3015,7 +3201,7 @@ class RaggedValuesOnlyResidual(_RaggedTables, ValuesOnlyResidual):
                 if j1 == j0:
                     continue
                 v = seg.values
-                wp.launch(
+                _launch(
                     self.rag_rqp_kernel,
                     dim=j1 - j0,
                     inputs=[
@@ -3027,14 +3213,14 @@ class RaggedValuesOnlyResidual(_RaggedTables, ValuesOnlyResidual):
                     ] + common,
                     device=dev,
                 )
-            wp.launch(
+            _launch(
                 self.rag_relement_kernel,
                 dim=(e1 - e0) * 8,
                 inputs=[self.qpbuf, self.dN, self.Nv, rag.rstart, rag.ref, base, e0, p0, self.Eb],
                 device=dev,
             )
         R = wp.empty(self.n_nodes, dtype=self.vec3o, device=dev)
-        wp.launch(
+        _launch(
             self.rgather_kernel,
             dim=self.n_nodes,
             inputs=[self.nstart, self.inc, self.Eb, R],
@@ -3077,7 +3263,7 @@ class P1ValuesOnlyTangent:
         K = pat.target
         dev = field.device
         K.values.zero_()
-        wp.launch(
+        _launch(
             self.tangent_kernel,
             dim=pat.n_elem,
             inputs=[
@@ -3092,7 +3278,7 @@ class P1ValuesOnlyTangent:
             ],
             device=dev,
         )
-        wp.launch(
+        _launch(
             self.gather_kernel,
             dim=pat.n_owners,
             inputs=[pat.owners, pat.mirror, pat.cstart, pat.contrib, self.Eb, K.values],
@@ -3147,7 +3333,7 @@ class P1ValuesOnlyResidual:
         gives)."""
         dev = field.device
         sd = self.sd
-        wp.launch(
+        _launch(
             self.residual_kernel,
             dim=self.n_elem,
             inputs=[
@@ -3161,7 +3347,7 @@ class P1ValuesOnlyResidual:
             device=dev,
         )
         R = wp.empty(self.n_nodes, dtype=self.vec3o, device=dev)
-        wp.launch(
+        _launch(
             self.rgather_kernel,
             dim=self.n_nodes,
             inputs=[self.nstart, self.inc, self.Eb, R],
@@ -3273,8 +3459,8 @@ def project_system_matrix_values_only(K, P, cache):
         st["flag"] = wp.empty(n, dtype=wp.int32, device=dev)
     K.uncompress_rows(out=st["block_row"])
     bsr_get_diag(P, out=st["pdiag"])
-    wp.launch(flag_kernel, dim=n, inputs=[st["pdiag"], st["flag"]], device=dev)
-    wp.launch(
+    _launch(flag_kernel, dim=n, inputs=[st["pdiag"], st["flag"]], device=dev)
+    _launch(
         project_kernel,
         dim=nnz,
         inputs=[st["block_row"], K.columns, st["flag"], st["pdiag"], K.values],
@@ -3326,7 +3512,7 @@ def scale_bc_values(full_flat, scale, out_flat, device):
     kernel that read the previous values, which a torch write would not.
     """
     kernel = _scale_bc_values_f64 if out_flat.dtype == wp.float64 else _scale_bc_values_f32
-    wp.launch(
+    _launch(
         kernel,
         dim=out_flat.shape[0],
         inputs=[full_flat, wp.float64(scale), out_flat],
@@ -3356,5 +3542,5 @@ def masked_dot(a, b, mask, device, result_buf=None):
         result_buf = wp.zeros(1, dtype=wp.float64, device=device)
     else:
         result_buf.zero_()
-    wp.launch(_masked_dot, dim=a.shape[0], inputs=[a, b, mask, result_buf], device=device)
+    _launch(_masked_dot, dim=a.shape[0], inputs=[a, b, mask, result_buf], device=device)
     return float(result_buf.numpy()[0])

@@ -243,7 +243,8 @@ def _build_slave_table(cut: OctreeCut):
     fh = fh.to(dev).long()
     slaves = torch.cat([eh[:, 0], fh[:, 0]])
     m_e = torch.cat([eh[:, 1:], eh[:, 1:]], dim=1)
-    w_e = torch.tensor([0.5, 0.5, 0.0, 0.0], dtype=torch.float64, device=dev).expand(eh.shape[0], 4)
+    w_e = torch.zeros((eh.shape[0], 4), dtype=torch.float64, device=dev)
+    w_e[:, :2] = 0.5  # (not a host list copied to the device: no stream wait)
     w_f = torch.full((fh.shape[0], 4), 0.25, dtype=torch.float64, device=dev)
     masters = torch.cat([m_e, fh[:, 1:]])
     weights = torch.cat([w_e, w_f])
@@ -1238,7 +1239,23 @@ def _nz(t):
 
 
 def _w(t, dtype):
-    return wp.from_torch(t, dtype=dtype)
+    """Kernel argument for a torch tensor: Warp's native array descriptor
+    (``wp.launch`` takes it as it is), a fraction of ``wp.from_torch``'s host
+    time; ``wp.from_torch`` under Warp's deterministic mode, whose launcher
+    needs arrays.  Vector dtypes fold the last axis.  The descriptor keeps
+    the tensor alive until the launch has been issued."""
+    if wp.config.deterministic is not wp.DeterministicMode.NOT_GUARANTEED:
+        return wp.from_torch(t, dtype=dtype)
+    from warp._src.types import array_t
+
+    shape = tuple(t.shape)
+    es = t.element_size()
+    strides = tuple(int(x) * es for x in t.stride())
+    if hasattr(dtype, "_shape_"):
+        shape, strides = shape[:-1], strides[:-1]
+    d = array_t(t.data_ptr(), 0, len(shape), shape, strides)
+    d._owner = t
+    return d
 
 
 def _cut_arrays(cut: OctreeCut):
@@ -1271,6 +1288,26 @@ def _cut_arrays(cut: OctreeCut):
     return _cached(cut, "warp_rows", make)
 
 
+@wp.kernel(enable_backward=False)
+def _k_rows_scatter(
+    indptr: wp.array(dtype=wp.int64), cols: wp.array2d(dtype=wp.int64), w: wp.array2d(dtype=wp.float64),
+    nnz: wp.int64, with_rows: int, out_r: wp.array(dtype=wp.int64), out_c: wp.array(dtype=wp.int64),
+    out_w: wp.array(dtype=wp.float64),
+):
+    # Row p's entries (its first indptr[p + 1] - indptr[p] slots) at indptr[p]:
+    # the row-major order of a boolean mask over the padded slots.
+    p = wp.tid()
+    a = indptr[p]
+    n = indptr[p + 1] - a
+    for j in range(int(n)):
+        d = a + wp.int64(j)
+        if d < nnz:
+            out_c[d] = cols[p, j]
+            out_w[d] = w[p, j]
+            if with_rows != 0:
+                out_r[d] = wp.int64(p)
+
+
 @dataclass
 class InterpRows:
     """Rows of ``interp_rows`` (padded layout, see the section comment)."""
@@ -1281,16 +1318,31 @@ class InterpRows:
     cnt: torch.Tensor  # int32 [P]
     err: torch.Tensor  # int32 [1], 1: a hanging master is a slave
 
-    def to_csr(self, n_nnz: Optional[int] = None):
+    def to_csr(self, n_nnz: Optional[int] = None, rows: bool = False):
         """``(indptr, cols, w)``: the rows as a CSR (one host read unless
-        ``n_nnz`` is given)."""
+        ``n_nnz``, the entry count ``cnt.sum()``, is given).  ``rows=True`` also returns each entry's row
+        (``(indptr, rows, cols, w)``).  The entries are gathered by one
+        kernel in the order of a boolean mask over the padded slots (no host
+        read for the mask)."""
         cnt = self.cnt.to(torch.int64)
         P = cnt.numel()
-        indptr = torch.zeros(P + 1, dtype=torch.int64, device=cnt.device)
+        dev = cnt.device
+        indptr = torch.zeros(P + 1, dtype=torch.int64, device=dev)
         indptr[1:] = torch.cumsum(cnt, 0)
         nnz = int(indptr[-1]) if n_nnz is None else n_nnz
-        mask = torch.arange(ROW_W, device=cnt.device).unsqueeze(0) < cnt.unsqueeze(1)
-        return indptr, self.cols[mask][:nnz], self.w[mask][:nnz]
+        total = nnz
+        oc = torch.empty(total, dtype=torch.int64, device=dev)
+        ow = torch.empty(total, dtype=torch.float64, device=dev)
+        orow = torch.empty(total if rows else 0, dtype=torch.int64, device=dev)
+        if P and total:
+            wdev = wp.device_from_torch(dev)
+            stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+            wp.launch(_k_rows_scatter, dim=P, device=wdev, stream=stream, inputs=[
+                _w(indptr, wp.int64), _w(self.cols.contiguous(), wp.int64), _w(self.w.contiguous(), wp.float64),
+                wp.int64(total), int(rows), _w(_nz(orow), wp.int64), _w(oc, wp.int64), _w(ow, wp.float64)])
+        if rows:
+            return indptr, orow, oc, ow
+        return indptr, oc, ow
 
 
 def interp_rows(cut: OctreeCut, u: torch.Tensor) -> InterpRows:

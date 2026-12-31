@@ -41,7 +41,9 @@ Coarse operators
 products are run once in ``"compact"`` mode to find the patterns (the symbolic
 phase); every later :meth:`GMGHierarchy.update_values` reruns them in
 ``"masked"`` mode on the stored patterns, which is a pure gather with no sort
-and no atomics.  Identity is then added on fixed coarse components and the
+and no atomics.  Those masked products run from product plans built once per
+pattern (``_MMPlan``: each output block's contributing block pairs in Warp's
+order), bit for bit Warp's masked ``bsr_mm``.  Identity is then added on fixed coarse components and the
 coarse matrix is symmetrised blockwise (exactly symmetric in both precisions).
 
 Smoother, coarse solve, cycle
@@ -82,11 +84,23 @@ unless ``tangent_f64``); if a float32 hierarchy fails (a coarse matrix that is
 not positive semi-definite, a Lanczos breakdown), it is rebuilt once in
 float64 before GMG falls back.  With ``use_mixed_precision`` the outer Krylov solve
 runs in float64 on a float64 copy of ``K`` and the float32 V-cycle is the
-preconditioner (vectors are cast at its boundary).
+preconditioner (vectors are cast at its boundary).  An explicitly requested
+float32 hierarchy (``gmg_options={"precision": "f32"}``, e.g. under a float64
+``K``) has two more safeguards: a failed build is retried in float64 as well,
+and a solve that fails with it (no convergence, a V-cycle or a search direction
+that is not positive definite, after the light-update and λmax retries) has
+the hierarchy rebuilt in float64 and is solved again before the fallback
+backend is used; so is a refresh with cold λmax estimates that a caller
+asks for after a failed solve of its own (``update(lanczos_steps=)``, e.g. a
+Krylov loop around ``GMGHierarchy.vcycle``).  These switch the mesh to float64
+for good (logged; counted in ``cache["f32_fallbacks"]``).
 
 Tolerances default to JAX-AMG's (5e-6 relative in float32, 1e-6 in float64,
 relative to ``‖b − K x₀‖`` as AMGX's ``RELATIVE_INI``), so the backends stop at
-the same accuracy.  If GMG fails (no octree mesh, a non-SPD level, no
+the same accuracy.  ``gmg_options={"stop": "rz"}`` stops at
+``rᵀz ≤ tol r₀ᵀz₀`` instead (``GMGOptions.stop``, libuipc's test; ``gmg_tol``
+then defaults to 1e-4); it applies to every solve through the cache, the
+adjoint's included.  If GMG fails (no octree mesh, a non-SPD level, no
 convergence within ``maxiter``) the solve is redone with ``gmg_fallback``
 (default ``"amgx"``) and the reason is logged once per mesh.  GPU errors
 (:func:`is_gpu_error`: out of device memory, a CUDA error, a failed Warp
@@ -115,19 +129,24 @@ from warp._src.types import Any
 from warp.sparse import (
     BsrMatrix,
     bsr_assign,
+    bsr_block_index,
     bsr_copy,
     bsr_get_diag,
+    bsr_matrix_t,
     bsr_mm,
     bsr_mv,
+    bsr_row_index,
     bsr_set_from_triplets,
     bsr_transposed,
     bsr_zeros,
 )
 
+from .launch_cache import launch as _launch
 from .octree_cut import (
     OctreeCut,
     SortedKeySet,
     _compact1by2_w,
+    _find_w,
     _part1by2_w,
     referenced_cut,
     clamp_cut,
@@ -136,6 +155,7 @@ from .octree_cut import (
     morton_encode,
     node_key,
 )
+from .utils import array_cast as _array_cast
 
 __all__ = [
     "GMGOptions",
@@ -145,6 +165,7 @@ __all__ = [
     "is_gpu_error",
     "parity_prolongation_triplets",
     "slave_expansion",
+    "slave_mask",
     "coarse_pattern",
     "coarsen_families",
     "family_prolongation_triplets",
@@ -203,6 +224,26 @@ class GMGOptions:
     ``jacobi_shift`` (C5b): relative shift of each 3×3 diagonal block before
     its (float64) inversion; ``None`` = 1e-6 in a float32 hierarchy, 1e-12 in
     float64.  Needed for barely cut coarse nodes on Nitsche systems.
+
+    ``stop`` (PCG's stopping test, ``krylov="cg"`` and ``"fcg"``):
+    ``"residual"`` (default) stops at ``‖r‖ ≤ tol ‖b‖`` (or ``tol ‖r₀‖``,
+    :func:`solve_gmg`'s ``relative_to_initial``), tested every iteration.
+    ``"rz"`` stops at ``rᵀz ≤ tol r₀ᵀz₀`` (z = M⁻¹r, the preconditioned
+    residual; from a given x₀ the smaller of r₀ᵀz₀ and the zero start's
+    bᵀM⁻¹b), libuipc's test (its fused PCG,
+    ``tol_rate``, on |rᵀz|): rᵀz is the squared M⁻¹-norm of r, so ``tol = 1e-4`` there
+    is about ``1e-2`` on ``‖r‖_{M⁻¹} / ‖r₀‖_{M⁻¹}``.  As libuipc, the test
+    comes after the V-cycle of the new residual, and an iteration whose rᵀz
+    passes it makes no update (the returned x is the one it tested).
+
+    ``rz_cap`` (with ``stop="rz"``; None: libuipc's test alone): the test
+    also asks ``‖r‖ ≤ rz_cap ‖b‖`` (r the recursive residual), an inexact
+    Newton forcing term.  rᵀz weighs r by M⁻¹, nearly blind to the stiff
+    modes of a near-incompressible body: on a sphere with E = 1e11, ν = 0.499
+    rᵀz passes after 1–3 iterations at ‖r‖ = 1–14 ‖b‖ (the energy error is
+    still below 1 %), a Newton iteration then leaves a force residual larger
+    than the one it started from, and a Newton loop that stops on that
+    residual stalls.  The cap keeps every update reducing it.
     """
 
     smoother: str = "chebyshev"
@@ -219,6 +260,8 @@ class GMGOptions:
     coarsening: str = "family"
     precision: Optional[str] = None
     krylov: str = "cg"
+    stop: str = "residual"
+    rz_cap: Optional[float] = None
     tol: float = 1e-8
     maxiter: int = 200
     seed: int = 1234
@@ -237,6 +280,10 @@ class GMGOptions:
             raise ValueError(f"precision must be None, 'f32' or 'f64', got {self.precision!r}")
         if self.krylov not in ("cg", "fcg"):
             raise ValueError(f"krylov must be 'cg' or 'fcg', got {self.krylov!r}")
+        if self.stop not in ("residual", "rz"):
+            raise ValueError(f"stop must be 'residual' or 'rz', got {self.stop!r}")
+        if self.rz_cap is not None and not self.rz_cap > 0.0:
+            raise ValueError(f"rz_cap must be None or > 0, got {self.rz_cap!r}")
         if self.cheb_degree < 1:
             raise ValueError("cheb_degree must be >= 1")
         if self.lanczos_warm_steps < 0:
@@ -303,6 +350,111 @@ def _k_fixed_out(
     # block-Jacobi value, so the preconditioner stays nonsingular there
     i = wp.tid()
     x[i] = wp.cw_mul(x[i], free[i]) + wp.cw_mul(dinv[i] * r[i], fixed[i])
+
+
+@wp.func
+def _shifted_inverse(blk: Any, shift: wp.float64, out_blk: Any):
+    # (d + shift tr I)⁻¹ of a 3×3 block d (cast to float64), tr = trace(d) / 3, returned as out_blk's type
+    # (``GMGHierarchy._invert_blocks``); 0 for a zero block (tr = 0), NaN for a singular one
+    d = wp.mat33d()
+    for r in range(3):
+        for c in range(3):
+            d[r, c] = wp.float64(blk[r, c])
+    tr = (d[0, 0] + d[1, 1] + d[2, 2]) / wp.float64(3.0)
+    inv = wp.mat33d()
+    if tr != wp.float64(0.0):
+        a = shift * tr
+        d[0, 0] = d[0, 0] + a
+        d[1, 1] = d[1, 1] + a
+        d[2, 2] = d[2, 2] + a
+        if wp.determinant(d) == wp.float64(0.0):
+            inv = wp.mat33d() * wp.float64(wp.nan)
+        else:
+            inv = wp.inverse(d)
+    o = out_blk
+    for r in range(3):
+        for c in range(3):
+            o[r, c] = type(o[0, 0])(inv[r, c])
+    return o
+
+
+@wp.kernel(enable_backward=False)
+def _k_invert_blocks(diag: wp.array(dtype=Any), shift: wp.float64, out: wp.array(dtype=Any)):
+    i = wp.tid()
+    out[i] = _shifted_inverse(diag[i], shift, out[i])
+
+
+@wp.kernel(enable_backward=False)
+def _k_invert_diag_blocks(offsets: wp.array(dtype=int), row_counts: wp.array(dtype=int),
+                          columns: wp.array(dtype=int), values: wp.array(dtype=Any), shift: wp.float64,
+                          out: wp.array(dtype=Any)):
+    # ``_k_invert_blocks`` of a BSR matrix's diagonal blocks (``bsr_get_diag``: a zero block where a row has none)
+    i = wp.tid()
+    k = bsr_block_index(i, i, offsets, columns, row_counts)
+    d = type(values[0])()
+    if k != -1:
+        d = values[k]
+    out[i] = _shifted_inverse(d, shift, out[i])
+
+
+@wp.kernel(enable_backward=False)
+def _k_mm_plan_list(x_offsets: wp.array(dtype=int), x_row_counts: wp.array(dtype=int),
+                    x_columns: wp.array(dtype=int), y_offsets: wp.array(dtype=int),
+                    y_row_counts: wp.array(dtype=int), y_columns: wp.array(dtype=int), z_nrow: int,
+                    z_offsets: wp.array(dtype=int), z_row_counts: wp.array(dtype=int),
+                    z_columns: wp.array(dtype=int), fill: int, plan_offsets: wp.array(dtype=int),
+                    plan_pairs: wp.array(dtype=wp.vec2i)):
+    # The product plan of z = x y on z's pattern (``_MMPlan``): for each block of z, the (x block, y block)
+    # pairs whose products Warp's untiled masked ``bsr_mm`` (``_bsr_mm_compute_values``) sums into it, in its
+    # order (the x blocks of z's row in storage order, those whose row of y has z's column).  ``fill == 0``:
+    # count them into ``plan_offsets[blk + 1]``; ``fill == 1``: list them from ``plan_offsets[blk]``
+    # (the counts' prefix sums).  Blocks of z outside its rows (padded rows) get none.
+    blk = wp.tid()
+    row = bsr_row_index(z_offsets, z_nrow, blk, z_row_counts)
+    n = int(0)
+    if row != -1:
+        x_beg = x_offsets[row]
+        x_end = x_offsets[row + 1]
+        if x_row_counts:
+            x_end = x_beg + x_row_counts[row]
+        col = z_columns[blk]
+        pos = int(0)
+        if fill != 0:
+            pos = plan_offsets[blk]
+        for x_block in range(x_beg, x_end):
+            y_block = bsr_block_index(x_columns[x_block], col, y_offsets, y_columns, y_row_counts)
+            if y_block != -1:
+                if fill != 0:
+                    plan_pairs[pos + n] = wp.vec2i(x_block, y_block)
+                n += 1
+    if fill == 0:
+        plan_offsets[blk + 1] = n
+        if blk == 0:
+            plan_offsets[0] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _k_mm_plan(alpha: Any, plan_offsets: wp.array(dtype=int), plan_pairs: wp.array(dtype=wp.vec2i),
+               x_flat: wp.array(dtype=Any), y_flat: wp.array(dtype=Any), z_flat: wp.array(dtype=Any)):
+    # z = alpha x y on z's pattern from its product plan (``GMGHierarchy._mm_masked``; 3x3 blocks, values as
+    # flat scalars): Warp's ``bsr_mm(x, y, z, topology="masked")`` (its untiled ``_bsr_mm_compute_values``
+    # after zeroing z) bit for bit, one thread per entry (a, b) of a block of z.  Warp's block product forms
+    # entry (a, b) as an fma chain over k (``muladd``, from 0): a 1x3 by 3x1 product here, the same chain.
+    # Its block sums are entrywise: the same terms added in the same (the plan's) order to a sum from 0,
+    # then 0 + alpha * sum.
+    blk, e = wp.tid()
+    a = e // 3
+    b = e - 3 * a
+    zero = type(alpha)(0.0)
+    mm_val = zero
+    for k in range(plan_offsets[blk], plan_offsets[blk + 1]):
+        p = plan_pairs[k]
+        xo = p[0] * 9 + a * 3
+        yo = p[1] * 9 + b
+        x_row = wp.matrix_from_rows(wp.vector(x_flat[xo], x_flat[xo + 1], x_flat[xo + 2]))
+        y_col = wp.matrix_from_cols(wp.vector(y_flat[yo], y_flat[yo + 3], y_flat[yo + 6]))
+        mm_val += (x_row * y_col)[0, 0]
+    z_flat[blk * 9 + e] = zero + alpha * mm_val
 
 
 @wp.kernel(enable_backward=False)
@@ -378,6 +530,47 @@ def _k_pcg_update_dev(
 
 
 @wp.kernel(enable_backward=False)
+def _k_pcg_update_dev_rz(
+    x: wp.array(dtype=Any), r: wp.array(dtype=Any), p: wp.array(dtype=Any), q: wp.array(dtype=Any),
+    rz: wp.array(dtype=Any), pq: wp.array(dtype=Any), rzt: wp.array(dtype=Any),
+):
+    # ``_k_pcg_update_dev`` unless the "rz" test passed (``_k_rz_decide``)
+    if rzt[4] != rzt.dtype(0.0):
+        return
+    i = wp.tid()
+    alpha = rz[0] / pq[0]
+    x[i] = x[i] + alpha * p[i]
+    r[i] = r[i] - alpha * q[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_rz_decide(rz: wp.array(dtype=Any), rr: wp.array(dtype=Any), rzt: wp.array(dtype=Any)):
+    # rzt[4] = 1 when the "rz" test passes: |r·z| ≤ rzt[1] = tol b·M⁻¹b and r·r ≤ rzt[3] (rz_cap² b·b, or inf)
+    rzt[4] = rzt.dtype(0.0)
+    if wp.abs(rz[0]) <= rzt[1] and rr[0] <= rzt[3]:
+        rzt[4] = rzt.dtype(1.0)
+
+
+@wp.kernel(enable_backward=False)
+def _k_rz_target(rz: wp.array(dtype=Any), rzt: wp.array(dtype=Any)):
+    # rzt = (tol, ·, b·M⁻¹b or ≤ 0, ·, ·): the "rz" test's threshold tol r₀·z₀ from the
+    # first r·z, with a warm start at most tol b·M⁻¹b (the zero start's)
+    ref = rz[0]
+    if rzt[2] > rzt.dtype(0.0):
+        ref = wp.min(ref, rzt[2])
+    rzt[1] = rzt[0] * ref
+
+
+@wp.kernel(enable_backward=False)
+def _k_gather4(a: wp.array(dtype=Any), b: wp.array(dtype=Any), c: wp.array(dtype=Any), rzt: wp.array(dtype=Any),
+               out: wp.array(dtype=wp.float64)):
+    out[0] = wp.float64(a[0])
+    out[1] = wp.float64(b[0])
+    out[2] = wp.float64(c[0])
+    out[3] = wp.float64(rzt[4])
+
+
+@wp.kernel(enable_backward=False)
 def _k_gather3(a: wp.array(dtype=Any), b: wp.array(dtype=Any), c: wp.array(dtype=Any), out: wp.array(dtype=wp.float64)):
     out[0] = wp.float64(a[0])
     out[1] = wp.float64(b[0])
@@ -388,6 +581,31 @@ def _k_gather3(a: wp.array(dtype=Any), b: wp.array(dtype=Any), c: wp.array(dtype
 def _k_axpy(y: wp.array(dtype=Any), x: wp.array(dtype=Any), alpha: Any):
     i = wp.tid()
     y[i] = y[i] + alpha * x[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_axpy_dev(y: wp.array(dtype=Any), x: wp.array(dtype=Any), num: wp.array(dtype=Any), den: wp.array(dtype=Any)):
+    # y += -(num / den) x with the scalars on the device: ``_k_axpy`` with alpha = -(num / den) formed on the
+    # host gives the same alpha bit for bit (IEEE-rounded division on both sides; for float32 scalars the
+    # host's float64 quotient rounded to float32 equals the float32 quotient)
+    i = wp.tid()
+    alpha = -(num[0] / den[0])
+    y[i] = y[i] + alpha * x[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_axpy_dev_at(y: wp.array(dtype=Any), x: wp.array(dtype=Any), s: wp.array(dtype=Any), num: int, den: int):
+    # ``_k_axpy_dev`` with the scalars at s[num] and s[den] (the same operations: the same result bit for bit)
+    i = wp.tid()
+    alpha = -(s[num] / s[den])
+    y[i] = y[i] + alpha * x[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_pcg_dir_dev_at(p: wp.array(dtype=Any), z: wp.array(dtype=Any), s: wp.array(dtype=Any), rz: int, rz_old: int):
+    # ``_k_pcg_dir_dev`` with the scalars at s[rz] and s[rz_old]
+    i = wp.tid()
+    p[i] = z[i] + (s[rz] / s[rz_old]) * p[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -434,22 +652,78 @@ def _k_bsr_mv_lanes(
         y[i] = v
 
 
-_DENSE_LANES = 32  # threads per row in ``_k_dense_mv_lanes`` (one warp)
+_MV_ROWS = wp.constant(8)  # block rows per thread block of ``_k_bsr_mv_rows``
+_MV_ROWS_MIN = 512  # block rows from which ``GMGHierarchy._mv`` takes ``_k_bsr_mv_rows`` (GPU)
+# ``_k_bsr_mv_rows``' own Warp module: its tiles have a fixed size (``_MV_ROWS`` x ``_MV_LANES`` threads), so
+# it is built for that block size only, not with this module's other kernels (8 and 32 threads).
+_ROWS_MODULE = "core.gmg_rows"
+
+
+@wp.func(module=_ROWS_MODULE)
+def _rows_sum(acc: Any, t: int):
+    # the lanes' sum of thread t's block row (one of the thread block's _MV_ROWS rows of 8 lanes), in the
+    # order of ``wp.tile_sum``'s warp reduction over the 8 threads of ``_k_bsr_mv_lanes`` (a + shuffle_down(a,
+    # 4), then 2, then 1): ((a0 + a4) + (a2 + a6)) + ((a1 + a5) + (a3 + a7))
+    tl = wp.tile_reshape(wp.tile(acc, preserve_type=True), shape=(_MV_ROWS, 8))
+    s4 = wp.tile_view(tl, offset=(0, 0), shape=(_MV_ROWS, 4)) + wp.tile_view(tl, offset=(0, 4), shape=(_MV_ROWS, 4))
+    s2 = wp.tile_view(s4, offset=(0, 0), shape=(_MV_ROWS, 2)) + wp.tile_view(s4, offset=(0, 2), shape=(_MV_ROWS, 2))
+    s1 = wp.tile_view(s2, offset=(0, 0), shape=(_MV_ROWS, 1)) + wp.tile_view(s2, offset=(0, 1), shape=(_MV_ROWS, 1))
+    return s1[t // 8, 0]
+
+
+@wp.kernel(enable_backward=False, module=_ROWS_MODULE)
+def _k_bsr_mv_rows(
+    offsets: wp.array(dtype=int), row_counts: wp.array(dtype=int), columns: wp.array(dtype=int),
+    values: wp.array(dtype=Any), x: wp.array(dtype=Any), alpha: Any, beta: Any, nrow: int,
+    y: wp.array(dtype=Any),
+):
+    # ``_k_bsr_mv_lanes`` (8 lanes) with _MV_ROWS block rows per thread block of 8 _MV_ROWS threads: the
+    # same sums bit for bit (each lane sums its blocks as there, the lanes of a row are added in
+    # ``wp.tile_sum``'s order: ``_rows_sum``).  One row per block of 8 threads caps the resident threads per
+    # multiprocessor (16 or 32 blocks); on the large levels this kernel keeps the multiprocessors full.
+    blk, t = wp.tid()
+    i = blk * _MV_ROWS + t // 8
+    lane = t % 8
+    acc = type(y[0])()
+    if i < nrow:
+        beg = offsets[i]
+        end = offsets[i + 1]
+        if row_counts:
+            end = beg + row_counts[i]
+        k = beg + lane
+        while k < end:
+            acc = acc + values[k] * x[columns[k]]
+            k += 8
+    s = _rows_sum(acc, t)
+    if lane == 0 and i < nrow:
+        v = alpha * s
+        if beta != type(beta)(0.0):
+            v = v + beta * y[i]
+        y[i] = v
+
+
+_DENSE_LANES = 32  # threads per row in ``_k_tri_mv_lanes`` (one warp)
 
 
 @wp.kernel(enable_backward=False)
-def _k_dense_mv_lanes(M: wp.array2d(dtype=wp.float64), x: wp.array(dtype=Any), lanes: int,
-                      y: wp.array(dtype=Any)):
-    # y = M x for the coarsest level's explicit inverse M (float64; x and y
-    # the level's flat float32 or float64 vectors): one thread block of
-    # ``lanes`` per row, the lanes over consecutive columns (coalesced reads
-    # of the row), summed in the block (fixed order: deterministic).
+def _k_tri_mv_lanes(C: wp.array2d(dtype=wp.float64), x: wp.array(dtype=Any), lanes: int, upper: int,
+                    y: wp.array(dtype=Any)):
+    # y = T x for a triangle T of the coarsest level's packed inverse factor C
+    # (``GMGHierarchy._coarse_inverse``, float64): upper = 0 the part on and
+    # below the diagonal (L⁻¹), upper = 1 the part on and above it (L⁻ᵀ); x and
+    # y flat float32 or float64 vectors.  One thread block of ``lanes`` per
+    # row, the lanes over consecutive columns (coalesced reads of the row),
+    # summed in the block (fixed order: deterministic).
     i, lane = wp.tid()
-    n = M.shape[1]
+    j0 = int(0)
+    j1 = i + 1
+    if upper != 0:
+        j0 = i
+        j1 = C.shape[1]
     acc = wp.float64(0.0)
-    j = lane
-    while j < n:
-        acc = acc + M[i, j] * wp.float64(x[j])
+    j = j0 + lane
+    while j < j1:
+        acc = acc + C[i, j] * wp.float64(x[j])
         j += lanes
     s = wp.tile_sum(wp.tile(acc))
     if lane == 0:
@@ -562,6 +836,131 @@ def _k_touch(
                                 wp.atomic_add(hits, int(perm[lo]), 1)
 
 
+@wp.kernel(enable_backward=False)
+def _k_level_masks(
+    nG: int, fkeys: wp.array(dtype=wp.int64), nF: int, gkeys: wp.array(dtype=wp.int64),
+    cur_dir: wp.array2d(dtype=wp.uint8), slave: wp.array(dtype=wp.uint8), dir_g: wp.array2d(dtype=wp.uint8),
+    free_g: wp.array2d(dtype=wp.uint8), fr: wp.array(dtype=wp.int64), fc: wp.array(dtype=wp.int64),
+    fw: wp.array(dtype=wp.float64), cur_free: wp.array2d(dtype=wp.uint8), colpos: wp.array2d(dtype=wp.uint8),
+):
+    # Threads [0, nG): a coarse node's Dirichlet components (those of the fine
+    # node with its key, unless it is a slave) and its free components before
+    # the column test.  Threads [nG, nG + nnz): the columns with a positive
+    # weight from a free fine component (the column sums of the weights over
+    # free fine components are positive exactly there: the weights are not
+    # negative).
+    t = wp.tid()
+    if t < nG:
+        f = _find_w(fkeys, 0, nF, gkeys[t])
+        s = slave[t]
+        for c in range(3):
+            d = wp.uint8(0)
+            if f >= 0 and s == wp.uint8(0):
+                if cur_dir[f, c] != wp.uint8(0):
+                    d = wp.uint8(1)
+            dir_g[t, c] = d
+            fg = wp.uint8(0)
+            if d == wp.uint8(0) and s == wp.uint8(0):
+                fg = wp.uint8(1)
+            free_g[t, c] = fg
+        return
+    e = t - nG
+    r = int(fr[e])
+    for c in range(3):
+        cf = wp.float64(0.0)
+        if cur_free[r, c] != wp.uint8(0):
+            cf = wp.float64(1.0)
+        if fw[e] * cf > wp.float64(0.0):
+            colpos[int(fc[e]), c] = wp.uint8(1)
+
+
+@wp.kernel(enable_backward=False)
+def _k_level_weights(
+    nG: int, free_g: wp.array2d(dtype=wp.uint8), colpos: wp.array2d(dtype=wp.uint8), fr: wp.array(dtype=wp.int64),
+    fc: wp.array(dtype=wp.int64), fw: wp.array(dtype=wp.float64), cur_free: wp.array2d(dtype=wp.uint8),
+    wv: wp.array2d(dtype=wp.float64), live: wp.array(dtype=wp.uint8), counts: wp.array(dtype=wp.int32),
+):
+    # Threads [0, nG): free components without a positive column cleared, and
+    # counted.  Threads [nG, nG + nnz): each weight times its fine and coarse
+    # free flags (as 1.0 / 0.0, in that order), and whether any is positive
+    # (counted).  A coarse flag is read as (free before the column test) and
+    # (positive column), whichever of the two writes of thread nG's half it
+    # sees.
+    t = wp.tid()
+    if t < nG:
+        n = int(0)
+        for c in range(3):
+            if free_g[t, c] != wp.uint8(0):
+                if colpos[t, c] == wp.uint8(0):
+                    free_g[t, c] = wp.uint8(0)
+                else:
+                    n += 1
+        if n > 0:
+            wp.atomic_add(counts, 0, n)
+        return
+    e = t - nG
+    r = int(fr[e])
+    g = int(fc[e])
+    any_pos = int(0)
+    for c in range(3):
+        cf = wp.float64(0.0)
+        if cur_free[r, c] != wp.uint8(0):
+            cf = wp.float64(1.0)
+        cg = wp.float64(0.0)
+        if free_g[g, c] != wp.uint8(0) and colpos[g, c] != wp.uint8(0):
+            cg = wp.float64(1.0)
+        v = (fw[e] * cf) * cg
+        wv[e, c] = v
+        if v > wp.float64(0.0):
+            any_pos = 1
+    live[e] = wp.uint8(any_pos)
+    if any_pos != 0:
+        wp.atomic_add(counts, 1, 1)
+
+
+def _level_masks(F: OctreeCut, G: OctreeCut, f_dir, f_free, g_slave, fr, fc, fw):
+    """The masks and weights of a coarsening step in two launches: ``G``'s
+    Dirichlet and free components (from the fine node with the same key, no
+    slaves, a free component needs a positive column of the weights over
+    free fine components), the weights times the free flags of both ends,
+    which entries stay (a positive weight), and the counts of free
+    components and kept entries (device).  As the torch formulation
+    (``node_keyset.find``, ``index_add_``), with the column test exact
+    because the interpolation weights are not negative."""
+    from .transfer import _w as _wt  # descriptors (a fraction of wp.from_torch's host time)
+
+    dev = G.device
+    nG, nnz = G.n_nodes, int(fr.numel())
+    wdev = wp.device_from_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(dev)) if wdev.is_cuda else None
+    u8 = torch.uint8
+    dir_g = torch.empty((nG, 3), dtype=u8, device=dev)
+    free_g = torch.empty((nG, 3), dtype=u8, device=dev)
+    colpos = torch.zeros((nG, 3), dtype=u8, device=dev)
+    wv = torch.empty((max(nnz, 1), 3), dtype=torch.float64, device=dev)
+    live = torch.empty(max(nnz, 1), dtype=u8, device=dev)
+    counts = torch.zeros(2, dtype=torch.int32, device=dev)
+    fr, fc, fw = fr.long().contiguous(), fc.long().contiguous(), fw.to(torch.float64).contiguous()
+    fdir = f_dir.contiguous().view(u8)
+    ffree = f_free.contiguous().view(u8)
+    if nG + nnz:
+        a_fr, a_fc, a_fw = _wt(_nz1(fr), wp.int64), _wt(_nz1(fc), wp.int64), _wt(_nz1(fw), wp.float64)
+        a_free, a_col, a_ffree = _wt(_nz1(free_g), wp.uint8), _wt(_nz1(colpos), wp.uint8), _wt(_nz1(ffree), wp.uint8)
+        wp.launch(_k_level_masks, dim=nG + nnz, device=wdev, stream=stream, inputs=[
+            nG, _wt(_nz1(F.node_keys.contiguous()), wp.int64), F.n_nodes, _wt(_nz1(G.node_keys.contiguous()), wp.int64),
+            _wt(_nz1(fdir), wp.uint8), _wt(_nz1(g_slave.contiguous().view(u8)), wp.uint8),
+            _wt(_nz1(dir_g), wp.uint8), a_free, a_fr, a_fc, a_fw, a_ffree, a_col])
+        wp.launch(_k_level_weights, dim=nG + nnz, device=wdev, stream=stream, inputs=[
+            nG, a_free, a_col, a_fr, a_fc, a_fw, a_ffree, _wt(wv, wp.float64), _wt(live, wp.uint8),
+            _wt(counts, wp.int32)])
+    return dir_g.view(torch.bool), free_g.view(torch.bool), wv[:nnz], live[:nnz].view(torch.bool), counts
+
+
+def _nz1(t):
+    """A tensor with at least one element (Warp gets a valid pointer)."""
+    return t if t.numel() else torch.zeros((1,) + tuple(t.shape[1:]), dtype=t.dtype, device=t.device)
+
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
@@ -599,7 +998,8 @@ def bsr_to_torch(A: BsrMatrix):
         rc = wp.to_torch(A.row_counts)[: A.nrow].long()
         if not bool((rc == off[1:] - off[:-1]).all()):
             raise ValueError("bsr_to_torch needs a compact BSR matrix")
-    rows = torch.repeat_interleave(torch.arange(A.nrow, device=off.device), off[1:] - off[:-1])
+    rows = torch.repeat_interleave(torch.arange(A.nrow, device=off.device), off[1:] - off[:-1],
+                                   output_size=nnz)
     cols = wp.to_torch(A.columns)[:nnz].long()
     vals = wp.to_torch(A.values)[:nnz]
     return rows, cols, vals
@@ -622,11 +1022,21 @@ def bsr_from_compact(nrow, ncol, offsets, cols, vals, block_type, device) -> Bsr
     unique, as ``bsr_set_from_triplets`` leaves them): ``offsets [nrow + 1]``
     and ``cols [nnz]`` torch integer tensors, ``vals`` torch blocks
     ``[nnz, br, bc]`` or None (zeros).  No sort, no host read: the arrays are
-    the matrix's own (int32 copies)."""
-    A = bsr_zeros(nrow, ncol, block_type, device=device)
+    the matrix's own (int32 copies).  The matrix object is made directly
+    (``bsr_zeros``' struct type, kept per block type), not by ``bsr_zeros``,
+    whose placeholder arrays it would replace at once."""
+    st = _BSR_STRUCTS.get(block_type)
+    if st is None:
+        st = _BSR_STRUCTS[block_type] = bsr_matrix_t(block_type)
+    A = st()
+    A.nrow, A.ncol, A.nnz = int(nrow), int(ncol), 0
+    A.row_counts = None
     nnz = int(cols.numel())
     A.offsets = wp.from_torch(offsets.to(torch.int32).contiguous(), dtype=wp.int32)
-    A.columns = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32) if nnz else A.columns
+    if nnz:
+        A.columns = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32)
+    else:
+        A.columns = wp.empty(shape=(0,), dtype=int, device=device)
     if vals is not None and nnz:
         A.values = wp.from_torch(vals.contiguous(), dtype=block_type)
     else:
@@ -635,14 +1045,249 @@ def bsr_from_compact(nrow, ncol, offsets, cols, vals, block_type, device) -> Bsr
     return A
 
 
-def _bsr_dense(A: BsrMatrix) -> torch.Tensor:
-    """Dense float64 torch matrix of a block BSR matrix (small sizes only)."""
+_BSR_STRUCTS = {}  # block type -> bsr_matrix_t(block type) (bsr_from_compact)
+
+
+def bsr_from_sorted_triplets(nrow, ncol, rows, cols, vals, block_type, device) -> BsrMatrix:
+    """``bsr_from_torch`` for triplets that are usually sorted by ``(row,
+    col)`` and unique (a prolongation's rows): then the compact arrays
+    themselves (``bsr_from_compact``: each block copied, what
+    ``bsr_set_from_triplets`` makes of them, without its sort and
+    read-back), else ``bsr_from_torch``.  One host read (the order test)."""
+    if rows.numel() == 0:
+        return bsr_from_torch(nrow, ncol, rows, cols, vals, block_type, device)
+    rows, cols = rows.long(), cols.long()
+    key = rows * ncol + cols
+    if not bool((key[1:] > key[:-1]).all()):
+        return bsr_from_torch(nrow, ncol, rows, cols, vals, block_type, device)
+    return bsr_from_compact(nrow, ncol, torch.searchsorted(rows, torch.arange(nrow + 1, device=rows.device)), cols,
+                            vals, block_type, device)
+
+
+def bsr_transposed_compact(A: BsrMatrix) -> BsrMatrix:
+    """``bsr_transposed(A)`` of a compact matrix: its blocks sorted by
+    ``(col, row)``, transposed, as the compact arrays of the transpose
+    (``bsr_from_compact``), with ``bsr_transposed``'s block type; the same
+    matrix bit for bit (each block transposed, times 1), without Warp's
+    transpose and allocations.  A padded matrix goes to ``bsr_transposed``."""
+    if A.row_counts is not None or A.block_shape == (1, 1):
+        return bsr_transposed(A)
     rows, cols, vals = bsr_to_torch(A)
+    perm = torch.argsort(cols * A.nrow + rows)
+    tr = cols[perm]
+    btype = wp.types.matrix(shape=A.block_shape[::-1], dtype=A.scalar_type)
+    return bsr_from_compact(A.ncol, A.nrow, torch.searchsorted(tr, torch.arange(A.ncol + 1, device=tr.device)),
+                            rows[perm], vals[perm].transpose(1, 2), btype, A.values.device)
+
+
+@wp.kernel(enable_backward=False)
+def _k_pp_count(x_offsets: wp.array(dtype=int), x_columns: wp.array(dtype=int), y_offsets: wp.array(dtype=int),
+                y_columns: wp.array(dtype=int), y_ncol: int, cnt: wp.array(dtype=wp.int64),
+                lo: wp.array(dtype=int)):
+    # One thread per row of x: the number of product terms and the column
+    # range they span, and the choice bsr_mm's counting kernel makes from
+    # them (more terms than columns in the range: the whole range).
+    row = wp.tid()
+    n = int(0)
+    min_col = y_ncol
+    max_col = int(0)
+    for xb in range(x_offsets[row], x_offsets[row + 1]):
+        xc = x_columns[xb]
+        b = y_offsets[xc]
+        e = y_offsets[xc + 1]
+        if e != b:
+            min_col = wp.min(y_columns[b], min_col)
+            max_col = wp.max(y_columns[e - 1], max_col)
+        n += e - b
+    span = wp.max(0, max_col - min_col + 1)
+    if n > span:
+        cnt[row] = wp.int64(span)
+        lo[row] = min_col
+    else:
+        cnt[row] = wp.int64(n)
+        lo[row] = -1
+
+
+@wp.kernel(enable_backward=False)
+def _k_pp_keys(x_offsets: wp.array(dtype=int), x_columns: wp.array(dtype=int), y_offsets: wp.array(dtype=int),
+               y_columns: wp.array(dtype=int), m: wp.int64, cnt: wp.array(dtype=wp.int64),
+               ends: wp.array(dtype=wp.int64), lo: wp.array(dtype=int), keys: wp.array(dtype=wp.int64)):
+    # The row's keys row * m + col: its column range, or every term's column.
+    row = wp.tid()
+    o = ends[row] - cnt[row]
+    r = wp.int64(row) * m
+    if lo[row] >= 0:
+        for t in range(int(cnt[row])):
+            keys[o + wp.int64(t)] = r + wp.int64(lo[row] + t)
+    else:
+        for xb in range(x_offsets[row], x_offsets[row + 1]):
+            xc = x_columns[xb]
+            for yb in range(y_offsets[xc], y_offsets[xc + 1]):
+                keys[o] = r + wp.int64(y_columns[yb])
+                o += wp.int64(1)
+
+
+def bsr_product_pattern(x: BsrMatrix, y: BsrMatrix) -> Optional[BsrMatrix]:
+    """A compact BSR matrix with the block pattern ``bsr_mm(x, y)`` gives
+    ``x y`` and zero values: per row the columns of its product terms, or,
+    when it has more terms than its columns' range spans, that whole range
+    (``bsr_mm``'s counting kernel: such rows get every block of the range,
+    zeros included); columns ascending and unique, ``bsr_mm``'s block type.
+    Without the product's values, Warp's work arrays and its triplet sort;
+    two host reads (the key count, the unique keys).  None for padded
+    operands (row counts) or an empty operand: ``bsr_mm`` then."""
+    if x.row_counts is not None or y.row_counts is not None or x.nrow == 0:
+        return None
+    if x.nnz_sync() == 0 or y.nnz_sync() == 0:
+        return None
+    dev = x.values.device
+    tdev = wp.device_to_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(tdev)) if dev.is_cuda else None
+    n, m = x.nrow, y.ncol
+    cnt = torch.empty(n, dtype=torch.int64, device=tdev)
+    lo = torch.empty(n, dtype=torch.int32, device=tdev)
+    ins = [x.offsets, x.columns, y.offsets, y.columns]
+    wp.launch(_k_pp_count, dim=n, device=dev, stream=stream,
+              inputs=ins + [m, _wt(cnt, wp.int64), _wt(lo, wp.int32)])
+    ends = torch.cumsum(cnt, 0)
+    total = int(ends[-1])
+    keys = torch.empty(max(total, 1), dtype=torch.int64, device=tdev)
+    wp.launch(_k_pp_keys, dim=n, device=dev, stream=stream,
+              inputs=ins + [m, _wt(cnt, wp.int64), _wt(ends, wp.int64), _wt(lo, wp.int32), _wt(keys, wp.int64)])
+    key = torch.unique(keys[:total])
+    rows = key // m
+    bs = (x.block_shape[0], y.block_shape[1])
+    btype = x.scalar_type if bs == (1, 1) else wp.types.matrix(shape=bs, dtype=x.scalar_type)
+    return bsr_from_compact(n, m, torch.searchsorted(rows, torch.arange(n + 1, device=tdev)), key - rows * m,
+                            None, btype, dev)
+
+
+def _pattern_product(x: BsrMatrix, y: BsrMatrix) -> BsrMatrix:
+    """``bsr_mm(x, y)``'s pattern and block type with zero values
+    (``bsr_product_pattern``), or ``bsr_mm(x, y)`` itself where that does
+    not apply: for a product whose values are written later (``A P`` of the
+    symbolic phase)."""
+    z = bsr_product_pattern(x, y)
+    return bsr_mm(x, y) if z is None else z
+
+
+def _bsr_mv_spec(A: BsrMatrix, x: wp.array, y: wp.array, alpha: float, beta: float):
+    """The launch Warp's ``bsr_mv(A, x, y, alpha=alpha, beta=beta)`` makes,
+    as ``(kernel, dim, block_dim, inputs)`` (the same kernel and arguments:
+    the same product bit for bit); None where ``bsr_mv`` would do something
+    else (aliased vectors, a non-CUDA device, a scaled matrix expression) or
+    Warp's internals differ."""
+    try:
+        from warp._src.sparse import _vec_array_view, make_bsr_mv_kernel, make_bsr_mv_tiled_kernel
+    except ImportError:
+        return None
+    if not isinstance(A, BsrMatrix):
+        return None
+    dev = A.values.device
+    if not dev.is_cuda or x.ptr == y.ptr or x.device != dev or y.device != dev:
+        return None
+    br, bc = A.block_shape
+    try:
+        xv = _vec_array_view(x, A.scalar_type, expected_scalar_count=A.ncol * bc)
+        yv = _vec_array_view(y, A.scalar_type, expected_scalar_count=A.nrow * br)
+    except ValueError:
+        return None
+    alpha, beta = A.scalar_type(alpha), A.scalar_type(beta)
+    # bsr_mv's choice (tile_size=0)
+    tile = 64
+    if A.nnz * A.block_size > 2 * tile * A.shape[0]:
+        return (make_bsr_mv_tiled_kernel(tile), (A.nrow, br, tile), tile,
+                [alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, xv, beta, yv])
+    return (make_bsr_mv_kernel(block_cols=bc), (A.nrow, br), 256,
+            [alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, xv, beta, yv])
+
+
+def _bsr_mv_launch(A: BsrMatrix, x: wp.array, y: wp.array):
+    """A recorded launch (``wp.launch(record_cmd=True)``) of the kernel that
+    Warp's ``bsr_mv(A, x, y, alpha=1, beta=0)`` launches, with the same
+    arguments (``_bsr_mv_spec``), for a loop that repeats the product on the
+    same vectors without ``bsr_mv``'s checks and dispatch (~0.1 ms of host
+    time a call); None where ``_bsr_mv_spec`` is."""
+    spec = _bsr_mv_spec(A, x, y, 1.0, 0.0)
+    if spec is None:
+        return None
+    kernel, dim, block_dim, inputs = spec
+    return wp.launch(kernel, device=A.values.device, dim=dim, block_dim=block_dim, inputs=inputs, record_cmd=True)
+
+
+def _bsr_mv(A: BsrMatrix, x: wp.array, y: wp.array, alpha: float = 1.0, beta: float = 0.0):
+    """``bsr_mv(A, x, y, alpha=alpha, beta=beta)``: its launch
+    (``_bsr_mv_spec``) through ``launch_cache``, else ``bsr_mv`` itself."""
+    spec = _bsr_mv_spec(A, x, y, alpha, beta)
+    if spec is None:
+        bsr_mv(A, x, y, alpha=alpha, beta=beta)
+        return
+    kernel, dim, block_dim, inputs = spec
+    _launch(kernel, dim=dim, block_dim=block_dim, inputs=inputs, device=A.values.device)
+
+
+def _inner_at(a: wp.array, b: wp.array):
+    """``wp.utils.array_inner(a, b, out=s[k:k + 1])`` as a function ``f(s, k)``
+    calling Warp's native reduction directly (the same reduction, without the
+    checks and without making the slice ``s[k:k + 1]``); None on a non-CUDA
+    device or where Warp's internals differ.  ``a``, ``b``: contiguous
+    arrays of one dtype on one device; ``s``: a contiguous scalar array."""
+    if not a.device.is_cuda or a.device != b.device or a.size != b.size or not a.is_contiguous or not b.is_contiguous:
+        return None
+    from warp._src import context
+    from warp._src import types as wtypes
+
+    scalar = wtypes.type_scalar_type(a.dtype)
+    core_ = getattr(context.runtime, "core", None)
+    fn = getattr(core_, {wp.float32: "wp_array_inner_float_device", wp.float64: "wp_array_inner_double_device"}.get(
+        scalar, ""), None)
+    if fn is None or not wtypes.types_equal(a.dtype, b.dtype):
+        return None
+    count, ts = a.size, wtypes.type_size(a.dtype)
+    sa, sb = wtypes.type_size_in_bytes(a.dtype), wtypes.type_size_in_bytes(b.dtype)
+    ssz = wtypes.type_size_in_bytes(scalar)
+    pa, pb = a.ptr, b.ptr
+
+    def f(s: wp.array, k: int):
+        fn(pa, pb, s.ptr + k * ssz, count, sa, sb, ts)
+
+    return f
+
+
+@wp.kernel(enable_backward=False)
+def _k_bsr_dense(offsets: wp.array(dtype=int), row_counts: wp.array(dtype=int), has_rc: int,
+                 columns: wp.array(dtype=int), values: wp.array3d(dtype=Any), br: int, bc: int,
+                 out: wp.array2d(dtype=wp.float64)):
+    # One thread per block row: its blocks added (in float64) into the zero
+    # dense matrix, the sum index_put_(accumulate=True) forms.
+    r = wp.tid()
+    beg = offsets[r]
+    end = offsets[r + 1]
+    if has_rc != 0:
+        end = beg + row_counts[r]
+    for k in range(beg, end):
+        c = columns[k]
+        for a in range(br):
+            for b in range(bc):
+                out[r * br + a, c * bc + b] = out[r * br + a, c * bc + b] + wp.float64(values[k, a, b])
+
+
+def _bsr_dense(A: BsrMatrix) -> torch.Tensor:
+    """Dense float64 torch matrix of a block BSR matrix (small sizes only):
+    each block added into a zero matrix (one Warp thread per block row, on
+    torch's current stream), with no host read."""
     n, m = A.nrow, A.ncol
     br, bc = A.block_shape
-    D = torch.zeros(n, m, br, bc, dtype=torch.float64, device=vals.device)
-    D.index_put_((rows, cols), vals.to(torch.float64).reshape(-1, br, bc), accumulate=True)
-    return D.permute(0, 2, 1, 3).reshape(n * br, m * bc)
+    dev = A.offsets.device
+    tdev = wp.device_to_torch(dev)
+    D = torch.zeros(n * br, m * bc, dtype=torch.float64, device=tdev)
+    if n:
+        stream = wp.stream_from_torch(torch.cuda.current_stream(tdev)) if dev.is_cuda else None
+        rc = A.row_counts
+        wp.launch(_k_bsr_dense, dim=n, device=dev, stream=stream, inputs=[
+            A.offsets, A.offsets if rc is None else rc, int(rc is not None), A.columns, A.scalar_values, br, bc,
+            wp.from_torch(D, dtype=wp.float64)])
+    return D
 
 
 def _as_free_mask(free_mask, n, device) -> torch.Tensor:
@@ -671,8 +1316,40 @@ def _slaves_from_groups(constraint_groups, n, device) -> Optional[torch.Tensor]:
             s = wp.to_torch(g["slave"]).long().to(device)
         else:
             s = torch.as_tensor(g[0]).long().to(device)
-        is_slave[s] = True
+        is_slave.index_fill_(0, s.reshape(-1), True)  # any shape, as is_slave[s] = True took it
     return is_slave
+
+
+def _slave_flags(cut: OctreeCut):
+    """``(is_slave[V], masters, flags)``: :func:`slave_mask` before its host
+    read, ``flags`` the device pair (slave count, a master is a slave) that
+    :func:`_check_slaves` takes."""
+    n = cut.n_nodes
+    dev = cut.device
+    eh, fh = cut.edge_hanging.long(), cut.face_hanging.long()
+    # (index_fill_: an index assignment of a Python scalar copies it to the
+    # device and waits for the stream)
+    is_slave = torch.zeros(n, dtype=torch.bool, device=dev)
+    is_slave.index_fill_(0, eh[:, 0], True).index_fill_(0, fh[:, 0], True)
+    masters = torch.cat([eh[:, 1:].reshape(-1), fh[:, 1:].reshape(-1)])
+    return is_slave, masters, torch.stack([is_slave.sum(), is_slave[masters].any().long()])
+
+
+def _check_slaves(cut: OctreeCut, n_slave: int, bad: int):
+    """The checks of :func:`slave_mask` on the values of its flags."""
+    if n_slave != cut.edge_hanging.shape[0] + cut.face_hanging.shape[0]:
+        raise ValueError("a node appears in more than one hanging row")
+    if bad:
+        raise ValueError("a hanging master is itself a slave (cut is not vertex balanced)")
+
+
+def slave_mask(cut: OctreeCut):
+    """The slave mask of :func:`slave_expansion` with its checks, without the
+    triplets: ``(is_slave[V], masters)`` (``masters``: the edge rows'
+    masters, then the face rows').  One host read (both checks)."""
+    is_slave, masters, flags = _slave_flags(cut)
+    _check_slaves(cut, *flags.tolist())
+    return is_slave, masters
 
 
 def slave_expansion(cut: OctreeCut):
@@ -680,19 +1357,19 @@ def slave_expansion(cut: OctreeCut):
 
     Non-slaves map to themselves (weight 1); an edge slave to its two masters
     (½ each); a face slave to its four masters (¼ each).
-    Returns ``(is_slave[V], rows, cols, weights)``.
+    Returns ``(is_slave[V], rows, cols, weights)``.  One host read
+    (:func:`slave_mask`; its count sizes the non-slave list).
     """
     n = cut.n_nodes
     dev = cut.device
     eh, fh = cut.edge_hanging.long(), cut.face_hanging.long()
-    is_slave = torch.zeros(n, dtype=torch.bool, device=dev)
-    is_slave[eh[:, 0]] = True
-    is_slave[fh[:, 0]] = True
-    if int(is_slave.sum()) != eh.shape[0] + fh.shape[0]:
-        raise ValueError("a node appears in more than one hanging row")
-    keep = torch.nonzero(~is_slave).squeeze(1)
-    rows = torch.cat([keep, eh[:, 0].repeat_interleave(2), fh[:, 0].repeat_interleave(4)])
-    cols = torch.cat([keep, eh[:, 1:].reshape(-1), fh[:, 1:].reshape(-1)])
+    is_slave, masters = slave_mask(cut)
+    n_slave = eh.shape[0] + fh.shape[0]
+    keep = torch.nonzero_static(~is_slave, size=n - n_slave).squeeze(1)  # torch.nonzero(~is_slave)
+    # each slave once per master (repeat_interleave by a constant, without its host read)
+    rows = torch.cat([keep, eh[:, 0].unsqueeze(1).expand(-1, 2).reshape(-1),
+                      fh[:, 0].unsqueeze(1).expand(-1, 4).reshape(-1)])
+    cols = torch.cat([keep, masters])
     w = torch.cat(
         [
             torch.ones(keep.numel(), dtype=torch.float64, device=dev),
@@ -700,8 +1377,6 @@ def slave_expansion(cut: OctreeCut):
             torch.full((4 * fh.shape[0],), 0.25, dtype=torch.float64, device=dev),
         ]
     )
-    if bool(is_slave[cols].any()):
-        raise ValueError("a hanging master is itself a slave (cut is not vertex balanced)")
     return is_slave, rows, cols, w
 
 
@@ -779,17 +1454,19 @@ def _galerkin_pattern_keys(keys: torch.Tensor, n_fine: int, P: BsrMatrix, n_coar
     """Coarse keys ``I * n_coarse + J`` of Pᵀ X P for the fine blocks ``keys``
     (``i * n_fine + j``): every pair of a column of P's row i and one of its
     row j.  Sorted and unique."""
-    pr, pc, _ = bsr_to_torch(P)
-    deg = torch.bincount(pr, minlength=n_fine)
-    off = torch.cumsum(deg, 0) - deg
+    _, pc, _ = bsr_to_torch(P)
+    offsets = wp.to_torch(P.offsets)[: n_fine + 1].long()
+    off = offsets[:-1]  # P is compact: its row offsets
+    deg = offsets[1:] - off
     i, j = keys // n_fine, keys % n_fine
     di, dj = deg[i], deg[j]
     cnt = di * dj
     total = int(cnt.sum())
     if total == 0:
         return torch.empty(0, dtype=torch.int64, device=keys.device)
-    e = torch.repeat_interleave(torch.arange(keys.numel(), device=keys.device), cnt)
-    local = torch.arange(total, device=keys.device) - torch.repeat_interleave(torch.cumsum(cnt, 0) - cnt, cnt)
+    e = torch.repeat_interleave(torch.arange(keys.numel(), device=keys.device), cnt, output_size=total)
+    local = torch.arange(total, device=keys.device) - torch.repeat_interleave(torch.cumsum(cnt, 0) - cnt, cnt,
+                                                                              output_size=total)
     a, b = local // dj[e], local % dj[e]
     I = pc[off[i[e]] + a]
     J = pc[off[j[e]] + b]
@@ -1041,7 +1718,7 @@ def coarsen_families(cut: OctreeCut):
     if bool(partial.any()):
         blocked = _parents_touching_finer(cut, ul[partial], uc[partial])
         idx = torch.nonzero(partial).squeeze(1)
-        merge[idx[blocked]] = False
+        merge.index_fill_(0, idx[blocked], False)
     # Undo the merges that would make a hanging master a slave, until none
     # does (usually no round: the check is one gather on the new cut).
     while True:
@@ -1051,7 +1728,7 @@ def coarsen_families(cut: OctreeCut):
         undo = _parents_in_chains(new, uc[merge], ul[merge])
         if undo is None:
             return new, (uc[merge], ul[merge])
-        merge[torch.nonzero(merge).squeeze(1)[undo]] = False
+        merge.index_fill_(0, torch.nonzero(merge).squeeze(1)[undo], False)
 
 
 def _merge_families(cut: OctreeCut, merge, inv, uc, ul) -> OctreeCut:
@@ -1063,7 +1740,7 @@ def _merge_families(cut: OctreeCut, merge, inv, uc, ul) -> OctreeCut:
     has_parent = lv >= 1
     leaf_idx = torch.nonzero(has_parent).squeeze(1)
     merged_leaf = torch.zeros(cut.n_elems, dtype=torch.bool, device=code.device)
-    merged_leaf[leaf_idx[merge[inv]]] = True
+    merged_leaf.index_fill_(0, leaf_idx[merge[inv]], True)
     codes = torch.cat([code[~merged_leaf], uc[merge]])
     levels = torch.cat([lv[~merged_leaf], ul[merge]])
     new = leaves_to_mesh(codes, levels, D, cut.frame)
@@ -1121,8 +1798,7 @@ def _parents_in_chains(new: OctreeCut, pcode: torch.Tensor, plev: torch.Tensor) 
     """
     eh, fh = new.edge_hanging.long(), new.face_hanging.long()
     is_slave = torch.zeros(new.n_nodes, dtype=torch.bool, device=eh.device)
-    is_slave[eh[:, 0]] = True
-    is_slave[fh[:, 0]] = True
+    is_slave.index_fill_(0, eh[:, 0], True).index_fill_(0, fh[:, 0], True)
     bad_e = is_slave[eh[:, 1:]].any(dim=1)
     bad_f = is_slave[fh[:, 1:]].any(dim=1)
     if not bool(bad_e.any() | bad_f.any()):
@@ -1168,9 +1844,7 @@ def family_prolongation_triplets(fine: OctreeCut, coarse: OctreeCut, parents=Non
     nnz, miss = torch.stack([rows.cnt.sum().long(), (rows.elem < 0).sum()]).tolist()
     if miss:
         raise ValueError("a fine node lies outside the coarse cut")
-    indptr, cols, w = rows.to_csr(nnz)
-    r = torch.repeat_interleave(torch.arange(fine.n_nodes, device=cols.device), indptr[1:] - indptr[:-1],
-                                output_size=cols.numel())
+    _, r, cols, w = rows.to_csr(nnz, rows=True)
     return r, cols, w
 
 
@@ -1189,13 +1863,55 @@ def _compact_active(c: OctreeCut) -> OctreeCut:
 # ---------------------------------------------------------------------------
 
 
+class _MMPlan:
+    """Product plan of ``z = x y`` on ``z``'s pattern (``_k_mm_plan_list``):
+    for each block of ``z`` the (x block, y block) pairs Warp's untiled masked
+    ``bsr_mm`` sums into it, in its order (``offsets``: ``z.nnz + 1`` prefix
+    sums into ``pairs``).  Built once per pattern; valid while the three
+    patterns' arrays are the ones it was built from (``key``: their device
+    pointers, row counts and sizes; it holds the arrays, so none is freed and
+    reallocated at the same address).  Like the symbolic key, it assumes a
+    matrix's pattern does not change in place."""
+
+    __slots__ = ("refs", "key", "offsets", "pairs", "n_pairs", "views")
+
+    def __init__(self, x: BsrMatrix, y: BsrMatrix, z: BsrMatrix, key: tuple, offsets: wp.array):
+        self.refs = tuple((m.offsets, m.columns, m.row_counts) for m in (x, y, z))
+        self.key = key
+        self.offsets = offsets
+        self.pairs = None
+        self.n_pairs = 0
+        self.views = {}
+
+    def flat(self, values: wp.array) -> wp.array:
+        """``values`` (3x3 blocks) as a flat array of scalars (``_k_mm_plan``),
+        a view kept per array address, size and type."""
+        key = (values.ptr, values.shape[0], values.dtype)
+        v = self.views.get(key)
+        if v is None:
+            if len(self.views) > 8:
+                self.views.clear()
+            v = self.views[key] = wp.array(ptr=values.ptr, dtype=values.dtype._wp_scalar_type_,
+                                           shape=(9 * values.shape[0],), device=values.device)
+        return v
+
+    @staticmethod
+    def key_of(x: BsrMatrix, y: BsrMatrix, z: BsrMatrix) -> tuple:
+        return tuple((m.offsets.ptr, m.columns.ptr, None if m.row_counts is None else m.row_counts.ptr,
+                      m.nrow, m.ncol, m.nnz) for m in (x, y, z))
+
+    @property
+    def nbytes(self) -> int:
+        return 4 * self.offsets.shape[0] + (8 * self.pairs.shape[0] if self.pairs is not None else 0)
+
+
 class _Level:
-    def __init__(self, level: int, cut: OctreeCut, free: torch.Tensor):
+    def __init__(self, level: int, cut: OctreeCut, free: torch.Tensor, n_free: Optional[int] = None):
         self.level = int(level)  # octree clamp level
         self.cut = cut
         self.n = cut.n_nodes
         self.free = free  # torch bool [n, 3]
-        self.n_free = int(free.sum())
+        self.n_free = int(free.sum()) if n_free is None else int(n_free)  # given: read with other scalars
         self.skipped = []  # candidate levels merged into the transfer to this level
         self.coarsened_by = None
         # transfer to the next coarser level (None on the coarsest)
@@ -1212,10 +1928,11 @@ class _Level:
         self.lam = None
         self.cheb = None
         self.minv = None  # Cholesky factor of the coarsest level's matrix
-        self.coarse_inv = self.coarse_inv_wp = None  # its explicit inverse (``_setup_coarse``)
+        self.coarse_inv = self.coarse_inv_wp = None  # its inverse, L⁻¹ and L⁻ᵀ packed (``_coarse_inverse``)
         self.ritz = None  # top Ritz vector of D⁻¹A (Lanczos warm start)
         self.base_keys = None  # sorted keys of coarse_pattern(cut)
         self.galerkin_extra = 0  # blocks beyond it (Galerkin images of contact couplings)
+        self.mm_plans = [None, None]  # product plans of A P and R (A P) (``GMGHierarchy._mm_plans``)
         # work vectors
         self.b = self.x = self.r = self.d = None
 
@@ -1253,6 +1970,7 @@ class GMGHierarchy:
         self._timings = {}
         self._values_ready = False
         self._ext_stream = None
+        self._coarse_side = None  # torch stream of the coarse factorization (``_coarse_start``)
         # captured V-cycle: (whole cycle,) or, when the coarse solve cannot be
         # captured, the halves (down, up) around the eager coarse solve
         # (None: capture on next use; False: off)
@@ -1267,43 +1985,46 @@ class GMGHierarchy:
             raise ValueError(f"cut is on {cut.device}, hierarchy on {tdev}")
         n0 = cut.n_nodes
         free0 = _as_free_mask(free_mask, n0, tdev)
-        is_slave0, _, _, _ = slave_expansion(cut)
+        # the slave checks (slave_mask), the groups' slaves and the level's
+        # counts in one host read, the checks in slave_mask's order first
+        is_slave0, _, sflags = _slave_flags(cut)
         gs = _slaves_from_groups(constraint_groups, n0, tdev)
-        if gs is not None and not bool((gs == is_slave0).all()):
-            raise ValueError("constraint_groups slaves differ from the cut's hanging rows")
+        gbad = (gs != is_slave0).any().long() if gs is not None else sflags[1]
         free0 = free0 & ~is_slave0.unsqueeze(1)
         dir0 = ~free0 & ~is_slave0.unsqueeze(1)
 
         opts = self.opts
-        lv_max = int(cut.elem_level.max())
-        levels = [_Level(lv_max, cut, free0)]
+        n_slave, bad, gbad, lv_max, n_free0 = torch.cat(
+            [sflags, torch.stack([gbad, cut.elem_level.max().long(), free0.sum()])]).tolist()
+        _check_slaves(cut, n_slave, bad)
+        if gs is not None and gbad:
+            raise ValueError("constraint_groups slaves differ from the cut's hanging rows")
+        levels = [_Level(lv_max, cut, free0, n_free0)]
         cur_cut, cur_free, cur_dir = cut, free0, dir0
         kept = levels[0]
         chain = []  # list of scalar-masked P steps (torch triplets) since the kept level
         pending_skipped = []
-        while kept.n_free > opts.coarse_max_dofs and int(cur_cut.elem_level.max()) > 0:
+        while kept.n_free > opts.coarse_max_dofs and lv_max > 0:  # lv_max: cur_cut's finest level
             G, fr, fc, fw, how = self._coarsen(cur_cut)
-            is_slave_g, _, _, _ = slave_expansion(G)
-            # Dirichlet components of G: those of the coincident fine node
-            fidx = cur_cut.node_keyset.find(G.node_keys)
-            hit = (fidx >= 0).unsqueeze(1)
-            dir_g = hit & cur_dir[fidx.clamp(min=0)]
-            dir_g &= ~is_slave_g.unsqueeze(1)
-            free_g = ~dir_g & ~is_slave_g.unsqueeze(1)
-            wv = fw.unsqueeze(1) * cur_free[fr].to(torch.float64)
-            colw = torch.zeros(G.n_nodes, 3, dtype=torch.float64, device=tdev).index_add_(0, fc, wv)
-            free_g &= colw > 0
-            wv = wv * free_g[fc].to(torch.float64)
-            keep = (wv > 0).any(dim=1)
+            is_slave_g, _, sflags = _slave_flags(G)
+            # Dirichlet components of G: those of the coincident fine node (not
+            # slaves); free: the others with a positive column of the weights
+            # over free fine components; the weights times both ends' free flags
+            dir_g, free_g, wv, live, cnt = _level_masks(cur_cut, G, cur_dir, cur_free, is_slave_g, fr, fc, fw)
+            # one host read: G's slave checks (slave_mask's, first), its counts
+            n_slave, bad, L, n_free_g, n_keep = torch.cat(
+                [sflags, torch.stack([G.elem_level.max().long(), cnt[0].long(), cnt[1].long()])]).tolist()
+            _check_slaves(G, n_slave, bad)
+            keep = torch.nonzero_static(live, size=n_keep).squeeze(1)  # torch.nonzero(live), sized by the read
             chain.append((fr[keep], fc[keep], wv[keep], cur_cut.n_nodes, G.n_nodes))
-            L, n_free_g = torch.stack([G.elem_level.max().long(), free_g.sum()]).tolist()
+            lv_max = L
             last = n_free_g <= opts.coarse_max_dofs or L == 0
             ratio = n_free_g / max(kept.n_free, 1)
             cur_cut, cur_free, cur_dir = G, free_g, dir_g
             if (not last) and opts.skip_weak_ratio is not None and ratio > opts.skip_weak_ratio:
                 pending_skipped.append(L)
                 continue
-            lev = _Level(L, G, free_g)
+            lev = _Level(L, G, free_g, n_free_g)
             lev.coarsened_by = how
             lev.skipped = pending_skipped
             pending_skipped = []
@@ -1316,7 +2037,6 @@ class GMGHierarchy:
         self._values_ready = False
         self._symbolic_key = None
         self._precision = None
-        _sync(self.device)
         self._timings["topology_torch_s"] = time.perf_counter() - t0
         return self
 
@@ -1341,7 +2061,7 @@ class GMGHierarchy:
             P = None
             for fr, fc, wv, nf, nc in lev._chain:
                 vals = torch.diag_embed(wv.to(tdt))
-                step = bsr_from_torch(nf, nc, fr, fc, vals, mat, dev)
+                step = bsr_from_sorted_triplets(nf, nc, fr, fc, vals, mat, dev)
                 P = step if P is None else bsr_mm(P, step)
             # columns emptied by the composition become fixed coarse components
             coarse = self.levels[i + 1]
@@ -1352,7 +2072,7 @@ class GMGHierarchy:
                 coarse.free = coarse.free & (colw > 0)
                 coarse.n_free = int(coarse.free.sum())
             lev.P = P
-            lev.R = bsr_transposed(P)
+            lev.R = bsr_transposed_compact(P)
         for lev in self.levels:
             fv = lev.free.to(tdt)
             lev.free_vec = wp.from_torch(fv.contiguous(), dtype=vec)
@@ -1392,6 +2112,11 @@ class GMGHierarchy:
         ``lanczos_steps``: a full update whose λmax estimates start cold
         (random vector, no seed, no warm Ritz vector) and run this many steps
         (``solve`` after an ``IndefinitePreconditioner``).
+
+        A light update reads nothing back and waits for no kernel: it only
+        queues its work (the ``_timings`` entries are host times).  A full
+        update reads back each level's Lanczos scalars once and the coarse
+        factorization's status.
         """
         if not self._topology_ready:
             raise RuntimeError("call setup_topology first")
@@ -1417,6 +2142,12 @@ class GMGHierarchy:
             if (A0 is None or A0 is K or A0.scalar_type != scalar or A0.nrow != K.nrow
                     or A0.nnz != K.nnz_sync()):
                 A0 = bsr_copy(K, scalar_type=scalar)
+            elif self._symbolic_key == (id(K), K.nnz_sync(), K.columns.ptr, K.offsets.ptr):
+                # K's pattern is the one A0 was assigned last time (the
+                # symbolic phase's own test): the values only, on A0's
+                # pattern (the same cast copy, without the compact
+                # rebuild's sort and read-back)
+                bsr_assign(dest=A0, src=K, topology="masked")
             else:
                 bsr_assign(dest=A0, src=K)
         else:
@@ -1427,18 +2158,17 @@ class GMGHierarchy:
         if symbolic:
             ts = time.perf_counter()
             self._build_symbolic()
-            _sync(dev)
             self._timings["symbolic_s"] = time.perf_counter() - ts
             self._symbolic_key = key
         tn = time.perf_counter()
         half = scalar(0.5)
+        self._mm_plans()
         for i in range(len(self.levels) - 1):
             f, c = self.levels[i], self.levels[i + 1]
-            bsr_mm(f.A, f.P, f.AP, topology="masked")
-            bsr_mm(f.R, f.AP, c.A, topology="masked")
-            wp.launch(_k_add_diag, dim=c.n, inputs=[c.A.values, c.diag_idx, c.fixed_vec], device=dev)
-            wp.launch(_k_symmetrize, dim=c.A.nnz, inputs=[c.A.values, c.tpos, half], device=dev)
-        _sync(dev)
+            self._mm_masked(f.A, f.P, f.AP, f.mm_plans[0])
+            self._mm_masked(f.R, f.AP, c.A, f.mm_plans[1])
+            _launch(_k_add_diag, dim=c.n, inputs=[c.A.values, c.diag_idx, c.fixed_vec], device=dev)
+            _launch(_k_symmetrize, dim=c.A.nnz, inputs=[c.A.values, c.tpos, half], device=dev)
         self._timings["rap_s"] = time.perf_counter() - tn
         light = bool(light) and self._values_ready and not symbolic and all(
             lev.cheb is not None and lev.dinv is not None for lev in self.levels[:-1]
@@ -1446,18 +2176,24 @@ class GMGHierarchy:
         ts = time.perf_counter()
         if lanczos_steps is not None:
             light = False
+        coarse = None
+        if not light and getattr(self._setup_coarse, "__func__", None) is GMGHierarchy._setup_coarse:
+            # The coarse factorization first, read after the smoothers: its
+            # kernels (milliseconds of GPU time, on a side stream) run while
+            # the host launches the Lanczos estimates and the GPU runs them.
+            coarse = self._coarse_start(self.levels[-1])
         if light:
             for lev in self.levels[:-1]:
-                self._invert_blocks(bsr_get_diag(lev.A), lev.dinv)
+                self._invert_blocks(lev.A, lev.dinv)
         else:
             for lev in self.levels[:-1]:
                 self._setup_smoother(lev, steps=lanczos_steps)
-        _sync(dev)
         self._timings["smoother_s"] = time.perf_counter() - ts
         tc = time.perf_counter()
-        if not light:
+        if coarse is not None:
+            self._coarse_finish(self.levels[-1], coarse)
+        elif not light:
             self._setup_coarse(self.levels[-1])
-        _sync(dev)
         self._timings["coarse_s"] = time.perf_counter() - tc
         self._timings["update_values_s"] = time.perf_counter() - t0
         self._timings["light"] = light
@@ -1465,6 +2201,67 @@ class GMGHierarchy:
         if not light and self._graph is not False:
             self._graph = None  # recapture with the new coefficients
         return self
+
+    def _own_mm(self, x: BsrMatrix, y: BsrMatrix, z: BsrMatrix) -> bool:
+        """Is ``z = x y`` on ``z``'s pattern one of Warp's untiled masked
+        products (``_k_mm_plan`` replicates those)?  Warp takes its tiled
+        kernel on a GPU for fewer than 32 blocks of ``z`` per multiprocessor;
+        an empty operand is left to ``bsr_mm`` too."""
+        dev = self.device
+        return not ((dev.is_cuda and z.nnz < 32 * dev.sm_count) or x.nnz == 0 or y.nnz == 0)
+
+    def _mm_plans(self):
+        """The product plans (``_MMPlan``) of the Galerkin products whose
+        patterns changed since their plan was built, else nothing: once per
+        symbolic phase (and for a new fine matrix object).  Counts for all of
+        them, one read of their sizes, then the lists."""
+        dev = self.device
+        todo = []
+        for f, c in zip(self.levels[:-1], self.levels[1:]):
+            plans = getattr(f, "mm_plans", None)
+            if plans is None:
+                plans = f.mm_plans = [None, None]
+            for k, (x, y, z) in enumerate(((f.A, f.P, f.AP), (f.R, f.AP, c.A))):
+                if not self._own_mm(x, y, z):
+                    plans[k] = None
+                    continue
+                key = _MMPlan.key_of(x, y, z)
+                if plans[k] is not None and plans[k].key == key:
+                    continue
+                counts = wp.empty(z.nnz + 1, dtype=wp.int32, device=dev)
+                wp.launch(_k_mm_plan_list, dim=z.nnz, device=dev, inputs=[
+                    x.offsets, x.row_counts, x.columns, y.offsets, y.row_counts, y.columns, z.nrow, z.offsets,
+                    z.row_counts, z.columns, 0, counts, None])
+                p = plans[k] = _MMPlan(x, y, z, key, wp.empty(z.nnz + 1, dtype=wp.int32, device=dev))
+                wp.utils.array_scan(counts, p.offsets, inclusive=True)
+                todo.append((x, y, z, p))
+        if not todo:
+            return
+        sizes = torch.stack([wp.to_torch(p.offsets)[-1] for _, _, _, p in todo]).tolist()
+        for (x, y, z, p), n in zip(todo, sizes):
+            p.n_pairs = int(n)
+            p.pairs = wp.empty(max(p.n_pairs, 1), dtype=wp.vec2i, device=dev)
+            wp.launch(_k_mm_plan_list, dim=z.nnz, device=dev, inputs=[
+                x.offsets, x.row_counts, x.columns, y.offsets, y.row_counts, y.columns, z.nrow, z.offsets,
+                z.row_counts, z.columns, 1, p.offsets, p.pairs])
+
+    def mm_plan_bytes(self) -> int:
+        """Device memory of the Galerkin products' plans (``_MMPlan``)."""
+        return sum(p.nbytes for lev in self.levels for p in getattr(lev, "mm_plans", ()) if p is not None)
+
+    def _mm_masked(self, x: BsrMatrix, y: BsrMatrix, z: BsrMatrix, plan: Optional["_MMPlan"] = None):
+        """``z = x y`` on ``z``'s pattern: ``bsr_mm(x, y, z, topology="masked")``
+        in one launch from the product's plan (``_k_mm_plan``, the same sums
+        bit for bit), without Warp's search of ``y`` per block of ``x`` and
+        without its host-side checks and dispatch (~0.1 ms a call; six a GMG
+        update on three levels).  Without a plan (Warp's tiled kernel or an
+        empty operand, ``_own_mm``), ``bsr_mm`` itself."""
+        if plan is None:
+            bsr_mm(x, y, z, topology="masked")
+            return
+        _launch(_k_mm_plan, dim=(z.nnz, 9), device=self.device, inputs=[
+            z.scalar_type(1.0), plan.offsets, plan.pairs, plan.flat(x.values), plan.flat(y.values),
+            plan.flat(z.values)])
 
     def _build_symbolic(self):
         """Patterns of ``A P`` (Warp compact product) and of the coarse matrix.
@@ -1485,6 +2282,7 @@ class GMGHierarchy:
         """
         scalar, vec, mat, tdt = _types(self._precision)
         dev = self.device
+        bsr_mm = _pattern_product  # for A P below: its pattern (each update's masked product gives the values)
         for i in range(len(self.levels) - 1):
             f, c = self.levels[i], self.levels[i + 1]
             extra = self._extra_keys(f)
@@ -1500,14 +2298,32 @@ class GMGHierarchy:
                 keys = torch.unique(torch.cat([c.base_keys, ck]))
                 c.galerkin_extra = int(keys.numel() - c.base_keys.numel())
                 rows, cols = keys // c.n, keys % c.n
-            c.A = bsr_from_torch(c.n, c.n, rows, cols, None, mat, dev)
-            rows, cols, _ = bsr_to_torch(c.A)
+            # Sorted and unique keys (checked in the read below) are the
+            # compact pattern itself: their rows' offsets and their columns,
+            # what bsr_set_from_triplets makes of them, without its sort and
+            # read-backs, and without reading the pattern back.
             key = rows * c.n + cols
-            diag = torch.nonzero(rows == cols).squeeze(1)
-            if diag.numel() != c.n:
+            ar = torch.arange(c.n, device=key.device)
+            offs = torch.searchsorted(rows, torch.arange(c.n + 1, device=rows.device))
+            # positions of the diagonal and transposed blocks, checked in the same read
+            dkey, tkey = ar * (c.n + 1), cols * c.n + rows
+            diag = torch.searchsorted(key, dkey).clamp(max=max(key.numel() - 1, 0))
+            tpos = torch.searchsorted(key, tkey).clamp(max=max(key.numel() - 1, 0))
+            has_diag, symmetric, ordered = torch.stack([
+                (key[diag] == dkey).all(), (key[tpos] == tkey).all(), (key[1:] > key[:-1]).all()]).tolist()
+            if ordered:
+                c.A = bsr_from_compact(c.n, c.n, offs, cols, None, mat, dev)
+            else:  # keys not sorted and unique (not coarse_pattern's): Warp sorts them
+                c.A = bsr_from_torch(c.n, c.n, rows, cols, None, mat, dev)
+                rows, cols, _ = bsr_to_torch(c.A)
+                key = rows * c.n + cols
+                dkey, tkey = ar * (c.n + 1), cols * c.n + rows
+                diag = torch.searchsorted(key, dkey).clamp(max=max(key.numel() - 1, 0))
+                tpos = torch.searchsorted(key, tkey).clamp(max=max(key.numel() - 1, 0))
+                has_diag, symmetric = torch.stack([(key[diag] == dkey).all(), (key[tpos] == tkey).all()]).tolist()
+            if not has_diag:
                 raise RuntimeError("coarse pattern lost diagonal blocks")
-            tpos = torch.searchsorted(key, cols * c.n + rows)
-            if not bool((key[tpos] == cols * c.n + rows).all()):
+            if not symmetric:
                 raise RuntimeError("coarse pattern is not structurally symmetric")
             c.diag_idx = wp.from_torch(diag.to(torch.int32).contiguous(), dtype=wp.int32)
             c.tpos = wp.from_torch(tpos.to(torch.int32).contiguous(), dtype=wp.int32)
@@ -1527,11 +2343,10 @@ class GMGHierarchy:
         if base.numel() == 0:
             return keys
         pos = torch.searchsorted(base, keys).clamp(max=base.numel() - 1)
-        ex = keys[base[pos] != keys]
         # Blocks of a node with no free component (hanging slaves, fixed
         # nodes) are zero in the projected matrix: only free pairs count.
-        live = lev.free.reshape(lev.n, -1).any(dim=1).to(ex.device)
-        ex = ex[live[ex // lev.n] & live[ex % lev.n]]
+        live = lev.free.reshape(lev.n, -1).any(dim=1).to(keys.device)
+        ex = keys[(base[pos] != keys) & live[rows] & live[cols]]
         # both orientations: a coarse pattern must be structurally symmetric
         return torch.unique(torch.cat([ex, (ex % lev.n) * lev.n + ex // lev.n])) if ex.numel() else ex
 
@@ -1564,8 +2379,10 @@ class GMGHierarchy:
             rho = rho_n
         lev.cheb = (scalar(1.0 / theta), coeffs)
 
-    def _invert_blocks(self, diag: wp.array, out: wp.array):
-        """Inverse 3×3 diagonal blocks for block Jacobi, computed in float64.
+    def _invert_blocks(self, diag, out: wp.array):
+        """Inverse 3×3 diagonal blocks for block Jacobi, computed in float64
+        in one Warp launch (``_k_invert_blocks``; ``diag`` the blocks, or the
+        BSR matrix whose diagonal blocks they are: ``_k_invert_diag_blocks``).
 
         Coarse nodes whose supports barely reach the fine mesh (cut cells
         with the 10⁻⁴ material floor) give diagonal blocks with condition
@@ -1574,18 +2391,44 @@ class GMGHierarchy:
         therefore shifted by ``jacobi_shift`` times its mean eigenvalue
         (default 10⁻⁶ in a float32 hierarchy, 10⁻¹² in float64) and inverted
         in float64.  A zero block (structurally empty row) gets a zero inverse.
+
+        No host read: the inversion's status is not checked here (a shifted
+        block of a positive semi-definite matrix is regular).  A singular
+        block would give non-finite inverses, which the next Lanczos estimate
+        or PCG iteration reports as a breakdown (``IndefinitePreconditioner``
+        after a light update, whose retry is a full update).
         """
         shift = self.opts.jacobi_shift
         if shift is None:
             shift = 1e-6 if self._precision == "f32" else 1e-12
-        d = wp.to_torch(diag).to(torch.float64)
-        tr = torch.diagonal(d, dim1=1, dim2=2).sum(dim=1) / 3.0
-        zero = tr == 0
-        eye = torch.eye(3, dtype=torch.float64, device=d.device)
-        d = d + (shift * tr + zero.to(torch.float64)).view(-1, 1, 1) * eye
-        inv = torch.linalg.inv(d)
-        inv[zero] = 0.0
-        wp.to_torch(out).copy_(inv.to(wp.to_torch(out).dtype))
+        if isinstance(diag, BsrMatrix):  # the matrix itself: its diagonal blocks read in the same launch
+            _launch(_k_invert_diag_blocks, dim=out.shape[0], device=self.device,
+                   inputs=[diag.offsets, diag.row_counts, diag.columns, diag.values, wp.float64(shift), out])
+            return
+        _launch(_k_invert_blocks, dim=out.shape[0], inputs=[diag, wp.float64(shift), out], device=self.device)
+
+    def _lanczos_launches(self, lev: _Level, r, z, p, q, sc):
+        """The recorded commands of ``_lanczos_lambda_max``'s loop on a GPU:
+        ``(mv, inner_pq, inner_rz, axpy, dinv, pdir)``, or None (then the
+        loop launches as usual).  ``mv``: Warp's ``bsr_mv(lev.A, p, q)``
+        kernel (``_bsr_mv_launch``); ``inner_*``: ``array_inner`` into a slot
+        of ``sc`` (``_inner_at``); ``axpy``, ``pdir``: ``_k_axpy_dev`` and
+        ``_k_pcg_dir_dev`` reading their scalars at indices of ``sc``
+        (``_k_axpy_dev_at``, ``_k_pcg_dir_dev_at``); ``dinv``: a callable,
+        z = q = D⁻¹ r (``_k_cheb_first``'s recorded launch)."""
+        dev = self.device
+        if not dev.is_cuda:
+            return None
+        mv = _bsr_mv_launch(lev.A, p, q)
+        ipq, irz = _inner_at(p, q), _inner_at(r, z)
+        if mv is None or ipq is None or irz is None:
+            return None
+        axpy = wp.launch(_k_axpy_dev_at, dim=lev.n, inputs=[r, q, sc, 0, 1], device=dev, record_cmd=True)
+        pdir = wp.launch(_k_pcg_dir_dev_at, dim=lev.n, inputs=[p, z, sc, 2, 0], device=dev, record_cmd=True)
+        one = _types(self._precision)[0](1.0)
+        dinv = wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev,
+                         record_cmd=True).launch
+        return mv, ipq, irz, axpy, dinv, pdir
 
     def _lanczos_lambda_max(self, lev: _Level, diag=None, steps: Optional[int] = None) -> float:
         """Largest eigenvalue of D⁻¹A by CG-Lanczos.
@@ -1596,6 +2439,14 @@ class GMGHierarchy:
         vector ``y`` (``r₀ = D y``, so the first Lanczos vector is ``y``) and
         run ``lanczos_warm_steps`` steps.
         ``steps`` given: a cold start with that many steps.
+
+        The scalars stay on the device: each reduction writes its slot of a
+        buffer, a step's α and β are formed in the kernels that use them
+        (``_k_axpy_dev``, ``_k_pcg_dir_dev``), and one read-back after the
+        last step runs the recurrence's tests on the host (a breakdown ends
+        it there; the steps launched after it are discarded, as are their
+        vectors).  The fixed random part of a warm start is kept per level
+        (it depends only on the seed, the level and its free mask).
 
         The Ritz value approaches λmax from below; the Chebyshev interval's
         factor ``cheb_hi_factor`` covers the usual shortfall.
@@ -1617,12 +2468,16 @@ class GMGHierarchy:
             # neighbourhood and returns the old, smaller λmax (the V-cycle
             # then loses definiteness).  The random part reaches every mode,
             # and a localised top mode is well separated, so a few steps find it.
-            g = torch.Generator(device="cpu").manual_seed(o.seed + 7919 + lev.level)
-            rnd = torch.randn(lev.n, 3, generator=g, dtype=torch.float64).to(self.torch_device)
-            if lev.free is not None:
-                rnd = rnd * lev.free.reshape(lev.n, 3).to(rnd)
+            ck = (o.seed, lev.level, lev.n, lev.free)
+            c = getattr(lev, "lanczos_rnd", None)
+            if c is None or c[0][:3] != ck[:3] or c[0][3] is not ck[3]:
+                g = torch.Generator(device="cpu").manual_seed(o.seed + 7919 + lev.level)
+                rnd = torch.randn(lev.n, 3, generator=g, dtype=torch.float64).to(self.torch_device)
+                if lev.free is not None:
+                    rnd = rnd * lev.free.reshape(lev.n, 3).to(rnd)
+                c = lev.lanczos_rnd = (ck, rnd / rnd.norm().clamp_min(1e-300))
             rt = lev.ritz.to(torch.float64)
-            mix = rt / rt.norm().clamp_min(1e-300) + rnd / rnd.norm().clamp_min(1e-300)
+            mix = rt / rt.norm().clamp_min(1e-300) + c[1]
             y = wp.from_torch(mix.to(tdt).contiguous(), dtype=vec)
             r = wp.empty_like(y)
             wp.launch(_k_blockmv, dim=lev.n, inputs=[r, diag, y], device=dev)
@@ -1634,37 +2489,75 @@ class GMGHierarchy:
         p = wp.zeros_like(r)
         q = wp.zeros_like(r)
         one = scalar(1.0)
+        # sc[0] = r₀·z₀; step k: sc[2k + 1] = p_k·q_k, sc[2k + 2] = r_{k+1}·z_{k+1}
+        sc = wp.zeros(2 * steps + 1, dtype=scalar, device=dev)
+        inner = wp.utils.array_inner
         wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev)
         wp.copy(p, z)
-        rz = float(wp.utils.array_inner(r, z))
-        alphas, betas = [], []
-        zs, rzs = [], []
-        for k in range(steps):
+        inner(r, z, out=sc[0:1])
+        zs = []
+        fast = self._lanczos_launches(lev, r, z, p, q, sc) if steps > 1 else None
+        if fast is not None:
+            # The same kernels with the same arguments as the loop below
+            # (the same scalars and vectors bit for bit), launched from
+            # recorded commands: each step costs a few µs of host time
+            # instead of ~0.3 ms (``bsr_mv``'s dispatch, the slices of sc,
+            # ``wp.launch``'s argument packing).  The z_k for the Ritz vector
+            # go into one buffer.
+            mv, ipq, irz, axpy, dinv, pdir = fast
+            if keep:
+                zt = wp.to_torch(z)
+                zbuf = torch.empty((steps,) + tuple(zt.shape), dtype=zt.dtype, device=zt.device)
+            for k in range(steps):
+                if keep:
+                    zbuf[k].copy_(zt)
+                    zs.append(zbuf[k])
+                mv.launch()
+                ipq(sc, 2 * k + 1)
+                axpy.set_param_at_index(3, 2 * k)
+                axpy.set_param_at_index(4, 2 * k + 1)
+                axpy.launch()
+                dinv()
+                irz(sc, 2 * k + 2)
+                if k + 1 < steps:
+                    pdir.set_param_at_index(3, 2 * k + 2)
+                    pdir.set_param_at_index(4, 2 * k)
+                    pdir.launch()
+        for k in range(steps if fast is None else 0):
             if keep:
                 zs.append(wp.to_torch(z).clone())
-                rzs.append(rz)
+            rz, pq, rz_n = sc[2 * k:2 * k + 1], sc[2 * k + 1:2 * k + 2], sc[2 * k + 2:2 * k + 3]
             bsr_mv(lev.A, p, q, alpha=1.0, beta=0.0)
-            pq = float(wp.utils.array_inner(p, q))
+            inner(p, q, out=pq)
+            wp.launch(_k_axpy_dev, dim=lev.n, inputs=[r, q, rz, pq], device=dev)
+            wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev)
+            inner(r, z, out=rz_n)
+            if k + 1 < steps:
+                wp.launch(_k_pcg_dir_dev, dim=lev.n, inputs=[p, z, rz_n, rz], device=dev)
+        s = [float(v) for v in sc.numpy()]
+        # the recurrence's tests on the read-back scalars
+        rz = s[0]
+        alphas, betas, rzs = [], [], []
+        for k in range(steps):
+            if keep:
+                rzs.append(rz)
+            pq = s[2 * k + 1]
             if not (pq > 0.0) or not (rz > 0.0):
                 if pq <= 0.0 and rz > 0.0:
                     raise RuntimeError(
                         f"GMG level {lev.level}: non-positive curvature in Lanczos (matrix not SPD)"
                     )
                 if keep:
-                    zs.pop()
                     rzs.pop()
                 break
             a = rz / pq
             alphas.append(a)
-            wp.launch(_k_axpy, dim=lev.n, inputs=[r, q, scalar(-a)], device=dev)
-            wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev)
-            rz_n = float(wp.utils.array_inner(r, z))
+            rz_n = s[2 * k + 2]
             bta = rz_n / rz
             betas.append(bta)
             rz = rz_n
             if rz <= 0.0:
                 break
-            wp.launch(_k_pcg_dir, dim=lev.n, inputs=[p, z, scalar(bta)], device=dev)
         m = len(alphas)
         if m == 0:
             raise RuntimeError(f"GMG level {lev.level}: Lanczos broke down at its first step "
@@ -1675,11 +2568,11 @@ class GMGHierarchy:
             if k + 1 < m:
                 T[k, k + 1] = T[k + 1, k] = math.sqrt(max(betas[k], 0.0)) / alphas[k]
         ev, evec = np.linalg.eigh(T)
-        if keep and m > 0:
+        if keep:
             # Lanczos vectors of D⁻¹A: v_k = (-1)^k z_k / sqrt(r_k·z_k)
             s_top = evec[:, -1]
             yt = torch.zeros(lev.n, 3, dtype=torch.float32, device=self.torch_device)
-            for k in range(min(m, len(zs))):
+            for k in range(min(m, len(rzs))):
                 c = ((-1.0) ** k) * s_top[k] / math.sqrt(rzs[k])
                 yt.add_(zs[k].reshape(lev.n, 3).to(torch.float32), alpha=float(c))
             nrm = float(yt.norm())
@@ -1687,19 +2580,106 @@ class GMGHierarchy:
         return float(ev.max())
 
     def _setup_coarse(self, lev: _Level):
+        """The coarsest level's Cholesky factor (``minv``) and, up to
+        ``COARSE_INVERSE_MAX`` unknowns, its inverse (``_coarse_inverse``): ``_coarse_start``
+        queues the factorization, ``_coarse_finish`` reads its status once and
+        keeps the results."""
+        self._coarse_finish(lev, self._coarse_start(lev))
+
+    def _coarse_start(self, lev: _Level):
+        """Queue the coarse factorization without reading anything back: the
+        dense matrix, its Cholesky factor and status and, if the explicit
+        inverse is wanted, the inverse and the bound of the condition number
+        that decides its use, all of the unshifted matrix (kept unless the
+        factorization failed; ``_coarse_finish``).
+
+        On a GPU it runs on a side stream (``_coarse_side``) after the work
+        queued so far: its kernels (milliseconds, latency-bound: cuSOLVER and
+        cuBLAS on some 800 unknowns keep few multiprocessors busy) overlap the
+        smoother set-up queued after it (the Lanczos estimates), whose
+        read-backs then wait for their own kernels only.  ``_coarse_finish``
+        reads its status on that stream; once read, all of it has run, and
+        everything launched later sees its results.  Every use of the side
+        stream starts after the main streams' work, so memory torch hands out
+        to it again is never still in use."""
+        side = None
+        if self.device.is_cuda:
+            side = self._coarse_side
+            if side is None:
+                side = self._coarse_side = torch.cuda.Stream(device=self.torch_device)
+            side.wait_stream(torch.cuda.current_stream(self.torch_device))
+            side.wait_stream(torch.cuda.ExternalStream(wp.get_stream(self.device).cuda_stream,
+                                                       device=self.torch_device))
+        with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
+            Ad = _bsr_dense(lev.A)
+            Ad = 0.5 * (Ad + Ad.T)
+            L, info = torch.linalg.cholesky_ex(Ad)
+            inv = None
+            if L.shape[0] <= self.COARSE_INVERSE_MAX and self._own_coarse_solve():
+                inv = self._coarse_inverse(Ad, L)
+        return Ad, L, info, inv, side
+
+    @staticmethod
+    def _coarse_inverse(Af: torch.Tensor, L: torch.Tensor):
+        """The inverse of ``Af = L Lᵀ`` as ``Af⁻¹ = L⁻ᵀ L⁻¹`` (``_coarse_solve``:
+        two triangular products), on the device: ``(C, bound, W, s)`` with ``C``
+        holding ``L⁻¹`` on and below the diagonal and ``L⁻ᵀ`` above it (one
+        matrix, coalesced rows for both products), ``bound`` an upper bound of
+        κ₁ of ``D Af D``, ``D = diag(Af)^-1/2``, and ``W = (D L)⁻¹``, ``s =
+        ‖D Af D‖₁`` for its exact value (``_coarse_cond_exact``).
+
+        ``L⁻¹`` is one triangular solve with n right-hand sides (cuBLAS trsm):
+        at B4's 800 unknowns (float64, A6000) 3.0 ms against 5.4 ms for
+        ``cholesky_inverse``, which is two such solves.  The two products of a
+        V-cycle read the same n² numbers as one with the full inverse.
+
+        κ₁ of D A D: the errors of the Cholesky factor, its inverse and the
+        products scale with D (van der Sluis), so they grow like this κ ε, not
+        like the unscaled one: contact and barrier terms spread the diagonal
+        over decades (sphere_roll: κ₁ 1e10 - 6e12, scaled 70 - 1.5e4).  Above
+        the limit (a nearly singular coarse matrix, e.g. a trimmed cut's
+        shifted one) the solve with the factor is kept.  The bound ``s ‖W‖₁
+        ‖W‖∞ ≥ s ‖Wᵀ W‖₁`` (``(D A D)⁻¹ = Wᵀ W``) needs no product; only above
+        the limit is the exact value formed (``_coarse_finish``), so the
+        choice is the exact κ₁'s."""
+        n = L.shape[0]
+        Li = torch.tril(torch.linalg.solve_triangular(
+            L, torch.eye(n, dtype=L.dtype, device=L.device), upper=False))
+        C = Li + torch.triu(Li.T, 1)
+        dg = torch.diagonal(Af).rsqrt()
+        s = torch.linalg.matrix_norm(dg[:, None] * Af * dg[None, :], ord=1)
+        W = Li / dg[None, :]
+        bound = s * torch.linalg.matrix_norm(W, ord=1) * torch.linalg.matrix_norm(W, ord=float("inf"))
+        return C, bound, W, s
+
+    @staticmethod
+    def _coarse_cond_exact(inv) -> float:
+        """κ₁ of ``D Af D`` from ``_coarse_inverse``'s ``W`` and ``s``: ``s ‖Wᵀ W‖₁``."""
+        _, _, W, s = inv
+        return float(s * torch.linalg.matrix_norm(W.T @ W, ord=1))
+
+    def _coarse_finish(self, lev: _Level, start):
+        """Read the coarse factorization's status (and condition number) in
+        one read-back; on failure factor shifted matrices (eagerly); keep the
+        factor and the inverse (``_coarse_start``)."""
         scalar, vec, mat, tdt = _types(self._precision)
-        Ad = _bsr_dense(lev.A)
-        Ad = 0.5 * (Ad + Ad.T)
+        Ad, L, info, inv, side = start
+        with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
+            if inv is None:
+                failed, cond = int(info) != 0, None
+            else:
+                v = torch.stack([info.to(torch.float64), inv[1].to(torch.float64)]).tolist()
+                failed, cond = v[0] != 0.0, v[1]
+                if not failed and not cond <= self.COARSE_INVERSE_COND_MAX:
+                    cond = self._coarse_cond_exact(inv)  # the bound is above the limit: decide by the exact κ₁
         # On trimmed cuts the coarse matrix can be singular (positive
         # semi-definite): coarse nodes outside the fine mesh whose basis
         # functions reach the fine mesh only through the same few fine nodes
         # give linearly dependent columns of P.  The coarse system R r is then
         # still consistent and P kills the null space, so a tiny relative
         # diagonal shift is harmless.  A negative eigenvalue still fails.
-        L, info = torch.linalg.cholesky_ex(Ad)
         lev.coarse_shift = 0.0
-        Af = Ad  # the matrix factored
-        if int(info) != 0:
+        if failed:
             dg = torch.diagonal(Ad).clone()
             if bool((dg <= 0).any()):
                 raise RuntimeError(f"GMG coarse matrix (level {lev.level}) has a non-positive diagonal")
@@ -1714,33 +2694,28 @@ class GMGHierarchy:
                     break
             else:
                 raise RuntimeError(f"GMG coarse matrix (level {lev.level}) is not positive semi-definite")
+            if inv is not None:
+                inv = self._coarse_inverse(Af, L)
+                cond = float(inv[1])
+                if not cond <= self.COARSE_INVERSE_COND_MAX:
+                    cond = self._coarse_cond_exact(inv)
         lev.minv = L
         lev.b_flat = wp.to_torch(_flat_view(lev.b, scalar))
         lev.x_flat = wp.to_torch(_flat_view(lev.x, scalar))
         lev.b_flat_wp = _flat_view(lev.b, scalar)
         lev.x_flat_wp = _flat_view(lev.x, scalar)
-        # The explicit inverse (``_coarse_solve``): formed once here, then one
-        # matrix-vector product per V-cycle instead of two triangular solves.
-        lev.coarse_inv = lev.coarse_inv_wp = None
+        # The inverse (``_coarse_solve``): formed once here, then two
+        # triangular products per V-cycle instead of two triangular solves.
+        # ``coarse_cond``: κ₁ of the scaled matrix, or an upper bound of it
+        # when that is under the limit (``_coarse_inverse``).
+        lev.coarse_inv = lev.coarse_inv_wp = lev.coarse_t64 = None
         lev.coarse_cond = None
-        if L.shape[0] <= self.COARSE_INVERSE_MAX and self._own_coarse_solve():
-            Mi = torch.cholesky_inverse(L)
-            Mi = 0.5 * (Mi + Mi.T)  # exactly symmetric: the V-cycle stays a symmetric operator
-            # κ₁ of D A D, D = diag(A)^-1/2 (exact, from the inverse at hand).
-            # The errors of the Cholesky factor, its inverse and the product
-            # scale with D (van der Sluis), so they grow like this κ ε, not
-            # like the unscaled one: contact and barrier terms spread the
-            # diagonal over decades (sphere_roll: κ₁ 1e10 - 6e12, scaled 70 -
-            # 1.5e4, the product within 2e-15 of the solve).  Above the limit
-            # (a nearly singular coarse matrix, e.g. a trimmed cut's shifted
-            # one) the solve with the factor is kept.
-            dg = torch.diagonal(Af).rsqrt()
-            cond = float(torch.linalg.matrix_norm(dg[:, None] * Af * dg[None, :], ord=1)
-                         * torch.linalg.matrix_norm(Mi / (dg[:, None] * dg[None, :]), ord=1))
+        if inv is not None:
             lev.coarse_cond = cond
             if math.isfinite(cond) and cond <= self.COARSE_INVERSE_COND_MAX:
-                lev.coarse_inv = Mi.contiguous()
+                lev.coarse_inv = inv[0].contiguous()
                 lev.coarse_inv_wp = wp.from_torch(lev.coarse_inv, dtype=wp.float64)
+                lev.coarse_t64 = wp.empty(lev.coarse_inv.shape[0], dtype=wp.float64, device=self.device)
         # float64 work vectors of the coarse solve.  cholesky_solve still
         # allocates (column-major copies of L and b), so the coarse solve stays
         # outside the V-cycle's CUDA graphs (``vcycle``).
@@ -1759,8 +2734,9 @@ class GMGHierarchy:
 
     COARSE_INVERSE_MAX = 1200
     """Coarse unknowns up to which ``_setup_coarse`` forms the coarse matrix's
-    explicit inverse and ``_coarse_solve`` multiplies by it (``_k_dense_mv_lanes``)
-    instead of solving with the Cholesky factor.  On the A6000 (float64) the
+    inverse and ``_coarse_solve`` multiplies by it (``_k_tri_mv_lanes``)
+    instead of solving with the Cholesky factor.  Measured with the explicit
+    inverse (``cholesky_inverse``; its factored form now costs less): on the A6000 (float64) the
     inverse costs 5 / 12 / 28 / 61 ms once per full update at 753 / 1200 /
     1500 / 2187 unknowns, and saves 272 / 431 / 515 / 758 µs per V-cycle
     (cholesky_solve 281 / 453 / 557 / 825 µs against the product's 9 / 22 /
@@ -1769,15 +2745,18 @@ class GMGHierarchy:
     updates), so the limit stops where 30 would no longer do."""
     COARSE_INVERSE_COND_MAX = 1e10
     """Largest 1-norm condition number of the Jacobi-scaled coarse matrix
-    (``diag(A)^-1/2 A diag(A)^-1/2``) for which the explicit inverse is used
+    (``diag(A)^-1/2 A diag(A)^-1/2``) for which the inverse is used
     (else the Cholesky solve)."""
 
     def _coarse_solve(self, lev: _Level):
         if getattr(lev, "coarse_inv_wp", None) is not None:
+            # x = L⁻ᵀ (L⁻¹ b), the intermediate in float64
             L = _lanes(_DENSE_LANES, self.device)
-            wp.launch(_k_dense_mv_lanes, dim=(lev.coarse_inv_wp.shape[0], L),
-                      inputs=[lev.coarse_inv_wp, lev.b_flat_wp, L], outputs=[lev.x_flat_wp],
-                      block_dim=L, device=self.device)
+            C = lev.coarse_inv_wp
+            _launch(_k_tri_mv_lanes, dim=(C.shape[0], L), inputs=[C, lev.b_flat_wp, L, 0],
+                   outputs=[lev.coarse_t64], block_dim=L, device=self.device)
+            _launch(_k_tri_mv_lanes, dim=(C.shape[0], L), inputs=[C, lev.coarse_t64, L, 1],
+                   outputs=[lev.x_flat_wp], block_dim=L, device=self.device)
             return
         with self._torch_stream():
             lev.b64.copy_(lev.b_flat.unsqueeze(1))
@@ -1794,27 +2773,42 @@ class GMGHierarchy:
         spread over a thread block of ``_MV_LANES``.  On the A6000 (float64,
         ``tools/perf_scenes.py gmg`` of MechFoundry-IPC: a 5,753-node level,
         24 blocks a row) it takes 48 µs against Warp's 77 µs, on a 251-node
-        coarse level 5 µs against 16 µs.  The transfers R and P keep Warp's
-        kernel: P has a few blocks a row and is faster there (6 against 25
-        µs).  Same products up to rounding (another summation order).
-        ``x`` and ``y`` must be distinct (else Warp's kernel)."""
+        coarse level 5 µs against 16 µs.  The restriction R too (``_down``;
+        sphere_roll's R: 2,468 / 781 / 270 rows, 5 - 8 blocks a row, 7.0 /
+        6.0 / 5.3 µs against Warp's 14.7 / 15.8 / 14.5 µs).  The prolongation
+        P keeps Warp's kernel: 2 - 3 blocks a row, its fine level faster there
+        (5.7 against 8.6 µs).  Same products up to rounding (another
+        summation order).
+        ``x`` and ``y`` must be distinct (else Warp's kernel).  From
+        ``_MV_ROWS_MIN`` block rows on (GPU) ``_MV_ROWS`` rows share a thread
+        block (``_k_bsr_mv_rows``, the same sums bit for bit).  On the A6000
+        (float64, MechFoundry-IPC's sphere_roll_adaptive_2lvl and sphere_float
+        levels): 6,457 rows 36 against 65 µs, 5,753 rows 31 against 53 µs,
+        2,427 rows 9.8 against 22 µs, 797 rows 7.4 against 9.9 µs; at 251 -
+        276 rows both take ~6 µs (one row per thread block slightly faster)."""
         if A.block_shape != (3, 3) or x.ptr == y.ptr:
-            bsr_mv(A, x, y, alpha=alpha, beta=beta)
+            _bsr_mv(A, x, y, alpha=alpha, beta=beta)
+            return
+        sc = A.scalar_type
+        if self.device.is_cuda and A.nrow >= _MV_ROWS_MIN:
+            R = int(_MV_ROWS)
+            _launch(_k_bsr_mv_rows, dim=((A.nrow + R - 1) // R, R * _MV_LANES),
+                   inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), A.nrow],
+                   outputs=[y], block_dim=R * _MV_LANES, device=self.device)
             return
         L = _lanes(_MV_LANES, self.device)
-        sc = A.scalar_type
-        wp.launch(_k_bsr_mv_lanes, dim=(A.nrow, L),
-                  inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), L],
-                  outputs=[y], block_dim=L, device=self.device)
+        _launch(_k_bsr_mv_lanes, dim=(A.nrow, L),
+               inputs=[A.offsets, A.row_counts, A.columns, A.values, x, sc(alpha), sc(beta), L],
+               outputs=[y], block_dim=L, device=self.device)
 
     def _smooth(self, lev: _Level, x, r, zero_init: bool, final_residual: bool):
         dev = self.device
         c0, coeffs = lev.cheb
         d = lev.d
-        wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, x, d, c0, 0 if zero_init else 1], device=dev)
+        _launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, x, d, c0, 0 if zero_init else 1], device=dev)
         for c1, c2 in coeffs:
             self._mv(lev.A, d, r, -1.0, 1.0)
-            wp.launch(_k_cheb_step, dim=lev.n, inputs=[r, lev.dinv, x, d, c1, c2], device=dev)
+            _launch(_k_cheb_step, dim=lev.n, inputs=[r, lev.dinv, x, d, c1, c2], device=dev)
         if final_residual:
             self._mv(lev.A, d, r, -1.0, 1.0)
 
@@ -1826,7 +2820,7 @@ class GMGHierarchy:
             lev, c = self.levels[i], self.levels[i + 1]
             wp.copy(lev.r, lev.b)
             self._smooth(lev, lev.x, lev.r, zero_init=True, final_residual=True)
-            bsr_mv(lev.R, lev.r, c.b, alpha=1.0, beta=0.0)
+            self._mv(lev.R, lev.r, c.b, 1.0, 0.0)
 
     def _up(self):
         """Second half: prolongation of each coarse correction and
@@ -1834,13 +2828,13 @@ class GMGHierarchy:
         dev = self.device
         for i in range(len(self.levels) - 2, -1, -1):
             lev, c = self.levels[i], self.levels[i + 1]
-            bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
-            wp.launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
+            _bsr_mv(lev.P, c.x, lev.d, alpha=1.0, beta=0.0)
+            _launch(_k_add_inplace, dim=lev.n, inputs=[lev.x, lev.d], device=dev)
             self._mv(lev.A, lev.d, lev.r, -1.0, 1.0)
             self._smooth(lev, lev.x, lev.r, zero_init=False, final_residual=False)
         lev0 = self.levels[0]
         if lev0.dinv is not None:
-            wp.launch(
+            _launch(
                 _k_fixed_out, dim=lev0.n,
                 inputs=[lev0.x, lev0.b, lev0.dinv, lev0.free_vec, lev0.fixed_vec], device=dev,
             )
@@ -1848,13 +2842,13 @@ class GMGHierarchy:
 
     def _own_coarse_solve(self) -> bool:
         """Whether ``_coarse_solve`` is this class's.  A subclass that replaces
-        it gets no explicit inverse from ``_setup_coarse`` and keeps the two
+        it gets no inverse from ``_setup_coarse`` and keeps the two
         captured halves of the V-cycle around its (eager) coarse solve."""
         return type(self)._coarse_solve is GMGHierarchy._coarse_solve
 
     def _coarse_in_graph(self) -> bool:
         """Whether the coarse solve is a Warp launch that a CUDA graph can hold
-        (the explicit inverse)."""
+        (the inverse)."""
         return getattr(self.levels[-1], "coarse_inv_wp", None) is not None and self._own_coarse_solve()
 
     def _vcycle_body(self):
@@ -1876,14 +2870,14 @@ class GMGHierarchy:
         if r.dtype == lev0.b.dtype:
             wp.copy(lev0.b, r)
         else:
-            wp.utils.array_cast(in_array=r, out_array=lev0.b)
+            _array_cast(r, lev0.b)
 
     def _vcycle_out(self, z: wp.array):
         lev0 = self.levels[0]
         if z.dtype == lev0.x.dtype:
             wp.copy(z, lev0.x)
         else:
-            wp.utils.array_cast(in_array=lev0.x, out_array=z)
+            _array_cast(lev0.x, z)
 
     def _vcycle_launch(self):
         """The V-cycle on level 0's ``b`` and ``x``: its CUDA graph(s), else op by op."""
@@ -1894,7 +2888,7 @@ class GMGHierarchy:
                 # meshes their launch cost dominates, so it is captured once
                 # per update_values (the Chebyshev coefficients are baked in)
                 # and replayed.  Any capture failure falls back to launching.
-                # With the coarse level's explicit inverse (a Warp launch,
+                # With the coarse level's inverse (Warp launches,
                 # ``_coarse_in_graph``) the whole cycle is one graph;
                 # otherwise its two halves are captured.
                 #
@@ -1947,9 +2941,9 @@ class GMGHierarchy:
         def matvec(x, y, z, alpha, beta):
             self.vcycle(x, tmp)
             if float(beta) == 0.0:
-                wp.launch(_k_scale, dim=lev0.n, inputs=[z, tmp, sc(alpha)], device=self.device)
+                _launch(_k_scale, dim=lev0.n, inputs=[z, tmp, sc(alpha)], device=self.device)
             else:
-                wp.launch(_k_lincomb, dim=lev0.n, inputs=[z, tmp, y, sc(alpha), sc(beta)], device=self.device)
+                _launch(_k_lincomb, dim=lev0.n, inputs=[z, tmp, y, sc(alpha), sc(beta)], device=self.device)
 
         return LinearOperator(shape=(3 * lev0.n, 3 * lev0.n), dtype=dtype, device=self.device, matvec=matvec)
 
@@ -1998,32 +2992,59 @@ class GMGHierarchy:
 # ---------------------------------------------------------------------------
 
 
-def _pcg_work(n, vec, dev):
-    """PCG's direction vectors and device scalars, zeroed: ``(z, p, q, rz, rz_old, pq, rr, st)``."""
+def _pcg_work(n, vec, dev, rz: bool = False):
+    """PCG's direction vectors and device scalars, zeroed: ``(z, p, q, rz, rz_old, pq, rr, st)``;
+    with ``rz`` (the "rz" stopping test) ``st`` has a fourth entry (the test passed) and
+    ``rzt = (tol, tol b·M⁻¹b, b·M⁻¹b or ≤ 0 for the first r·z, rz_cap² b·b or inf,
+    passed)`` follows."""
     sc = _scalar_of(vec)
     z = wp.zeros(n, dtype=vec, device=dev)
-    return (z, wp.zeros_like(z), wp.zeros_like(z), wp.zeros(1, dtype=sc, device=dev),
+    work = (z, wp.zeros_like(z), wp.zeros_like(z), wp.zeros(1, dtype=sc, device=dev),
             wp.zeros(1, dtype=sc, device=dev), wp.zeros(1, dtype=sc, device=dev),
-            wp.zeros(1, dtype=sc, device=dev), wp.zeros(3, dtype=wp.float64, device=dev))
+            wp.zeros(1, dtype=sc, device=dev), wp.zeros(4 if rz else 3, dtype=wp.float64, device=dev))
+    return work + (wp.zeros(5, dtype=sc, device=dev),) if rz else work
+
+
+def _set_rz_test(work, r, tol: float, ref: Optional[float], rr_cap: float):
+    """The "rz" test's ``rzt = (tol, ·, ref, rr_cap, 0)`` for the next solve
+    (``_k_rz_target``, ``_k_rz_decide``) and r·r of its initial residual."""
+    work[8].assign(np.array([tol, 0.0, -1.0 if ref is None else ref, rr_cap, 0.0],
+                            dtype=wp.dtype_to_numpy(work[8].dtype)))
+    wp.utils.array_inner(r, r, out=work[6])
 
 
 def _pcg_rest(hierarchy, K, x, r, work, first: bool):
     """A PCG iteration's launches after the V-cycle (``z = M⁻¹ r``): direction,
-    ``K p``, update; r·z, p·Kp and r·r gathered into ``st``."""
-    z, p, q, rz_d, rz_old, pq_d, rr_d, st = work
+    ``K p``, update; r·z, p·Kp and r·r gathered into ``st``.  With the "rz"
+    test's work (``_pcg_work(rz=True)``) the first iteration sets its
+    threshold, the update is skipped once the test passes (r·z, and r·r of
+    the residual before the update, ``rr_d``, under ``rz_cap``), and ``st``
+    also receives whether it passed."""
+    z, p, q, rz_d, rz_old, pq_d, rr_d, st = work[:8]
+    rzt = work[8] if len(work) > 8 else None
     dev = hierarchy.device
     n = K.nrow
     wp.utils.array_inner(r, z, out=rz_d)
+    if rzt is not None:
+        if first:
+            _launch(_k_rz_target, dim=1, inputs=[rz_d, rzt], device=dev)
+        _launch(_k_rz_decide, dim=1, inputs=[rz_d, rr_d, rzt], device=dev)
     if first:
         wp.copy(p, z)
     else:
-        wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
+        _launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
     hierarchy._mv(K, p, q, 1.0, 0.0)
     wp.utils.array_inner(p, q, out=pq_d)
-    wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
+    if rzt is None:
+        _launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
+    else:
+        _launch(_k_pcg_update_dev_rz, dim=n, inputs=[x, r, p, q, rz_d, pq_d, rzt], device=dev)
     wp.utils.array_inner(r, r, out=rr_d)
     wp.copy(rz_old, rz_d)
-    wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
+    if rzt is None:
+        _launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
+    else:
+        _launch(_k_gather4, dim=1, inputs=[rz_d, pq_d, rr_d, rzt, st], device=dev)
 
 
 def _pcg_iteration(hierarchy, K, x, r, work, first: bool):
@@ -2055,6 +3076,36 @@ def _pcg_loop(step, st, target, maxiter, rnorm, bnorm, history):
     return it, rnorm
 
 
+def _pcg_loop_rz(step, st, maxiter, rnorm, bnorm, history, ref=None):
+    """``_pcg_loop`` with the "rz" test (``GMGOptions.stop``): ``st`` holds
+    (r·z, p·Kp, r·r, the test passed).  The step that passes the test made no
+    update (``_k_pcg_update_dev_rz``) and is not counted.  ``ref``: b·M⁻¹b of
+    a warm-started solve (the reference is the smaller of it and the first
+    r·z).  Returns ``(iterations, ‖r‖, converged, last r·z / reference)``."""
+    it = 0
+    conv = rnorm == 0.0
+    rz_rel = 0.0 if conv else float("nan")
+    rz0 = None
+    while not conv and it < maxiter:
+        step(it == 0)
+        rz_v, pq_v, rr_v, passed = (float(v) for v in st.numpy())
+        if it == 0:
+            if not rz_v > 0.0:  # r ≠ 0 here: r·z = 0 (it passes |r·z| ≤ tol·0) is a breakdown too
+                _pcg_raise(rz_v, pq_v)
+            rz0 = rz_v if ref is None else min(rz_v, ref)  # as _k_rz_target
+        rz_rel = rz_v / rz0
+        if passed != 0.0:  # libuipc's |r·z| (a converged r·z can round below 0); ‖r‖ under rz_cap
+            conv = True
+            break
+        _pcg_raise(rz_v, pq_v)
+        rnorm = math.sqrt(max(rr_v, 0.0))
+        it += 1
+        conv = rnorm == 0.0  # an exact solve: r = 0, z = 0, nothing left to test
+        if history is not None:
+            history.append(rnorm / bnorm)
+    return it, rnorm, conv, rz_rel
+
+
 class _PCGGraph:
     """A PCG iteration's launches between two V-cycles as one CUDA graph, two
     of them (first iteration, later ones): the V-cycle's output copied out,
@@ -2077,10 +3128,14 @@ class _PCGGraph:
     hierarchy while those arrays and the vector type stay the same; captured
     at the second solve with the same arrays, so a ``K`` rebuilt for every
     solve never pays a capture.
+
+    With ``rz`` (``GMGOptions.stop="rz"``) the graphs hold that test's
+    launches (``_pcg_work(rz=True)``); a hierarchy keeps one graph, for the
+    test of its last solve.
     """
 
     @classmethod
-    def get(cls, hierarchy, K, vec):
+    def get(cls, hierarchy, K, vec, rz: bool = False):
         dev = hierarchy.device
         if not (hierarchy.opts.cuda_graph and dev.is_cuda) or dev.is_capturing:
             return None
@@ -2088,6 +3143,8 @@ class _PCGGraph:
             return None
         lev0 = hierarchy.levels[0]
         key = (K.offsets.ptr, K.columns.ptr, K.values.ptr, K.nrow, K.ncol, vec, lev0.b.ptr, lev0.x.ptr)
+        if rz:
+            key = key + ("rz",)
         g = getattr(hierarchy, "_pcg_graph", None)
         if g is not None and g.key == key:
             return g
@@ -2113,22 +3170,29 @@ class _PCGGraph:
         self.key, self.K, self.b0, self.x0 = key, K, lev0.b, lev0.x
         self.x = wp.zeros(K.nrow, dtype=vec, device=dev)
         self.r = wp.zeros_like(self.x)
-        self.work = _pcg_work(K.nrow, vec, dev)
-        self.st = self.work[-1]
+        rz = key[-1] == "rz"
+        self.work = _pcg_work(K.nrow, vec, dev, rz=rz)
+        self.st = self.work[7]
         graphs = []
         for first in (True, False):
             with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
                 if first:
-                    for a in self.work[1:]:  # fresh zeros, as the op-by-op loop's (z: the V-cycle's output)
-                        a.zero_()
+                    # fresh zeros, as the op-by-op loop's (z: the V-cycle's output); with the "rz"
+                    # test not rr (work[6]): _set_rz_test writes the initial r·r there before the
+                    # replays, and _k_rz_decide reads it at the first iteration
+                    for i, a in enumerate(self.work[1:8], start=1):
+                        if not (rz and i == 6):
+                            a.zero_()
                 hierarchy._vcycle_out(self.work[0])
                 _pcg_rest(hierarchy, K, self.x, self.r, self.work, first)
                 hierarchy._vcycle_in(self.r)
             graphs.append(cap.graph)
         self.g_first, self.g_next = graphs
 
-    def solve(self, hierarchy, x, r, target, maxiter, rnorm, bnorm, history):
-        """``_pcg_loop`` from ``x``, ``r`` (``x`` updated in place)."""
+    def solve(self, hierarchy, x, r, target, maxiter, rnorm, bnorm, history, ref=None, rr_cap=math.inf):
+        """``_pcg_loop`` from ``x``, ``r`` (``x`` updated in place); with the
+        "rz" test ``_pcg_loop_rz``, ``target`` its ``tol``, ``ref`` its b·M⁻¹b
+        and ``rr_cap`` its bound on r·r."""
         if not hierarchy._values_ready:
             raise RuntimeError("call update_values first")
         wp.copy(self.x, x)
@@ -2139,7 +3203,11 @@ class _PCGGraph:
             hierarchy._vcycle_launch()
             wp.capture_launch(self.g_first if first else self.g_next)
 
-        out = _pcg_loop(step, self.st, target, maxiter, rnorm, bnorm, history)
+        if len(self.work) > 8:
+            _set_rz_test(self.work, self.r, target, ref, rr_cap)
+            out = _pcg_loop_rz(step, self.st, maxiter, rnorm, bnorm, history, ref)
+        else:
+            out = _pcg_loop(step, self.st, target, maxiter, rnorm, bnorm, history)
         wp.copy(x, self.x)
         return out
 
@@ -2155,20 +3223,34 @@ def solve_gmg(
     history: Optional[list] = None,
     relative_to_initial: bool = False,
     info: Optional[dict] = None,
+    stop: Optional[str] = None,
+    rz_cap: Optional[float] = None,
 ):
     """PCG (or flexible CG) on ``K x = b`` preconditioned by one V-cycle.
 
     The hierarchy must already hold ``K``'s values (``update_values``).
     Iterates in ``K``'s precision.  Stops when ``‖r‖ ≤ tol ‖b‖`` (recursive
     residual), or ``‖r‖ ≤ tol ‖b − K x₀‖`` with ``relative_to_initial`` (AMGX's
-    ``RELATIVE_INI``).  Returns ``(x, iterations, true_relative_residual)``,
-    the last relative to ``‖b‖``.  ``info`` (a dict) receives ``converged``,
-    ``recursive_rel`` and ``target_rel``.
+    ``RELATIVE_INI``).  With ``stop="rz"`` (default ``opts.stop``) it stops
+    when ``rᵀz ≤ tol r₀ᵀz₀`` instead (``GMGOptions.stop``; from a given
+    ``x0`` at most tol bᵀM⁻¹b, the zero start's; ``relative_to_initial``
+    does not apply), and with ``rz_cap`` (default ``opts.rz_cap``) also at
+    ``‖r‖ ≤ rz_cap ‖b‖``.  Returns ``(x, iterations,
+    true_relative_residual)``, the last relative to ``‖b‖``.  ``info`` (a
+    dict) receives ``converged``, ``recursive_rel`` and ``target_rel``
+    (``tol`` relative to r₀ᵀz₀ with ``"rz"``), and with ``"rz"`` also
+    ``stop``, ``rz_rel`` (the last tested rᵀz / the reference) and ``rz_cap``.
     """
     opts = hierarchy.opts
     tol = opts.tol if tol is None else tol
     maxiter = opts.maxiter if maxiter is None else maxiter
     krylov = krylov or opts.krylov
+    stop = stop or getattr(opts, "stop", "residual")
+    if stop not in ("residual", "rz"):
+        raise ValueError(f"stop must be 'residual' or 'rz', got {stop!r}")
+    if stop == "rz":
+        rz_cap = getattr(opts, "rz_cap", None) if rz_cap is None else rz_cap
+        return _solve_gmg_rz(K, b, hierarchy, tol, maxiter, x0, krylov, history, info, rz_cap)
     dev = hierarchy.device
     n = K.nrow
     vec = b.dtype
@@ -2176,7 +3258,7 @@ def solve_gmg(
     x = wp.zeros(n, dtype=vec, device=dev) if x0 is None else wp.clone(x0)
     r = wp.clone(b)
     if x0 is not None:
-        bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
+        _bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
     if krylov != "cg":
         z = wp.zeros_like(r)
         p = wp.zeros_like(r)
@@ -2208,7 +3290,7 @@ def solve_gmg(
     while krylov != "cg" and rnorm > target and it < maxiter:
         hierarchy.vcycle(r, z)
         if krylov == "fcg" and rz is not None:
-            wp.launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
+            _launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
             rz_new = float(wp.utils.array_inner(r, z))
             beta = float(wp.utils.array_inner(z, q)) / rz
         else:
@@ -2219,7 +3301,7 @@ def solve_gmg(
         if rz is None:
             wp.copy(p, z)
         else:
-            wp.launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
+            _launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
         rz = rz_new
         hierarchy._mv(K, p, q, 1.0, 0.0)
         pq = float(wp.utils.array_inner(p, q))
@@ -2228,16 +3310,106 @@ def solve_gmg(
         alpha = (float(wp.utils.array_inner(p, r)) if krylov == "fcg" else rz) / pq
         if r_old is not None:
             wp.copy(r_old, r)
-        wp.launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
+        _launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
         rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
         it += 1
         if history is not None:
             history.append(rnorm / bnorm)
     rt = wp.clone(b)
-    bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
+    _bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
     true_res = math.sqrt(float(wp.utils.array_inner(rt, rt))) / bnorm
     if info is not None:
         info.update(converged=bool(rnorm <= target), recursive_rel=rnorm / bnorm, target_rel=target / bnorm)
+    return x, it, true_res
+
+
+def _solve_gmg_rz(K, b, hierarchy, tol, maxiter, x0, krylov, history, info, rz_cap=None):
+    """:func:`solve_gmg` with ``stop="rz"``: ``rᵀz ≤ tol r₀ᵀz₀`` (and ``‖r‖ ≤
+    rz_cap ‖b‖``), tested after the V-cycle of each new residual
+    (``GMGOptions.stop``)."""
+    dev = hierarchy.device
+    n = K.nrow
+    vec = b.dtype
+    sc = _scalar_of(vec)
+    x = wp.zeros(n, dtype=vec, device=dev) if x0 is None else wp.clone(x0)
+    r = wp.clone(b)
+    if x0 is not None:
+        _bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
+    bnorm = math.sqrt(float(wp.utils.array_inner(b, b)))
+    if bnorm == 0.0:
+        if info is not None:
+            info.update(converged=True, recursive_rel=0.0, target_rel=tol, stop="rz", rz_rel=0.0, rz_cap=rz_cap)
+        return x, 0, 0.0
+    rr_cap = math.inf if rz_cap is None else (rz_cap * bnorm) ** 2
+    rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
+    if history is not None:
+        history.append(rnorm / bnorm)
+    ref = None
+    if x0 is not None:
+        # The reference is at most the zero start's r₀ᵀz₀ = bᵀM⁻¹b (libuipc
+        # starts from x = 0): relative to a warm residual far from the solution
+        # alone the test passes early (a stiff sphere: after 3 iterations at
+        # ‖b − Kx‖ = 6.4 ‖b‖).  A good warm start keeps its own, smaller
+        # reference (bᵀM⁻¹b alone: sphere_roll +25 % Newton iterations).  One
+        # more V-cycle per warm-started solve.
+        zb = wp.zeros_like(b)
+        hierarchy.vcycle(b, zb)
+        ref = float(wp.utils.array_inner(b, zb))
+        if not ref > 0.0:
+            raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (b·M⁻¹b = {ref:.3e})")
+    if krylov == "cg":
+        g = _PCGGraph.get(hierarchy, K, vec, rz=True)
+        if g is not None:
+            it, rnorm, conv, rz_rel = g.solve(hierarchy, x, r, tol, maxiter, rnorm, bnorm, history, ref, rr_cap)
+        else:
+            work = _pcg_work(n, vec, dev, rz=True)
+            _set_rz_test(work, r, tol, ref, rr_cap)
+            it, rnorm, conv, rz_rel = _pcg_loop_rz(
+                lambda first: _pcg_iteration(hierarchy, K, x, r, work, first), work[7],
+                maxiter, rnorm, bnorm, history, ref)
+    else:  # flexible CG, the scalars on the host
+        z, p, q, r_old = (wp.zeros_like(r) for _ in range(4))
+        it, rz, rz0 = 0, None, None
+        conv = rnorm == 0.0
+        rz_rel = 0.0 if conv else float("nan")
+        while not conv and it < maxiter:
+            hierarchy.vcycle(r, z)
+            rz_new = float(wp.utils.array_inner(r, z))
+            if rz is None:
+                if not rz_new > 0.0:
+                    raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
+                rz0 = rz_new if ref is None else min(rz_new, ref)
+            rz_rel = rz_new / rz0
+            if abs(rz_new) <= tol * rz0 and rnorm * rnorm <= rr_cap:
+                conv = True
+                break
+            if not rz_new > 0.0:
+                raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
+            if rz is None:
+                wp.copy(p, z)
+            else:
+                _launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
+                beta = float(wp.utils.array_inner(z, q)) / rz
+                _launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
+            rz = rz_new
+            hierarchy._mv(K, p, q, 1.0, 0.0)
+            pq = float(wp.utils.array_inner(p, q))
+            if pq <= 0.0:
+                raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq:.3e})")
+            alpha = float(wp.utils.array_inner(p, r)) / pq
+            wp.copy(r_old, r)
+            _launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
+            rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
+            it += 1
+            conv = rnorm == 0.0
+            if history is not None:
+                history.append(rnorm / bnorm)
+    rt = wp.clone(b)
+    _bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
+    true_res = math.sqrt(float(wp.utils.array_inner(rt, rt))) / bnorm
+    if info is not None:
+        info.update(converged=bool(conv), recursive_rel=rnorm / bnorm, target_rel=tol, stop="rz", rz_rel=rz_rel,
+                    rz_cap=rz_cap)
     return x, it, true_res
 
 
@@ -2346,10 +3518,23 @@ def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None, ra
     a full one with cold λmax estimates of that many steps.  A failure
     disables GMG for this mesh and the solves use the fallback backend; with
     ``raise_errors`` it is raised instead and the mesh keeps GMG (no float64
-    retry), for a caller that counts it as the failure of one solve.
+    retry), for a caller that counts it as the failure of one solve.  With
+    ``lanczos_steps`` (and not ``raise_errors``: the retry after a failed
+    solve of the caller's) an explicitly requested float32 hierarchy is
+    rebuilt in float64 (module docstring, "Precision").
     """
     if cache is None or cache.get("disabled"):
         return False
+    if lanczos_steps is not None and not raise_errors and _f32_requested(cache, built=True):
+        # A cold λmax re-estimate asked for from outside is the retry after a
+        # failed solve with this hierarchy in the caller's own Krylov loop
+        # (a V-cycle used through ``GMGHierarchy.vcycle``): an explicitly
+        # requested float32 hierarchy is rebuilt in float64 for it, as
+        # ``solve`` does after its own failed solve.
+        _log(cache, "[GMG] refresh after a failed solve with the float32 hierarchy; rebuilding it in float64")
+        cache["f32_fallbacks"] = cache.get("f32_fallbacks", 0) + 1
+        cache["hierarchy"].opts.precision = "f64"
+        cache["options"]["precision"] = "f64"
     try:
         h = cache["hierarchy"] or _build(cache, K)
         t0 = time.perf_counter()
@@ -2375,13 +3560,16 @@ def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None, ra
             cache["force_full"] = True
             raise
         h = cache.get("hierarchy")
-        if h is not None and h._precision == "f32" and h.opts.precision is None:
+        if h is not None and h._precision == "f32" and h.opts.precision in (None, "f32"):
             # A float32 Galerkin product can lose positive (semi-)definiteness
             # on nearly singular systems (weak supports: the jackhammer's
             # rigid-mode stiffness ratio is about 1e-4).  Retry once with a
-            # float64 hierarchy before giving up on GMG for this mesh.
+            # float64 hierarchy before giving up on GMG for this mesh, also
+            # when float32 was asked for explicitly (``precision="f32"``).
             _log(cache, f"[GMG] float32 hierarchy failed ({type(e).__name__}: {e}); "
                         "retrying in float64")
+            if h.opts.precision == "f32":
+                cache["f32_fallbacks"] = cache.get("f32_fallbacks", 0) + 1
             h.opts.precision = "f64"
             cache["options"]["precision"] = "f64"
             return update(cache, K, lanczos_steps=lanczos_steps)
@@ -2410,15 +3598,49 @@ def _outer_matrix(cache, K, scalar):
     return Ko
 
 
+def _f32_requested(cache, built: bool = False) -> bool:
+    """Was a float32 hierarchy asked for (``precision="f32"``, not a float32
+    ``K`` followed) and not yet given up?  ``built``: and it exists."""
+    if cache is None or (cache.get("options") or {}).get("precision") != "f32":
+        return False
+    h = cache.get("hierarchy")
+    if h is None:
+        return not built
+    if h.opts.precision != "f32":
+        return False
+    return h._precision == "f32" or (h._precision is None and not built)
+
+
 def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
     """GMG-preconditioned Krylov solve of ``K x = b``.
 
     Returns ``du`` (vector array in the outer precision) or ``None`` when GMG
     is unavailable or failed; the caller then uses the fallback backend.  GPU
-    errors (:func:`is_gpu_error`) are raised.
+    errors (:func:`is_gpu_error`) are raised.  With an explicitly requested
+    float32 hierarchy a failed solve is redone once on a float64 rebuild of
+    it first (module docstring, "Precision").
     """
     if cache is None or cache.get("disabled"):
         return None
+    if not _f32_requested(cache):
+        return _solve(K, b, cache, use_mixed_precision, x0, debug_log)
+    x = _solve(K, b, cache, use_mixed_precision, x0, debug_log, then="a float64 hierarchy")
+    if x is not None or cache.get("disabled") or not _f32_requested(cache, built=True):
+        return x
+    h = cache["hierarchy"]
+    _log(cache, "[GMG] solve with the float32 hierarchy failed; rebuilding it in float64 and solving again")
+    cache["f32_fallbacks"] = cache.get("f32_fallbacks", 0) + 1
+    h.opts.precision = "f64"
+    cache["options"]["precision"] = "f64"
+    if not update(cache, K, full=True):
+        return None
+    return _solve(K, b, cache, use_mixed_precision, x0, debug_log)
+
+
+def _solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None, then=None):
+    """:func:`solve` with the mesh's hierarchy as it is; ``then`` names what a
+    failure is retried with (the logs), default the fallback backend."""
+    then = then or f"'{cache['fallback']}'"
     h = cache.get("hierarchy")
     if h is None or not h._values_ready:
         if not update(cache, K):
@@ -2431,15 +3653,17 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
         bb = b
         if b.dtype != vec:
             bb = wp.empty(len(b), dtype=vec, device=b.device)
-            wp.utils.array_cast(in_array=b, out_array=bb)
+            _array_cast(b, bb)
         xx = None
         if x0 is not None:
             xx = x0
             if x0.dtype != vec:
                 xx = wp.empty(len(x0), dtype=vec, device=x0.device)
-                wp.utils.array_cast(in_array=x0, out_array=xx)
+                _array_cast(x0, xx)
         tol = cache["tol"]
-        if tol is None:
+        if tol is None and h.opts.stop == "rz":
+            tol = 1e-4  # rᵀz ≤ 1e-4 r₀ᵀz₀, libuipc's (GMGOptions.stop)
+        elif tol is None:
             tol = 1e-6 if outer == wp.float64 else 5e-6
         t0 = time.perf_counter()
         escalated = False
@@ -2490,7 +3714,7 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
     except Exception as e:  # noqa: BLE001
         if is_gpu_error(e):
             raise
-        _log(cache, f"[GMG] solve failed ({type(e).__name__}: {e}); using '{cache['fallback']}'")
+        _log(cache, f"[GMG] solve failed ({type(e).__name__}: {e}); using {then}")
         cache["last"] = {"failed": str(e)}
         cache["history"].append(dict(cache["last"]))
         cache["force_full"] = True
@@ -2506,6 +3730,6 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                   f"iters={its}, res={info.get('recursive_rel', float('nan')):.3e}")
     if not info.get("converged", False):
         _log(cache, f"[GMG] not converged in {its} iterations (rel {info.get('recursive_rel'):.2e}); "
-                    f"using '{cache['fallback']}'")
+                    f"using {then}")
         return None
     return x

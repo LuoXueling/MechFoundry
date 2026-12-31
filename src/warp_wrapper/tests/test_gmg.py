@@ -335,6 +335,155 @@ def test_f32_hierarchy_under_f64_krylov(cuts):
     assert res < 2e-8 and its <= 25, (its, res)
 
 
+def _rz_rel(h, K, b, x, rz0):
+    """r·M⁻¹r / rz0 of the true residual r = b − K x (one V-cycle)."""
+    r = wp.clone(b)
+    bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
+    z = wp.zeros_like(r)
+    h.vcycle(r, z)
+    return float(wp.utils.array_inner(r, z)) / rz0
+
+
+@pytest.mark.parametrize("prec,krylov", [("f64", "cg"), ("f64", "fcg"), ("f32", "cg")])
+def test_pcg_rz_stop(cuts, prec, krylov):
+    """``stop="rz"`` (libuipc's test, rᵀz ≤ tol r₀ᵀz₀): the iterate it returns
+    passes the test and the one before does not; CG's iterates are the
+    residual test's bit for bit (the same updates, only the test differs);
+    ``GMGOptions(stop="rz")`` gives the same as the argument."""
+    s = box_system(cuts["corner_d6"], device=DEV, precision=prec, fixed_face="x1")
+    h = _hierarchy(s)
+    K, b = s["K"], s["b"]
+    tol = 1e-4
+    z0 = wp.zeros_like(b)
+    h.vcycle(b, z0)
+    rz0 = float(wp.utils.array_inner(b, z0))
+    info = {}
+    x, its, res = solve_gmg(K, b, h, tol=tol, maxiter=100, krylov=krylov, stop="rz", info=info)
+    assert info["converged"] and info["stop"] == "rz" and info["rz_rel"] <= tol, info
+    assert 2 <= its <= 15, its
+    slack = 1e-3 if prec == "f64" else 1e-1  # recursive vs true residual
+    assert _rz_rel(h, K, b, x, rz0) <= tol * (1 + slack)
+    info1 = {}
+    x1, its1, _ = solve_gmg(K, b, h, tol=tol, maxiter=its - 1, krylov=krylov, stop="rz", info=info1)
+    assert its1 == its - 1 and not info1["converged"] and info1["rz_rel"] > tol, info1
+    assert _rz_rel(h, K, b, x1, rz0) > tol * (1 - slack)
+    # iterates: the residual test's after the same number of iterations
+    xr, itsr, _ = solve_gmg(K, b, h, tol=1e-30, maxiter=its, krylov=krylov)
+    assert itsr == its
+    if krylov == "cg":
+        assert torch.equal(wp.to_torch(x), wp.to_torch(xr))
+    else:
+        assert torch.allclose(wp.to_torch(x), wp.to_torch(xr), rtol=1e-12, atol=1e-14)
+    h2 = _hierarchy(s, stop="rz", krylov=krylov)
+    x2, its2, _ = solve_gmg(K, b, h2, tol=tol, maxiter=100)
+    assert its2 == its and torch.equal(wp.to_torch(x2), wp.to_torch(x))
+    with pytest.raises(ValueError):
+        GMGOptions(stop="energy")
+
+
+@pytest.mark.parametrize("krylov", ["cg", "fcg"])
+def test_pcg_rz_stop_warm_start_far_from_solution(cuts, krylov):
+    """A warm start far from the solution (x₀ = −10 x*, ‖b − K x₀‖ = 11 ‖b‖):
+    the "rz" test's reference is at most the zero start's r₀ᵀz₀ = bᵀM⁻¹b, as
+    libuipc (which starts from 0), so the result is as accurate as the zero
+    start's.  Relative to the warm residual's r₀ᵀz₀ (121× bᵀM⁻¹b) the test
+    would pass at an iterate ~100× less accurate.  A warm start near the
+    solution keeps its own, smaller reference (more accurate than the zero
+    start's result)."""
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s)
+    K, b = s["K"], s["b"]
+    tol = 1e-4
+    z0 = wp.zeros_like(b)
+    h.vcycle(b, z0)
+    rzb = float(wp.utils.array_inner(b, z0))
+    xs, _, _ = solve_gmg(K, b, h, tol=1e-12, maxiter=200, krylov=krylov)
+    x0 = wp.from_torch(-10.0 * wp.to_torch(xs), dtype=b.dtype)
+    info = {}
+    x, its, res = solve_gmg(K, b, h, tol=tol, maxiter=100, krylov=krylov, stop="rz", x0=x0, info=info)
+    assert info["converged"] and info["rz_rel"] <= tol, info
+    assert _rz_rel(h, K, b, x, rzb) <= tol * (1 + 1e-3)
+    _, its_zero, res_zero = solve_gmg(K, b, h, tol=tol, maxiter=100, krylov=krylov, stop="rz")
+    assert its >= its_zero and res <= 2 * res_zero, (its, its_zero, res, res_zero)
+    # the warm residual's reference would accept ~121× more r·z
+    rz_warm0 = _rz_rel(h, K, b, x0, 1.0)
+    assert rz_warm0 > 100 * rzb
+    x_near = wp.from_torch(0.999 * wp.to_torch(xs), dtype=b.dtype)
+    rz_near0 = _rz_rel(h, K, b, x_near, 1.0)
+    assert rz_near0 < 1e-3 * rzb
+    info = {}
+    xn, its_near, res_near = solve_gmg(K, b, h, tol=tol, maxiter=100, krylov=krylov, stop="rz", x0=x_near, info=info)
+    assert info["converged"] and _rz_rel(h, K, b, xn, rz_near0) <= tol * (1 + 1e-2)
+    assert res_near < 0.1 * res_zero, (its_near, its_zero, res_near, res_zero)
+
+
+@pytest.mark.parametrize("krylov", ["cg", "fcg"])
+def test_pcg_rz_cap(cuts, krylov):
+    """``rz_cap``: the "rz" test also asks ‖r‖ ≤ rz_cap ‖b‖.  A nearly
+    incompressible box (ν = 0.499) under gravity: rᵀz alone passes at
+    ‖r‖ > ‖b‖; with the cap CG goes on (the same iterates, CG's bit for bit)
+    until ‖r‖ ≤ 0.5 ‖b‖; a cap already met changes nothing;
+    ``GMGOptions(rz_cap=...)`` is the default of the argument."""
+    s = box_system(cuts["uniform_d4"], nu=0.499, device=DEV, fixed_face="x1", rhs="gravity")
+    h = _hierarchy(s)
+    K, b = s["K"], s["b"]
+    info0, info1 = {}, {}
+    x0, its0, res0 = solve_gmg(K, b, h, tol=1e-4, maxiter=100, krylov=krylov, stop="rz", info=info0)
+    assert info0["converged"] and res0 > 1.0 and info0["rz_cap"] is None, (its0, res0)
+    x1, its1, res1 = solve_gmg(K, b, h, tol=1e-4, maxiter=100, krylov=krylov, stop="rz", rz_cap=0.5, info=info1)
+    assert info1["converged"] and info1["recursive_rel"] <= 0.5 and its1 > its0, (its0, its1, info1)
+    assert res1 <= 0.5 * (1 + 1e-6) and info1["rz_rel"] <= 1e-4 and info1["rz_cap"] == 0.5
+    xr, itsr, _ = solve_gmg(K, b, h, tol=1e-30, maxiter=its1, krylov=krylov)
+    assert itsr == its1
+    if krylov == "cg":
+        assert torch.equal(wp.to_torch(x1), wp.to_torch(xr))
+    _, its2, _ = solve_gmg(K, b, h, tol=1e-4, maxiter=its1 - 1, krylov=krylov, stop="rz", rz_cap=0.5, info=info1)
+    assert its2 == its1 - 1 and not info1["converged"]
+    x3, its3, _ = solve_gmg(K, b, h, tol=1e-4, maxiter=100, krylov=krylov, stop="rz", rz_cap=10.0)
+    assert its3 == its0 and torch.equal(wp.to_torch(x3), wp.to_torch(x0))
+    h2 = _hierarchy(s, stop="rz", rz_cap=0.5, krylov=krylov)
+    x4, its4, _ = solve_gmg(K, b, h2, tol=1e-4, maxiter=100)
+    assert its4 == its1 and torch.equal(wp.to_torch(x4), wp.to_torch(x1))
+    with pytest.raises(ValueError):
+        GMGOptions(rz_cap=0.0)
+
+
+def test_glue_solve_rz_stop(cuts):
+    """The glue (``gmg.solve``) with ``gmg_options={"stop": "rz"}``: tol
+    defaults to 1e-4 on rᵀz, the history records the test; a stale light
+    update that does not converge within maxiter is refreshed and retried as
+    under the residual test."""
+    import core.gmg as gm
+
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s, stop="rz")
+
+    def cache_of(h, maxiter=200):
+        return dict(field_ref=lambda: None, hierarchy=h, options={"stop": "rz"}, tol=None, maxiter=maxiter,
+                    fallback="amgx", refresh_every=8, disabled=None, update_count=1, K_outer=None,
+                    timings={}, last={}, history=[])
+
+    cache = cache_of(h)
+    x = gm.solve(s["K"], s["b"], cache)
+    last = cache["last"]
+    assert x is not None and last["converged"] and last["stop"] == "rz", last
+    assert last["target_rel"] == 1e-4 and last["rz_rel"] <= 1e-4
+    _, its_res, _ = solve_gmg(s["K"], s["b"], h, tol=1e-6, maxiter=200, relative_to_initial=True, stop="residual")
+    assert last["iterations"] < its_res, (last["iterations"], its_res)
+    # light-update retry: a light update whose solve does not converge
+    full_its = last["iterations"]
+    cache = cache_of(h, maxiter=max(full_its - 1, 1))
+    cache["last_light"] = True
+    calls = []
+    upd = gm.update
+    try:
+        gm.update = lambda c, K, **kw: calls.append(kw) or upd(c, K, **kw)
+        assert gm.solve(s["K"], s["b"], cache) is None  # still short of maxiter after the refresh
+    finally:
+        gm.update = upd
+    assert cache["light_retries"] == 1 and calls == [dict(full=True)], (cache.get("light_retries"), calls)
+
+
 def test_warp_cg_with_preconditioner(cuts):
     from warp.optim.linear import aslinearoperator, cg
 
@@ -574,6 +723,162 @@ def test_lanczos_warm_start(cuts):
     assert res < 2e-8 and abs(its_warm - its_cold) <= 1
 
 
+
+def _lanczos_host_loop(h, lev, diag=None, steps=None):
+    """GMG's CG-Lanczos as it was before its scalars moved to the device: two
+    host reads a step, α and β formed on the host (the reference of
+    ``test_lanczos_device_scalars_match_the_host_loop``)."""
+    import math
+
+    import numpy as np
+
+    import core.gmg as gm
+
+    scalar, vec, mat, tdt = gm._types(h._precision)
+    o, dev = h.opts, h.device
+    warm = steps is None and o.lanczos_warm_steps > 0 and lev.ritz is not None and diag is not None
+    if steps is None:
+        steps = o.lanczos_warm_steps if warm else o.lanczos_steps
+    steps = max(1, min(steps, 3 * lev.n))
+    keep = o.lanczos_warm_steps > 0 and diag is not None
+    if warm:
+        g = torch.Generator(device="cpu").manual_seed(o.seed + 7919 + lev.level)
+        rnd = torch.randn(lev.n, 3, generator=g, dtype=torch.float64).to(h.torch_device)
+        rnd = rnd * lev.free.reshape(lev.n, 3).to(rnd)
+        rt = lev.ritz.to(torch.float64)
+        mix = rt / rt.norm().clamp_min(1e-300) + rnd / rnd.norm().clamp_min(1e-300)
+        y = wp.from_torch(mix.to(tdt).contiguous(), dtype=vec)
+        r = wp.empty_like(y)
+        wp.launch(gm._k_blockmv, dim=lev.n, inputs=[r, diag, y], device=dev)
+    else:
+        g = torch.Generator(device="cpu").manual_seed(o.seed + lev.level)
+        r0 = torch.randn(lev.n, 3, generator=g, dtype=torch.float64).to(h.torch_device)
+        r = wp.from_torch(r0.to(tdt).contiguous(), dtype=vec)
+    z, p, q = wp.zeros_like(r), wp.zeros_like(r), wp.zeros_like(r)
+    one = scalar(1.0)
+    wp.launch(gm._k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev)
+    wp.copy(p, z)
+    rz = float(wp.utils.array_inner(r, z))
+    alphas, betas, zs, rzs = [], [], [], []
+    for k in range(steps):
+        if keep:
+            zs.append(wp.to_torch(z).clone())
+            rzs.append(rz)
+        bsr_mv(lev.A, p, q, alpha=1.0, beta=0.0)
+        pq = float(wp.utils.array_inner(p, q))
+        if not (pq > 0.0) or not (rz > 0.0):
+            if keep:
+                zs.pop()
+                rzs.pop()
+            break
+        a = rz / pq
+        alphas.append(a)
+        wp.launch(gm._k_axpy, dim=lev.n, inputs=[r, q, scalar(-a)], device=dev)
+        wp.launch(gm._k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev)
+        rz_n = float(wp.utils.array_inner(r, z))
+        bta = rz_n / rz
+        betas.append(bta)
+        rz = rz_n
+        if rz <= 0.0:
+            break
+        wp.launch(gm._k_pcg_dir, dim=lev.n, inputs=[p, z, scalar(bta)], device=dev)
+    m = len(alphas)
+    T = np.zeros((m, m))
+    for k in range(m):
+        T[k, k] = 1.0 / alphas[k] + (betas[k - 1] / alphas[k - 1] if k > 0 else 0.0)
+        if k + 1 < m:
+            T[k, k + 1] = T[k + 1, k] = math.sqrt(max(betas[k], 0.0)) / alphas[k]
+    ev, evec = np.linalg.eigh(T)
+    ritz = None
+    if keep:
+        yt = torch.zeros(lev.n, 3, dtype=torch.float32, device=h.torch_device)
+        for k in range(min(m, len(zs))):
+            yt.add_(zs[k].reshape(lev.n, 3).to(torch.float32), alpha=float((-1.0) ** k * evec[k, -1] / math.sqrt(rzs[k])))
+        nrm = float(yt.norm())
+        ritz = yt / nrm
+    return float(ev.max()), ritz
+
+
+def _check_lanczos_device_scalars(cut, dev, prec):
+    from warp.sparse import bsr_get_diag
+
+    s = box_system(cut, device=dev, fixed_face="x1")
+    h = GMGHierarchy(GMGOptions(coarse_max_dofs=200, precision=prec), device=dev)
+    h.setup_topology(s["cut"], s["free"])
+    h.update_values(s["K"])
+    for lev in h.levels[:-1]:
+        diag = bsr_get_diag(lev.A)
+        for steps in (None, 10, 2):
+            ritz0 = lev.ritz.clone()
+            lam = h._lanczos_lambda_max(lev, diag, steps=steps)
+            ritz = lev.ritz
+            lev.ritz = ritz0
+            lam_ref, ritz_ref = _lanczos_host_loop(h, lev, diag, steps=steps)
+            assert lam == lam_ref, (prec, lev.level, steps, lam, lam_ref)
+            assert torch.equal(ritz, ritz_ref), (prec, lev.level, steps)
+            lev.ritz = ritz
+    lev = h.levels[0]
+    wp.to_torch(lev.A.values).neg_()
+    with pytest.raises(RuntimeError, match="non-positive curvature"):
+        h._lanczos_lambda_max(lev, None, steps=5)
+
+
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_lanczos_device_scalars_match_the_host_loop(cuts, prec):
+    """The Lanczos estimate keeps its scalars on the device (one read-back per
+    estimate): the same λmax and Ritz vector, bit for bit, as the loop that
+    read r·z and p·Kp back every step, cold and warm, float64 and float32
+    (the float32 quotients formed on the device equal the host's float64
+    quotients rounded to float32).  A matrix that is not SPD still raises."""
+    _check_lanczos_device_scalars(cuts["corner_d6"], DEV, prec)
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_lanczos_device_scalars_match_the_host_loop_gpu(prec):
+    dev = "cuda:0"
+    _check_lanczos_device_scalars(box_cut(depth=6, base_level=2, toward="corner", width=2.0, device=dev), dev, prec)
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_lanczos_recorded_launches_match_the_plain_loop_gpu(prec):
+    """On a GPU the Lanczos loop replays recorded launches (Warp's bsr_mv
+    kernel, the native inner products into slots of the scalar buffer, the
+    indexed axpy and direction kernels): the same λmax and Ritz vector, bit
+    for bit, as the loop of wp.launch / bsr_mv / array_inner calls."""
+    from warp.sparse import bsr_get_diag
+
+    dev = "cuda:0"
+    cut = box_cut(depth=6, base_level=2, toward="corner", width=2.0, device=dev)
+    s = box_system(cut, device=dev, fixed_face="x1")
+    h = GMGHierarchy(GMGOptions(coarse_max_dofs=200, precision=prec), device=dev)
+    h.setup_topology(s["cut"], s["free"])
+    h.update_values(s["K"])
+    used = []
+    orig = GMGHierarchy._lanczos_launches
+
+    def spy(self, *a):
+        r = orig(self, *a)
+        used.append(r is not None)
+        return r
+
+    for lev in h.levels[:-1]:
+        diag = bsr_get_diag(lev.A)
+        for steps in (None, 10, 3):
+            ritz0 = lev.ritz.clone()
+            h._lanczos_launches = lambda *a: None
+            lam_ref = h._lanczos_lambda_max(lev, diag, steps=steps)
+            ritz_ref = lev.ritz
+            del h._lanczos_launches
+            lev.ritz = ritz0
+            h._lanczos_launches = spy.__get__(h)
+            lam = h._lanczos_lambda_max(lev, diag, steps=steps)
+            del h._lanczos_launches
+            assert lam == lam_ref, (prec, lev.level, steps, lam, lam_ref)
+            assert torch.equal(lev.ritz, ritz_ref), (prec, lev.level, steps)
+    assert used and all(used)
+
+
 def _with_contact_block(s, elem, k=1e3):
     """K + k (w wᵀ ⊗ n nᵀ) on the corners of one element: a contact vertex
     inside it pressed along n (Eᵀ H E of a vertex-plane pair), the top mode
@@ -716,6 +1021,145 @@ def test_failed_lambda_reestimate_fails_one_solve_only(cuts):
     assert any(evidence.search(m) for m in log), log
 
 
+def _glue_cache(h, options, log=None, **kw):
+    class _Field:
+        def log(self, msg):
+            if log is not None:
+                log.append(msg)
+
+    field = _Field()
+    c = dict(field_ref=lambda: field, hierarchy=h, options=dict(options), tol=1e-8, maxiter=200,
+             fallback="amgx", refresh_every=8, disabled=None, update_count=1, K_outer=None,
+             timings={}, last={}, history=[])
+    c.update(kw)
+    return c
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_f32_build_failure_retries_f64(cuts, explicit):
+    """A float32 hierarchy whose update fails is rebuilt in float64, also
+    when float32 was asked for explicitly (``precision="f32"`` under a float64
+    K); before, only a hierarchy following a float32 K was, and an explicit
+    request disabled GMG on the mesh (the solves went to AMGX)."""
+    import core.gmg as gm
+
+    s = box_system(cuts["corner_d6"], device=DEV, precision="f64" if explicit else "f32", fixed_face="x1")
+    opts = {"precision": "f32"} if explicit else {}
+    h = _hierarchy(s, **opts)
+    assert h._precision == "f32"
+    upd = h.update_values
+
+    def failing_in_f32(K, light=False, lanczos_steps=None):
+        if h._precision == "f32" and (h.opts.precision or "f32") == "f32":
+            raise RuntimeError("GMG coarse matrix (level 2) is not positive semi-definite")
+        return upd(K, light=light, lanczos_steps=lanczos_steps)
+
+    h.update_values = failing_in_f32
+    log = []
+    cache = _glue_cache(h, opts, log)
+    assert gm.update(cache, s["K"])
+    assert not cache["disabled"] and h._precision == "f64" and cache["options"]["precision"] == "f64"
+    assert cache.get("f32_fallbacks", 0) == (1 if explicit else 0)
+    assert any("retrying in float64" in m for m in log), log
+    x = gm.solve(s["K"], s["b"], cache)
+    assert x is not None and cache["last"]["converged"]
+
+
+def _break_f32_smoother(h):
+    """Every float32 update of ``h`` leaves Chebyshev intervals at half of
+    λmax (an indefinite V-cycle on an SPD K, as a short Lanczos run falling far
+    short would), the λmax re-estimate included; float64 updates are left
+    alone."""
+    upd = h.update_values
+
+    def update_values(K, light=False, lanczos_steps=None):
+        upd(K, light=light, lanczos_steps=lanczos_steps)
+        if h._precision == "f32":
+            h._lanczos_lambda_max = lambda lev, diag=None, steps=None: 0.5 * lev.lam
+            for lev in h.levels[:-1]:
+                h._setup_smoother(lev)
+            del h._lanczos_lambda_max
+            h._graph = None
+        return h
+
+    h.update_values = update_values
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_f32_solve_failure_rebuilds_f64(cuts, explicit):
+    """A solve that fails with an explicitly requested float32 hierarchy (here
+    an indefinite V-cycle that the λmax re-estimate does not cure) has the
+    hierarchy rebuilt in float64 and solved again, instead of the fallback
+    backend; the mesh stays float64.  A float32 hierarchy that only follows a
+    float32 K keeps the old behaviour (the solve returns None)."""
+    import core.gmg as gm
+
+    s = box_system(cuts["corner_d6"], device=DEV, precision="f64" if explicit else "f32", fixed_face="x1")
+    opts = {"precision": "f32"} if explicit else {}
+    h = _hierarchy(s, **opts)
+    _break_f32_smoother(h)
+    h.update_values(s["K"])
+    with pytest.raises(gm.IndefinitePreconditioner):
+        solve_gmg(s["K"], s["b"], h, tol=1e-8)
+    log = []
+    cache = _glue_cache(h, opts, log, tol=1e-8 if explicit else 5e-6)
+    x = gm.solve(s["K"], s["b"], cache)
+    if not explicit:
+        assert x is None and h._precision == "f32" and not cache.get("f32_fallbacks")
+        assert any("using 'amgx'" in m for m in log), log
+        return
+    assert x is not None and cache["last"]["converged"] and cache["last"]["true_rel"] < 2e-8, cache["last"]
+    assert h._precision == "f64" and cache["options"]["precision"] == "f64" and cache["f32_fallbacks"] == 1
+    assert any("rebuilding it in float64" in m for m in log), log
+    assert not any("using 'amgx'" in m for m in log), log
+    # the next solves stay on the float64 hierarchy
+    x2 = gm.solve(s["K"], s["b"], cache)
+    assert x2 is not None and h._precision == "f64" and cache["f32_fallbacks"] == 1
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_f32_refresh_after_external_failure_rebuilds_f64(cuts, explicit):
+    """A refresh with cold λmax estimates asked for from outside
+    (``update(lanczos_steps=)``, the retry of a caller's own Krylov loop around
+    ``vcycle`` after a failure) rebuilds an explicitly requested float32
+    hierarchy in float64; the solve's own λmax re-estimate (``raise_errors``)
+    and a hierarchy following a float32 K keep their precision."""
+    import core.gmg as gm
+
+    s = box_system(cuts["corner_d6"], device=DEV, precision="f64" if explicit else "f32", fixed_face="x1")
+    opts = {"precision": "f32"} if explicit else {}
+    h = _hierarchy(s, **opts)
+    log = []
+    cache = _glue_cache(h, opts, log)
+    assert gm.update(cache, s["K"], full=True, lanczos_steps=40, raise_errors=True)
+    assert h._precision == "f32" and not cache.get("f32_fallbacks")
+    assert gm.update(cache, s["K"], full=True)
+    assert h._precision == "f32"
+    assert gm.update(cache, s["K"], full=True, lanczos_steps=40)
+    if not explicit:
+        assert h._precision == "f32" and not cache.get("f32_fallbacks")
+        return
+    assert h._precision == "f64" and cache["options"]["precision"] == "f64" and cache["f32_fallbacks"] == 1
+    assert any("refresh after a failed solve" in m for m in log), log
+    z = wp.zeros_like(s["b"])
+    h.vcycle(s["b"], z)
+    assert float(wp.utils.array_inner(s["b"], z)) > 0
+
+
+def test_f32_requested_solve_converging_is_unchanged(cuts):
+    """With ``precision="f32"`` and no failure, ``gmg.solve`` returns what the
+    float32 hierarchy gives (no float64 rebuild)."""
+    import core.gmg as gm
+
+    s = box_system(cuts["corner_d6"], device=DEV, precision="f64", fixed_face="x1")
+    h = _hierarchy(s, precision="f32")
+    cache = _glue_cache(h, {"precision": "f32"})
+    x = gm.solve(s["K"], s["b"], cache)
+    x_ref, its, _ = solve_gmg(s["K"], s["b"], h, tol=1e-8, relative_to_initial=True)
+    assert x is not None and h._precision == "f32" and not cache.get("f32_fallbacks")
+    assert cache["last"]["iterations"] == its and torch.equal(wp.to_torch(x), wp.to_torch(x_ref))
+
+
 @pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
 @pytest.mark.parametrize("prec", ["f64", "f32"])
 def test_coarse_inverse_matches_factor_gpu(cuts, prec):
@@ -814,3 +1258,637 @@ def test_pcg_iteration_graph_is_bit_identical_gpu(cuts, prec):
     assert not h._coarse_in_graph() and len(h._graph) == 2
     assert h._timings["pcg_graph_captures"] == 1
     assert torch.equal(got[0], ref[0]) and got[1:5] == ref[1:5]
+
+
+def test_pcg_loop_rz_zero_first_rz_is_a_breakdown():
+    """A first r·z of exactly 0 with r ≠ 0 passes |r·z| ≤ tol·0 on the device,
+    but is a preconditioner breakdown (``IndefinitePreconditioner``, as the
+    residual test raises), not a converged solve or a division by zero."""
+    import core.gmg as gm
+
+    st = wp.array([0.0, 1.0, 1.0, 1.0], dtype=wp.float64, device="cpu")  # r·z, p·Kp, r·r, passed
+    with pytest.raises(gm.IndefinitePreconditioner):
+        gm._pcg_loop_rz(lambda first: None, st, 10, 1.0, 1.0, None)
+    st = wp.array([-1e-3, 1.0, 1.0, 0.0], dtype=wp.float64, device="cpu")
+    with pytest.raises(gm.IndefinitePreconditioner):
+        gm._pcg_loop_rz(lambda first: None, st, 10, 1.0, 1.0, None)
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_pcg_rz_graph_is_bit_identical_gpu(cuts, prec):
+    """``stop="rz"`` on the PCG graph gives the op-by-op loop's iterates bit for
+    bit (also from x0 and when stopped by maxiter); switching the test on one
+    hierarchy recaptures, and the residual test's results are unchanged by a
+    solve with the other test in between."""
+    import core.gmg as gm
+
+    dev = "cuda:0"
+    cut = box_cut(depth=6, base_level=2, toward="edge", width=2.0, device=dev)
+    s = box_system(cut, device=dev, precision=prec, fixed_face="x1")
+    h = GMGHierarchy(GMGOptions(), device=dev)
+    h.setup_topology(cut, s["free"])
+    h.update_values(s["K"])
+    tdt = torch.float64 if prec == "f64" else torch.float32
+    x0 = wp.from_torch((0.01 * torch.ones(h.levels[0].n, 3, dtype=tdt, device=dev)
+                        * s["free"].to(dev).to(tdt)).contiguous(), dtype=s["b"].dtype)
+
+    def run(graph, stop, **kw):
+        h._pcg_graph_off = not graph
+        hist, info = [], {}
+        kw.setdefault("tol", 1e-4 if stop == "rz" else (1e-8 if prec == "f64" else 1e-5))
+        x, its, res = solve_gmg(s["K"], s["b"], h, maxiter=kw.pop("maxiter", 100), history=hist, info=info,
+                                stop=stop, **kw)
+        return wp.to_torch(x).clone(), its, res, hist, info
+
+    res_ref = run(False, "residual")
+    run(True, "rz")  # first solve with this K and test: op by op
+    assert h._pcg_graph is None
+    for kw in ({}, dict(x0=x0), dict(rz_cap=1e-3), dict(x0=x0, rz_cap=1e-3), dict(tol=2.0, rz_cap=1e-3),
+               dict(tol=1e-30, maxiter=3)):
+        ref = run(False, "rz", **dict(kw))
+        for _ in range(2):
+            got = run(True, "rz", **dict(kw))
+            assert isinstance(h._pcg_graph, gm._PCGGraph) and h._pcg_graph.key[-1] == "rz"
+            assert torch.equal(got[0], ref[0])
+            assert got[1:5] == ref[1:5]
+        if not kw:
+            assert ref[4]["converged"] and ref[4]["rz_rel"] <= 1e-4 and ref[1] >= 2
+            its_rz = ref[1]
+        if kw == dict(rz_cap=1e-3):  # the cap bites: more iterations, ‖r‖ under it
+            assert ref[4]["converged"] and ref[4]["recursive_rel"] <= 1e-3 and ref[1] > its_rz, (ref[1], its_rz)
+        if kw == dict(tol=2.0, rz_cap=1e-3):  # r·z passes at once, the cap on the initial r·r does not
+            assert ref[4]["converged"] and ref[4]["recursive_rel"] <= 1e-3 and ref[1] >= 1, ref[1]
+    assert ref[1] == 3 and not ref[4]["converged"]
+    caps = h._timings["pcg_graph_captures"]
+    got = run(True, "residual")  # back to the residual test: another capture, the same results
+    got = run(True, "residual")
+    assert h._timings["pcg_graph_captures"] == caps + 1 and h._pcg_graph.key[-1] != "rz"
+    assert torch.equal(got[0], res_ref[0]) and got[1:5] == res_ref[1:5]
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_bsr_mv_rows_equals_one_row_kernel_gpu(prec):
+    """``_k_bsr_mv_rows`` (several block rows per thread block, ``GMGHierarchy._mv``
+    on large levels) gives the products of ``_k_bsr_mv_lanes`` (one row per
+    thread block of ``_MV_LANES``) bit for bit: rows of 0 to 40 blocks, a row
+    count not a multiple of ``_MV_ROWS``, with and without ``row_counts``, and
+    ``alpha``, ``beta`` (0 included) as GMG uses them."""
+    import core.gmg as gm
+
+    dev = "cuda:0"
+    scalar, vec, mat, tdt = gm._types(prec)
+    g = torch.Generator(device="cpu").manual_seed(3)
+    n = 2 * gm._MV_ROWS_MIN + 5
+    counts = torch.randint(0, 41, (n,), generator=g)
+    counts[:7] = torch.tensor([0, 1, 7, 8, 9, 16, 40])
+    rows = torch.repeat_interleave(torch.arange(n), counts)
+    cols = torch.randint(0, n, (rows.numel(),), generator=g)
+    vals = torch.randn(rows.numel(), 3, 3, generator=g, dtype=torch.float64)
+    A = gm.bsr_from_torch(n, n, rows.to(dev), cols.to(dev), vals.to(tdt).to(dev), mat, dev)
+    x = wp.from_torch(torch.randn(n, 3, generator=g, dtype=torch.float64).to(tdt).to(dev).contiguous(), dtype=vec)
+    y0 = torch.randn(n, 3, generator=g, dtype=torch.float64).to(tdt).to(dev)
+    L, R = gm._MV_LANES, int(gm._MV_ROWS)
+    for use_rc in (False, True):  # row_counts: the full rows again, through the other branch
+        for alpha, beta in ((1.0, 0.0), (-1.0, 1.0), (0.7, -0.3)):
+            outs = []
+            for kern in ("lanes", "rows"):
+                y = wp.from_torch(y0.clone().contiguous(), dtype=vec)
+                rcs = None
+                if use_rc:
+                    rcs = wp.from_torch((wp.to_torch(A.offsets)[1:] - wp.to_torch(A.offsets)[:-1]).contiguous())
+                if kern == "lanes":
+                    wp.launch(gm._k_bsr_mv_lanes, dim=(n, L), inputs=[A.offsets, rcs, A.columns, A.values, x,
+                              scalar(alpha), scalar(beta), L], outputs=[y], block_dim=L, device=dev)
+                else:
+                    wp.launch(gm._k_bsr_mv_rows, dim=((n + R - 1) // R, R * L), inputs=[A.offsets, rcs, A.columns,
+                              A.values, x, scalar(alpha), scalar(beta), n], outputs=[y], block_dim=R * L, device=dev)
+                outs.append(wp.to_torch(y).clone())
+            assert torch.equal(outs[0], outs[1]), (prec, use_rc, alpha, beta)
+    # through GMGHierarchy._mv (the dispatch by row count)
+    h = GMGHierarchy(GMGOptions(), device=dev)
+    y = wp.from_torch(y0.clone().contiguous(), dtype=vec)
+    h._mv(A, x, y, -1.0, 1.0)
+    yl = wp.from_torch(y0.clone().contiguous(), dtype=vec)
+    wp.launch(gm._k_bsr_mv_lanes, dim=(n, L), inputs=[A.offsets, A.row_counts, A.columns, A.values, x,
+              scalar(-1.0), scalar(1.0), L], outputs=[yl], block_dim=L, device=dev)
+    assert torch.equal(wp.to_torch(y), wp.to_torch(yl))
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_bsr_mv_through_launch_cache_equals_bsr_mv_gpu(prec):
+    """``_bsr_mv`` (Warp's ``bsr_mv`` launch, ``_bsr_mv_spec``, through
+    ``launch_cache``) gives ``bsr_mv``'s products bit for bit: short rows (Warp's
+    one-row kernel) and long rows (its tiled kernel), square and rectangular
+    matrices, ``alpha``/``beta`` as GMG uses them, repeated calls on the same
+    and on other vectors (replays), and aliased vectors (``bsr_mv`` itself)."""
+    import core.gmg as gm
+
+    dev = "cuda:0"
+    scalar, vec, mat, tdt = gm._types(prec)
+    g = torch.Generator(device="cpu").manual_seed(5)
+    for n, m, per_row in ((300, 300, 4), (60, 25, 3), (40, 400, 120)):
+        rows = torch.arange(n).repeat_interleave(per_row)
+        cols = torch.randint(0, m, (rows.numel(),), generator=g)
+        vals = torch.randn(rows.numel(), 3, 3, generator=g, dtype=torch.float64).to(tdt)
+        A = gm.bsr_from_torch(n, m, rows.to(dev), cols.to(dev), vals.to(dev), mat, dev)
+        tiled = A.nnz * A.block_size > 2 * 64 * A.shape[0]
+        assert tiled == (per_row == 120)
+        xs = [wp.from_torch(torch.randn(m, 3, generator=g, dtype=torch.float64).to(tdt).to(dev).contiguous(),
+                            dtype=vec) for _ in range(2)]
+        y0 = torch.randn(n, 3, generator=g, dtype=torch.float64).to(tdt).to(dev)
+        for _ in range(2):
+            for x in xs:
+                for alpha, beta in ((1.0, 0.0), (-1.0, 1.0), (0.7, -0.3)):
+                    ys = []
+                    for f in (gm._bsr_mv, bsr_mv):
+                        y = wp.from_torch(y0.clone().contiguous(), dtype=vec)
+                        f(A, x, y, alpha=alpha, beta=beta)
+                        ys.append(wp.to_torch(y).clone())
+                    assert torch.equal(ys[0], ys[1]), (prec, n, m, alpha, beta)
+    # aliased vectors: bsr_mv itself (its work buffer)
+    A = gm.bsr_from_torch(n, n, rows.to(dev) % n, cols.to(dev) % n, vals.to(dev), mat, dev)
+    v0 = torch.randn(n, 3, generator=g, dtype=torch.float64).to(tdt).to(dev)
+    outs = []
+    for f in (gm._bsr_mv, bsr_mv):
+        v = wp.from_torch(v0.clone().contiguous(), dtype=vec)
+        f(A, v, v, alpha=-1.0, beta=1.0)
+        outs.append(wp.to_torch(v).clone())
+    assert torch.equal(outs[0], outs[1])
+
+
+def _check_mm_masked(h):
+    """``GMGHierarchy._mm_masked`` from the product plans against
+    ``bsr_mm(..., topology="masked")`` on every Galerkin product of ``h``: the
+    same values bit for bit."""
+    from warp.sparse import bsr_copy, bsr_mm
+
+    from core.gmg import bsr_to_torch
+
+    h._mm_plans()
+    n_own = 0
+    for f, c in zip(h.levels[:-1], h.levels[1:]):
+        for k, (x, y, z) in enumerate(((f.A, f.P, f.AP), (f.R, f.AP, c.A))):
+            plan = f.mm_plans[k]
+            assert (plan is not None) == h._own_mm(x, y, z)
+            ref = bsr_copy(z)
+            bsr_mm(x, y, ref, topology="masked")
+            got = bsr_copy(z)
+            wp.to_torch(got.values).fill_(float("nan"))  # every block is written
+            h._mm_masked(x, y, got, plan)
+            n = z.nnz
+            assert torch.equal(wp.to_torch(got.values)[:n], wp.to_torch(ref.values)[:n])
+            if plan is not None:
+                n_own += 1
+                # the plan lists exactly the structural products of each block, in x's storage order
+                xr, xc, _ = (t.cpu() for t in bsr_to_torch(x))
+                yr, yc, _ = (t.cpu() for t in bsr_to_torch(y))
+                zr, zc, _ = (t.cpu() for t in bsr_to_torch(z))
+                off = wp.to_torch(plan.offsets).cpu()
+                pr = wp.to_torch(plan.pairs).cpu()[:plan.n_pairs]
+                assert int(off[-1]) == plan.n_pairs and torch.all(off[1:] >= off[:-1])
+                if plan.n_pairs:
+                    blk = torch.repeat_interleave(torch.arange(n), off[1:] - off[:-1])
+                    xb, yb = pr[:, 0].long(), pr[:, 1].long()
+                    assert torch.equal(xr[xb], zr[blk]) and torch.equal(yc[yb], zc[blk])
+                    assert torch.equal(xc[xb], yr[yb])
+                    same = blk[1:] == blk[:-1]
+                    assert bool((xb[1:][same] > xb[:-1][same]).all())
+                    # and all of them: the count of x blocks of z's row whose y row has z's column
+                    ykey = set((yr * y.ncol + yc).tolist())
+                    cnt = torch.zeros(n, dtype=torch.long)
+                    xrow = [[] for _ in range(x.nrow)]
+                    for b, (r_, c_) in enumerate(zip(xr.tolist(), xc.tolist())):
+                        xrow[r_].append(c_)
+                    if n <= 20000:
+                        for b in range(n):
+                            col = int(zc[b])
+                            cnt[b] = sum(1 for kk in xrow[int(zr[b])] if kk * y.ncol + col in ykey)
+                        assert torch.equal(cnt, (off[1:] - off[:-1]).long())
+    assert h.mm_plan_bytes() > 0 or n_own == 0
+    return n_own
+
+
+def test_mm_plans_rebuilt_only_for_new_patterns(cuts):
+    """The plans are built once per pattern: values-only updates keep them; a
+    new fine matrix object (a symbolic phase: new patterns) rebuilds them."""
+    from warp.sparse import bsr_copy
+
+    s = box_system(cuts["corner_d6"], device=DEV, precision="f64", fixed_face="x1")
+    h = _hierarchy(s)
+    plans = [list(f.mm_plans) for f in h.levels[:-1]]
+    assert all(p is not None for pp in plans for p in pp)
+    h.update_values(s["K"], light=True)
+    h.update_values(s["K"])
+    assert all(a is b for pp, f in zip(plans, h.levels[:-1]) for a, b in zip(pp, f.mm_plans))
+    h.update_values(bsr_copy(s["K"]))
+    assert all(a is not b for pp, f in zip(plans, h.levels[:-1]) for a, b in zip(pp, f.mm_plans))
+    assert _check_mm_masked(h) > 0
+
+
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_mm_masked_equals_bsr_mm(cuts, prec):
+    s = box_system(cuts["corner_d6"], device=DEV, precision=prec, fixed_face="x1")
+    assert _check_mm_masked(_hierarchy(s)) > 0
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_mm_masked_equals_bsr_mm_gpu(prec):
+    dev = "cuda:0"
+    cut = box_cut(depth=6, base_level=2, toward="corner", width=2.0, device=dev)
+    s = box_system(cut, device=dev, precision=prec, fixed_face="x1")
+    h = GMGHierarchy(GMGOptions(coarse_max_dofs=200), device=dev)
+    h.setup_topology(cut, s["free"])
+    h.update_values(s["K"])
+    assert _check_mm_masked(h) > 0  # some products large enough for the own kernel
+
+
+# -- a float32 hierarchy under a float64 K (``precision="f32"``) on the block-row kernels ------------------
+
+_GPU = pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+_DEVS = ["cpu", pytest.param("cuda:0", marks=_GPU)]
+
+
+def _f32_under_f64(dev, **opts):
+    """A float64 K with an explicitly requested float32 hierarchy on it (corner_d6, x1 fixed) and its glue cache."""
+    cut = box_cut(device=dev, **CASES["corner_d6"])
+    s = box_system(cut, device=dev, precision="f64", fixed_face="x1")
+    o = dict(coarse_max_dofs=200, precision="f32")
+    o.update(opts)
+    h = GMGHierarchy(GMGOptions(**o), device=dev)
+    h.setup_topology(cut, s["free"])
+    h.update_values(s["K"])
+    assert h._precision == "f32" and h.levels[0].A.scalar_type == wp.float32
+    log = []
+    return s, h, _glue_cache(h, {"precision": "f32"}, log), log
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+def test_f32_coarse_factorization_failure_retries_f64(dev):
+    """A float32 coarse matrix that is not positive semi-definite, found by the
+    coarse factorization's status read (``_coarse_finish``) after the
+    factorization was queued without a read (``_coarse_start``; on a GPU on
+    the side stream, overlapping the smoother set-up), has the requested
+    float32 hierarchy rebuilt in float64 (not GMG disabled)."""
+    import contextlib
+
+    import core.gmg as gm
+
+    s, h, cache, log = _f32_under_f64(dev)
+    start = h._coarse_start
+
+    def coarse_start(lev):
+        Ad, L, info, inv, side = start(lev)
+        if h._precision == "f32":  # an indefinite coarse matrix, factored on the same stream
+            with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
+                Ad = -Ad
+                L, info = torch.linalg.cholesky_ex(Ad)
+        return Ad, L, info, inv, side
+
+    h._coarse_start = coarse_start
+    assert gm.update(cache, s["K"], full=True)
+    assert not cache["disabled"] and h._precision == "f64" and cache["f32_fallbacks"] == 1, log
+    assert any("non-positive diagonal" in m and "retrying in float64" in m for m in log), log
+    x = gm.solve(s["K"], s["b"], cache)
+    assert x is not None and cache["last"]["converged"] and h._precision == "f64"
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+def test_f32_non_finite_block_inverse_rebuilds_f64(dev):
+    """A float32 block-Jacobi inverse that is not finite (``_k_invert_blocks`` /
+    ``_k_invert_diag_blocks`` read nothing back; a singular block gives NaN)
+    after a light update: the PCG breakdown leads to a full update, whose
+    Lanczos estimate fails in float32, and the requested float32 hierarchy is
+    rebuilt in float64; the solve converges there (not the fallback backend)."""
+    import core.gmg as gm
+
+    s, h, cache, log = _f32_under_f64(dev)
+    x = gm.solve(s["K"], s["b"], cache)
+    assert x is not None and h._precision == "f32" and not cache.get("f32_fallbacks")
+    inv = h._invert_blocks
+    _, _, mat, _ = gm._types("f32")
+    nan = mat(*([float("nan")] * 9))
+
+    def invert_blocks(diag, out):
+        inv(diag, out)
+        if h._precision == "f32":
+            k = out.shape[0] // 2
+            out[k:k + 1].fill_(nan)
+
+    h._invert_blocks = invert_blocks
+    h.update_values(s["K"], light=True)
+    assert h._timings["light"]
+    cache["last_light"] = True
+    x = gm.solve(s["K"], s["b"], cache)
+    assert x is not None and cache["last"]["converged"] and cache["last"]["true_rel"] < 2e-8, cache["last"]
+    assert h._precision == "f64" and cache["f32_fallbacks"] == 1, log
+    assert not any("using 'amgx'" in m for m in log), log
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_invert_blocks_kernels(dev, prec):
+    """The block-Jacobi inverse kernels at both precisions: ``_k_invert_blocks``
+    (a block array) and ``_k_invert_diag_blocks`` (a BSR matrix's diagonal)
+    give the same blocks bit for bit; they are the float64 inverses of the
+    shifted blocks rounded to the level's precision; a zero block gives zero."""
+    import core.gmg as gm
+    from warp.sparse import bsr_get_diag
+
+    scalar, vec, mat, tdt = gm._types(prec)
+    g = torch.Generator(device="cpu").manual_seed(5)
+    n = 700
+    a = torch.randn(n, 3, 3, generator=g, dtype=torch.float64)
+    d = a @ a.transpose(1, 2) + 0.1 * torch.eye(3, dtype=torch.float64)
+    d[3] = 0.0  # a zero block
+    rows = torch.arange(n).repeat_interleave(2)
+    cols = torch.stack([torch.arange(n), (torch.arange(n) + 1) % n], 1).reshape(-1)
+    vals = torch.stack([d, torch.randn(n, 3, 3, generator=g, dtype=torch.float64)], 1).reshape(-1, 3, 3)
+    A = gm.bsr_from_torch(n, n, rows.to(dev), cols.to(dev), vals.to(tdt).to(dev), mat, dev)
+    shift = 1e-6 if prec == "f32" else 1e-12
+    h = GMGHierarchy(GMGOptions(jacobi_shift=shift), device=dev)
+    h._precision = prec
+    out1, out2 = wp.empty(n, dtype=mat, device=dev), wp.empty(n, dtype=mat, device=dev)
+    h._invert_blocks(bsr_get_diag(A), out1)
+    h._invert_blocks(A, out2)
+    t1, t2 = wp.to_torch(out1).cpu(), wp.to_torch(out2).cpu()
+    assert torch.equal(t1, t2) and bool((t1[3] == 0).all())
+    keep = torch.ones(n, dtype=torch.bool)
+    keep[3] = False
+    dd = d.to(tdt).to(torch.float64)[keep]
+    tr = dd.diagonal(dim1=1, dim2=2).sum(-1) / 3.0
+    ref = torch.linalg.inv(dd + (shift * tr)[:, None, None] * torch.eye(3, dtype=torch.float64))
+    err = float(((t1[keep].to(torch.float64) - ref).abs().amax((1, 2)) / ref.abs().amax((1, 2))).max())
+    assert err < (2e-7 if prec == "f32" else 1e-9), err
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_restriction_by_block_row_kernels(dev, prec):
+    """The V-cycle's restriction (``_down``) through ``GMGHierarchy._mv`` (the
+    block-row kernels: ``_k_bsr_mv_rows`` from ``_MV_ROWS_MIN`` coarse rows on a
+    GPU, else ``_k_bsr_mv_lanes``) equals Warp's ``bsr_mv`` with R up to
+    rounding, in a float64 hierarchy and in a requested float32 one under a
+    float64 K; the V-cycle stays symmetric."""
+    import core.gmg as gm
+
+    cut = box_cut(depth=5, device=dev)  # uniform: 4,913 nodes on level 1 (the rows kernel on a GPU)
+    s = box_system(cut, device=dev, precision="f64", fixed_face="x0")
+    h = GMGHierarchy(GMGOptions(coarse_max_dofs=200, precision=prec), device=dev)
+    h.setup_topology(cut, s["free"])
+    h.update_values(s["K"])
+    scalar, vec, mat, tdt = gm._types(prec)
+    g = torch.Generator(device="cpu").manual_seed(11)
+    rows_kernel = False
+    for lev in h.levels[:-1]:
+        R = lev.R
+        assert R.scalar_type == scalar and R.nrow < R.ncol
+        r = wp.from_torch(torch.randn(R.ncol, 3, generator=g, dtype=torch.float64).to(tdt).to(dev).contiguous(),
+                          dtype=vec)
+        y_ref = wp.zeros(R.nrow, dtype=vec, device=dev)
+        y = wp.from_torch(torch.full((R.nrow, 3), float("nan"), dtype=tdt, device=dev), dtype=vec)
+        bsr_mv(R, r, y_ref, alpha=1.0, beta=0.0)
+        h._mv(R, r, y, 1.0, 0.0)  # beta = 0: y is overwritten (NaN before)
+        a, b = wp.to_torch(y).to(torch.float64), wp.to_torch(y_ref).to(torch.float64)
+        err = float((a - b).abs().max() / b.abs().max())
+        assert err < (1e-6 if prec == "f32" else 1e-14), (lev.level, err)
+        rows_kernel |= wp.get_device(dev).is_cuda and R.nrow >= gm._MV_ROWS_MIN
+    assert rows_kernel or not wp.get_device(dev).is_cuda
+    # the V-cycle with it: symmetric to the hierarchy's rounding
+    x = wp.from_torch(torch.randn(h.levels[0].n, 3, generator=g, dtype=torch.float64).to(dev)
+                      * s["free"].to(dev).to(torch.float64), dtype=wp.vec3d)
+    y2 = wp.from_torch(torch.randn(h.levels[0].n, 3, generator=g, dtype=torch.float64).to(dev)
+                       * s["free"].to(dev).to(torch.float64), dtype=wp.vec3d)
+    mx, my = wp.zeros_like(x), wp.zeros_like(y2)
+    h.vcycle(x, mx)
+    h.vcycle(y2, my)
+    inner = wp.utils.array_inner
+    sym = abs(float(inner(y2, mx)) - float(inner(x, my))) / float(inner(x, mx))
+    assert sym < (1e-5 if prec == "f32" else 1e-10) and float(inner(x, mx)) > 0, sym
+
+
+@_GPU
+def test_f32_under_f64_on_the_gpu_kernels():
+    """A requested float32 hierarchy under a float64 K on the GPU, on every
+    new GPU path: the multi-row block-row kernel (level 0 ≥ ``_MV_ROWS_MIN`` rows),
+    the masked Galerkin kernel (bit for bit Warp's ``bsr_mm``), the coarse
+    inverse (factored on the side stream, two triangular products in the
+    V-cycle's graph) and the float64 block inverses: all levels float32, PCG
+    under float64 to 1e-8 within 25 % of the float64 hierarchy's iterations
+    plus one, a light update reusing everything."""
+    import core.gmg as gm
+
+    dev = "cuda:0"
+    cut = box_cut(depth=6, base_level=2, toward="corner", width=2.0, device=dev)
+    s = box_system(cut, device=dev, precision="f64", fixed_face="x1")
+    its = {}
+    for prec in ("f64", "f32"):
+        h = GMGHierarchy(GMGOptions(coarse_max_dofs=200, precision=prec), device=dev)
+        h.setup_topology(cut, s["free"])
+        h.update_values(s["K"])
+        scalar = gm._types(prec)[0]
+        assert all(lev.A.scalar_type == scalar for lev in h.levels)
+        assert h.levels[0].n >= gm._MV_ROWS_MIN and h._coarse_in_graph()
+        assert _check_mm_masked(h) > 0
+        x, its[prec], res = solve_gmg(s["K"], s["b"], h, tol=1e-8, maxiter=200)
+        assert res < 2e-8, (prec, res)
+        h.update_values(s["K"], light=True)
+        assert h._timings["light"]
+        x2, its2, res2 = solve_gmg(s["K"], s["b"], h, tol=1e-8, maxiter=200)
+        assert its2 == its[prec] and res2 < 2e-8
+    assert its["f32"] <= 1.25 * its["f64"] + 1, its
+
+
+# -- host-lean constructions: the matrices Warp's routines build, bit for bit ------------------------
+
+
+def _bsr_state(M, values=True):
+    nnz = M.nnz_sync()
+    off = wp.to_torch(M.offsets)[: M.nrow + 1].cpu()
+    st = [M.nrow, M.ncol, nnz, M.values.dtype, M.row_counts is None, off, wp.to_torch(M.columns)[:nnz].cpu()]
+    if values:
+        st.append(wp.to_torch(M.values)[:nnz].cpu())
+    return st
+
+
+def _same_state(a, b):
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        if isinstance(x, torch.Tensor):
+            assert x.dtype == y.dtype and x.shape == y.shape and torch.equal(x, y)
+            if x.is_floating_point():
+                assert torch.equal(torch.signbit(x), torch.signbit(y))
+        else:
+            assert x == y
+
+
+def _box_hierarchy(dev, name, prec="f64", **opts):
+    cut = box_cut(device=dev, **CASES[name])
+    s = box_system(cut, device=dev, precision=prec, fixed_face="x1")
+    o = dict(coarse_max_dofs=200)
+    o.update(opts)
+    h = GMGHierarchy(GMGOptions(**o), device=dev)
+    h.setup_topology(s["cut"], s["free"])
+    h.update_values(s["K"])
+    return h
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+@pytest.mark.parametrize("name,skip", [("uniform_d4", None), ("corner_d6", None), ("corner_weak_d6", 0.6)])
+def test_compact_transfers_equal_warp(dev, name, skip):
+    """``_build_transfers``' compact P and R (one-step chains) are what
+    ``bsr_set_from_triplets`` and ``bsr_transposed`` make of the chain."""
+    from warp.sparse import bsr_mm, bsr_transposed
+
+    from core.gmg import _types, bsr_from_torch
+
+    h = _box_hierarchy(dev, name, skip_weak_ratio=skip)
+    scalar, vec, mat, tdt = _types(h._precision)
+    for lev in h.levels[:-1]:
+        P = None
+        for fr, fc, wv, nf, nc in lev._chain:
+            step = bsr_from_torch(nf, nc, fr, fc, torch.diag_embed(wv.to(tdt)), mat, h.device)
+            P = step if P is None else bsr_mm(P, step)
+        _same_state(_bsr_state(lev.P), _bsr_state(P))
+        _same_state(_bsr_state(lev.R), _bsr_state(bsr_transposed(P)))
+
+
+def _structural_count(x, y):
+    from core.gmg import bsr_to_torch
+
+    xr, xc, _ = bsr_to_torch(x)
+    yr, yc, _ = bsr_to_torch(y)
+    keys = set()
+    yrow = {}
+    for r_, c_ in zip(yr.tolist(), yc.tolist()):
+        yrow.setdefault(r_, []).append(c_)
+    for r_, k in zip(xr.tolist(), xc.tolist()):
+        keys.update(r_ * y.ncol + c_ for c_ in yrow.get(k, ()))
+    return len(keys)
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_product_pattern_equals_bsr_mm(dev, prec):
+    """``bsr_product_pattern`` is ``bsr_mm``'s pattern and block type, rows
+    that ``bsr_mm`` fills over their whole column range included (more
+    product terms than columns in the range), with zero values."""
+    from warp.sparse import bsr_mm
+
+    from core.gmg import bsr_product_pattern
+
+    h = _box_hierarchy(dev, "uniform_d4", prec)
+    wider = 0
+    for f, c in zip(h.levels[:-1], h.levels[1:]):
+        for x, y in ((f.A, f.P), (f.R, f.AP), (f.P, c.A)):
+            ref, new = bsr_mm(x, y), bsr_product_pattern(x, y)
+            _same_state(_bsr_state(new, values=False), _bsr_state(ref, values=False))
+            assert not bool(wp.to_torch(new.values).any())
+            if dev == "cpu" and x is f.A:
+                wider += ref.nnz_sync() > _structural_count(x, y)
+    assert dev != "cpu" or wider > 0  # the whole-range rows occur
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_bsr_dense_equals_index_put(dev, prec):
+    """``_bsr_dense`` (one Warp thread per block row) equals the blocks
+    added into a zero matrix by ``index_put_(accumulate=True)``."""
+    from core.gmg import bsr_to_torch
+
+    h = _box_hierarchy(dev, "corner_d6", prec)
+    for M in (h.levels[-1].A, h.levels[-2].P):
+        rows, cols, vals = bsr_to_torch(M)
+        br, bc = M.block_shape
+        D = torch.zeros(M.nrow, M.ncol, br, bc, dtype=torch.float64, device=vals.device)
+        D.index_put_((rows, cols), vals.to(torch.float64).reshape(-1, br, bc), accumulate=True)
+        ref = D.permute(0, 2, 1, 3).reshape(M.nrow * br, M.ncol * bc)
+        new = _bsr_dense(M)
+        assert new.shape == ref.shape and torch.equal(new, ref) and torch.equal(torch.signbit(new), torch.signbit(ref))
+
+
+# ---------------------------------------------------------------------------
+# Symbolic phase: the compact coarse pattern, the masked float32 cast of K
+# ---------------------------------------------------------------------------
+
+
+def _pattern(A):
+    from core.gmg import bsr_to_torch as _b2t
+
+    r, c, _ = _b2t(A)
+    return r.cpu(), c.cpu()
+
+
+def _symbolic_state(h):
+    out = []
+    for c in h.levels[1:]:
+        r, cc = _pattern(c.A)
+        out.append((r, cc, wp.to_torch(c.diag_idx).cpu().clone(), wp.to_torch(c.tpos).cpu().clone(),
+                    wp.to_torch(c.A.values)[: c.A.nnz].cpu().clone()))
+    return out
+
+
+def test_compact_coarse_pattern_equals_triplets(cuts, monkeypatch):
+    # The coarse pattern built from its sorted keys (bsr_from_compact) gives the
+    # hierarchy bsr_set_from_triplets gives from the same keys: patterns, the
+    # diagonal and transposed block positions, the coarse values bit for bit.
+    import core.gmg as gmg
+
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    fast = _symbolic_state(_hierarchy(s))
+    assert len(fast) >= 2
+
+    used = []
+    compact = gmg.bsr_from_compact
+
+    def by_triplets(nrow, ncol, offsets, cols, vals, block_type, device):
+        if vals is not None:  # the transfers' compact arrays: not a pattern
+            return compact(nrow, ncol, offsets, cols, vals, block_type, device)
+        used.append(nrow == ncol)  # square: a coarse operator; else an A P pattern
+        counts = (offsets[1:] - offsets[:-1]).long()
+        rows = torch.repeat_interleave(torch.arange(nrow, device=offsets.device), counts)
+        return gmg.bsr_from_torch(nrow, ncol, rows, cols, None, block_type, device)
+
+    monkeypatch.setattr(gmg, "bsr_from_compact", by_triplets)
+    ref = _symbolic_state(_hierarchy(s))
+    assert sum(used) == len(fast)  # every coarse level took the patched path
+    assert len(ref) == len(fast)
+    for u, v in zip(fast, ref):
+        for x, y in zip(u, v):
+            assert x.shape == y.shape and torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+
+
+def test_masked_f32_cast_of_k_equals_a_fresh_copy(cuts, monkeypatch):
+    # A float32 hierarchy under a float64 K: when K's pattern is unchanged the
+    # cast is assigned on the kept pattern; its values equal a fresh cast copy.
+    import core.gmg as gmg
+    from warp.sparse import bsr_copy, bsr_scale
+
+    s = box_system(cuts["uniform_d4"], device=DEV, precision="f64")
+    h = _hierarchy(s, precision="f32")
+    A0 = h.levels[0].A
+    bsr_scale(s["K"], 1.75)
+    topo = []
+    assign = gmg.bsr_assign
+    monkeypatch.setattr(gmg, "bsr_assign", lambda **kw: (topo.append(kw.get("topology")), assign(**kw))[1])
+    h.update_values(s["K"])
+    assert topo == ["masked"]
+    assert h.levels[0].A is A0  # kept, values assigned in place
+    ref = bsr_copy(s["K"], scalar_type=wp.float32)
+    ra, ca = _pattern(A0)
+    rr, cr = _pattern(ref)
+    assert torch.equal(ra, rr) and torch.equal(ca, cr)
+    a = wp.to_torch(A0.values)[: A0.nnz].contiguous().view(torch.uint8)
+    b = wp.to_torch(ref.values)[: ref.nnz].contiguous().view(torch.uint8)
+    assert torch.equal(a, b)
+
+
+def test_slaves_from_groups_takes_any_index_shape():
+    # (slaves, masters, weight) tuples with [k, 1] slaves, as is_slave[s] = True took them
+    from core.gmg import _slaves_from_groups
+
+    got = _slaves_from_groups([(torch.tensor([[1], [4]]), None, None), (torch.tensor([6]), None, None)], 8, "cpu")
+    assert got.tolist() == [False, True, False, False, True, False, True, False]

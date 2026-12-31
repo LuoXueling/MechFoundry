@@ -329,6 +329,64 @@ class TestTangentParity:
         assert torch.equal(ka, kb)
 
 
+class TestCornerProducts:
+    """The element kernel on the corner kernel's products gives element_kernel's
+    blocks bit for bit: Nitsche (Dirichlet) points, the d2P term, the PSD
+    correction, every precision combination."""
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            pytest.param({}, id="f32"),
+            pytest.param({"tangent_f64": True}, id="f32_kin_f64_K"),
+            pytest.param({"use_mixed_precision": True, "tangent_f64": True}, id="f64"),
+        ],
+    )
+    @pytest.mark.parametrize("skip_d2P", [True, False])
+    @pytest.mark.parametrize("psd", [None, 0.2])
+    @pytest.mark.parametrize("chunk", [None, 5], ids=["one_chunk", "chunks_of_5"])
+    def test_bit_identical_to_element_kernel(self, tmp, octree, extra, skip_d2P, psd, chunk, monkeypatch):
+        import core.fast_assembly as fa
+        from core.fast_assembly import values_only_tangent
+
+        if chunk is not None:  # several corner launches, the last one partial
+            monkeypatch.setattr(fa, "_CORNER_CHUNK", chunk)
+
+        params = dict(extra, trim_exterior=False)
+        if not skip_d2P:
+            params["dirichlet_bcs_dict"] = {lambda x, y, z: x < -0.35: (0.002, 0.0, -0.001)}
+        if psd is not None:
+            params["tangent_psd_phi_threshold"] = psd
+        s = _solver(tmp, octree, skip_d2P=skip_d2P, **params)
+        _set_smooth_u(s, amp=0.15 if psd is not None else 0.02)
+        vot = values_only_tangent(s)
+        vot.assemble(s)
+        n = vot.pattern.n_elem
+        if chunk is not None:
+            assert n > chunk and n % chunk != 0, n
+        if psd is None:
+            psd_on, psd_buf, psd_rec = 0, vot._psd_buf_none, vot._psd_none
+        else:  # the records assemble() just wrote
+            psd_on, psd_buf, psd_rec = 1, vot.psd_buf, vot.psd_rec
+            assert int((wp.to_torch(psd_rec) >= 0).sum()) > 0, "no corrected point"
+        Eb = wp.empty_like(vot.Eb)
+        wp.launch(
+            vot.element_kernel,
+            dim=n * 36,
+            inputs=[
+                vot.pattern.conn, s.geo.positions, vot.qpbuf, vot.dN, vot.Nv, vot._pair_a, vot._pair_b,
+                vot.cd(s.kappa), vot.cd(1.0), 0 if not skip_d2P else 1, vot.hidx, vot.Hb, Eb,
+                psd_on, psd_rec, psd_buf,
+            ],
+            device=s.device,
+        )
+        if not skip_d2P:
+            assert int((wp.to_torch(vot.hidx) >= 0).sum()) > 0, "no Dirichlet-active point"
+        a = wp.to_torch(vot.Eb).contiguous().view(torch.uint8)
+        b = wp.to_torch(Eb).contiguous().view(torch.uint8)
+        assert torch.equal(a, b)
+
+
 # ---------------------------------------------------------------------------
 # Projection
 # ---------------------------------------------------------------------------

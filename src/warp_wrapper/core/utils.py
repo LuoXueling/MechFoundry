@@ -6,8 +6,48 @@ from datetime import datetime
 import math
 import warp.fem as fem
 import warp as wp
+from .launch_cache import launch as _launch
 import numpy as np
 import torch
+
+
+try:  # the kernels of wp.utils.array_cast and warp.fem.linalg.array_axpy, launched as they launch them
+    from warp._src.utils import _array_cast_kernel as _wp_array_cast_kernel
+except ImportError:  # pragma: no cover - other Warp internals: Warp's functions themselves
+    _wp_array_cast_kernel = None
+try:
+    from warp._src.fem.linalg import _array_axpy_kernel as _wp_array_axpy_kernel
+    from warp._src.types import type_scalar_type as _type_scalar_type
+except ImportError:  # pragma: no cover
+    _wp_array_axpy_kernel = None
+
+
+def array_cast(in_array, out_array):
+    """``wp.utils.array_cast(in_array=in_array, out_array=out_array)``.  For two
+    1-D ``wp.array`` of other dtypes with the same element shape on one device,
+    the one launch it makes (Warp's ``_array_cast_kernel`` on ``[out_array,
+    in_array]``, ``dim = in_array.size``) goes through ``launch_cache``."""
+    k = _wp_array_cast_kernel
+    if (k is None or type(in_array) is not wp.array or type(out_array) is not wp.array or in_array.ndim != 1
+            or out_array.ndim != 1 or in_array.dtype == out_array.dtype
+            or getattr(in_array.dtype, "_shape_", ()) != getattr(out_array.dtype, "_shape_", ())
+            or in_array.device != out_array.device):
+        wp.utils.array_cast(in_array=in_array, out_array=out_array)
+        return
+    _launch(k, dim=in_array.size, inputs=[out_array, in_array], device=out_array.device)
+
+
+def array_axpy(x, y, alpha=1.0, beta=1.0):
+    """``warp.fem.linalg.array_axpy(x, y, alpha, beta)``: ``y = alpha x + beta
+    y``.  While no tape records, its one launch (Warp's ``_array_axpy_kernel``
+    with the scalars in ``y``'s scalar type) goes through ``launch_cache``."""
+    k = _wp_array_axpy_kernel
+    rt = wp._src.context.runtime
+    if k is None or rt is None or rt.tape is not None or x.shape != y.shape or x.device != y.device:
+        fem.linalg.array_axpy(x=x, y=y, alpha=alpha, beta=beta)
+        return
+    dtype = _type_scalar_type(y.dtype)
+    _launch(k, dim=x.shape, device=x.device, inputs=[x, y, dtype(alpha), dtype(beta)])
 
 
 class dotdict(dict):
@@ -650,18 +690,15 @@ def build_bc_projector(
         if bc_nodes.shape[0] == 0:
             return bd_matrix
 
-        bc_nodes_i32 = bc_nodes.to(dtype=torch.int32)
-        rows = wp.from_torch(bc_nodes_i32.contiguous(), dtype=wp.int32)
-        cols = wp.from_torch(bc_nodes_i32.contiguous(), dtype=wp.int32)
+        bc_nodes_i32 = bc_nodes.to(dtype=torch.int32).contiguous()
+        rows = wp.from_torch(bc_nodes_i32, dtype=wp.int32)  # rows and columns alike
 
-        n_bc = bc_nodes.shape[0]
         torch_dtype = torch.float64 if scalar_type == wp.float64 else torch.float32
-        blocks_t = torch.zeros(n_bc, dim, dim, dtype=torch_dtype, device=device)
-        for d in range(dim):
-            blocks_t[:, d, d] = bc_mask[bc_nodes, d].to(dtype=torch_dtype)
-        blocks_wp = wp.from_torch(blocks_t.contiguous(), dtype=block_type)
+        # block i: diag(bc_mask[bc_nodes[i]]), zeros elsewhere
+        blocks_t = torch.diag_embed(bc_mask[bc_nodes].to(device=device, dtype=torch_dtype)).contiguous()
+        blocks_wp = wp.from_torch(blocks_t, dtype=block_type)
 
-        bsr_set_from_triplets(bd_matrix, rows, cols, blocks_wp)
+        bsr_set_from_triplets(bd_matrix, rows, rows, blocks_wp)
         return bd_matrix
 
     # Numpy path (backward compat)
@@ -1315,7 +1352,7 @@ def masked_norm(arr, mask, n, device, result_buf=None):
         result = result_buf
     else:
         result = wp.zeros(1, dtype=wp.float64, device=device)
-    wp.launch(_masked_squared_norm, dim=n, inputs=[arr, mask, result], device=device)
+    _launch(_masked_squared_norm, dim=n, inputs=[arr, mask, result], device=device)
     return math.sqrt(float(result.numpy()[0]))
 
 
@@ -1493,7 +1530,7 @@ def check_finite(arr, n, device, result_buf=None):
         result = result_buf
     else:
         result = wp.zeros(1, dtype=wp.float64, device=device)
-    wp.launch(_squared_norm, dim=n, inputs=[arr, result], device=device)
+    _launch(_squared_norm, dim=n, inputs=[arr, result], device=device)
     return math.isfinite(float(result.numpy()[0]))
 
 
@@ -1503,7 +1540,7 @@ def max_node_norm(arr, n, device, result_buf=None):
         result = result_buf
     else:
         result = wp.zeros(1, dtype=wp.float64, device=device)
-    wp.launch(_max_node_norm_sq, dim=n, inputs=[arr, result], device=device)
+    _launch(_max_node_norm_sq, dim=n, inputs=[arr, result], device=device)
     return math.sqrt(float(result.numpy()[0]))
 
 

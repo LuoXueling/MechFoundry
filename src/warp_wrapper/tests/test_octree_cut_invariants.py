@@ -223,6 +223,34 @@ def test_mask_counts_equal_sorted_sets():
     assert any(results) and not all(results)
 
 
+def _out_of_range_cases():
+    # a master id past the last node in the edge table
+    eh, fh, el, x = _mask_cases()[0]
+    eh2 = torch.as_tensor(eh).clone()
+    eh2[0, 1] = int(torch.as_tensor(x).shape[0]) + 5
+    return [(eh2, fh, el, x)]
+
+
+def test_mask_route_declines_out_of_range_ids():
+    """A node id outside the mesh: the mask route declines (no write out of
+    bounds), and the caller's sorted-set route answers as before."""
+    from core.octree_cut import InvariantReport, _check_by_masks, _rows
+
+    eh, fh, el, x = _out_of_range_cases()[0]
+    rep = InvariantReport()
+    assert not _check_by_masks(rep, _rows(eh, 3), _rows(fh, 5), el, x)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the mask route runs for tables on the GPU")
+def test_gpu_check_with_out_of_range_table_id_equals_host_check():
+    eh, fh, el, x = _out_of_range_cases()[0]
+    c = (eh, fh, el, x)
+    a = check_hanging_invariants(*[None if t is None else torch.as_tensor(t).cuda() for t in c])
+    b = check_hanging_invariants(*[None if t is None else torch.as_tensor(t).cpu() for t in c])
+    assert [getattr(a, f) for f in _REPORT_FIELDS] == [getattr(b, f) for f in _REPORT_FIELDS]
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the mask route runs for tables on the GPU")
 def test_gpu_check_equals_host_check():

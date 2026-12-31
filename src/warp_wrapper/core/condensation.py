@@ -14,6 +14,7 @@ Provides:
 
 import numpy as np
 import warp as wp
+from .launch_cache import launch as _launch
 from warp.sparse import BsrMatrix, bsr_zeros, bsr_set_from_triplets
 from warp._src.types import Any
 
@@ -51,8 +52,23 @@ def _bsr_find_col(
 
 
 # ---------------------------------------------------------------------------
-# Column condensation kernels (Pass 1: Y = K * C)
+# Condensation kernels
+#
+# One group of _LANES threads per slave s: thread (i, l) takes the entries
+# l, l + _LANES, ... of row s (coalesced column reads, ~20 entries per row on
+# the octrees), instead of one thread walking the whole row.  The atomic adds
+# are the same, and every destination block receives at most one of them per
+# slave, so the order of a destination's adds by thread index (Warp's
+# deterministic mode) is the slave order, as with one thread per slave.
 # ---------------------------------------------------------------------------
+
+_LANES = wp.constant(32)
+
+
+@wp.func
+def _add_block(sv: wp.array(dtype=Any), dst: int, src: int, w: Any, bd2: int):
+    for c in range(bd2):
+        wp.atomic_add(sv, dst + c, w * sv[src + c])
 
 
 @wp.kernel(enable_backward=False)
@@ -66,18 +82,16 @@ def _condense_col_2m(
     w: Any,
     bd2: int,
 ):
-    """Column condensation for edge hanging (2 masters).
+    """Column condensation (Pass 1, Y = K C) for edge hanging (2 masters).
 
-    For each slave s, for each nonzero column j in row s of K:
-    find K[j, s] in row j and add w*K[j, s] to K[j, mk] for each master mk.
+    For each slave s and nonzero column j of row s: find K[j, s] in row j
+    and add w*K[j, s] to K[j, mk] for each master mk.
     """
-    i = wp.tid()
+    i, lane = wp.tid()
     s = slave[i]
     mk1 = m1[i]
     mk2 = m2[i]
-    row_lo = offsets[s]
-    row_hi = offsets[s + 1]
-    for entry in range(row_lo, row_hi):
+    for entry in range(offsets[s] + lane, offsets[s + 1], _LANES):
         j = columns[entry]
         j_lo = offsets[j]
         j_hi = offsets[j + 1]
@@ -85,18 +99,12 @@ def _condense_col_2m(
         if pos_js < 0:
             continue
         src_base = pos_js * bd2
-        # Master 1
         pos = _bsr_find_col(columns, j_lo, j_hi, mk1)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
-        # Master 2
+            _add_block(sv, pos * bd2, src_base, w, bd2)
         pos = _bsr_find_col(columns, j_lo, j_hi, mk2)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
 
 
 @wp.kernel(enable_backward=False)
@@ -112,16 +120,14 @@ def _condense_col_4m(
     w: Any,
     bd2: int,
 ):
-    """Column condensation for face hanging (4 masters)."""
-    i = wp.tid()
+    """Column condensation (Pass 1) for face hanging (4 masters)."""
+    i, lane = wp.tid()
     s = slave[i]
     mk1 = m1[i]
     mk2 = m2[i]
     mk3 = m3[i]
     mk4 = m4[i]
-    row_lo = offsets[s]
-    row_hi = offsets[s + 1]
-    for entry in range(row_lo, row_hi):
+    for entry in range(offsets[s] + lane, offsets[s + 1], _LANES):
         j = columns[entry]
         j_lo = offsets[j]
         j_hi = offsets[j + 1]
@@ -131,29 +137,16 @@ def _condense_col_4m(
         src_base = pos_js * bd2
         pos = _bsr_find_col(columns, j_lo, j_hi, mk1)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
         pos = _bsr_find_col(columns, j_lo, j_hi, mk2)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
         pos = _bsr_find_col(columns, j_lo, j_hi, mk3)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
         pos = _bsr_find_col(columns, j_lo, j_hi, mk4)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
-
-
-# ---------------------------------------------------------------------------
-# Row condensation kernels (Pass 2: K_cond = C^T * Y)
-# ---------------------------------------------------------------------------
+            _add_block(sv, pos * bd2, src_base, w, bd2)
 
 
 @wp.kernel(enable_backward=False)
@@ -167,34 +160,28 @@ def _condense_row_2m(
     w: Any,
     bd2: int,
 ):
-    """Row condensation for edge hanging (2 masters).
+    """Row condensation (Pass 2, K_cond = Cᵀ Y) for edge hanging (2 masters).
 
-    For each slave s, for each nonzero column j in row s of K:
-    add w*K[s, j] to K[mk, j] for each master mk.
+    For each slave s and nonzero column j of row s: add w*K[s, j] to
+    K[mk, j] for each master mk.
     """
-    i = wp.tid()
+    i, lane = wp.tid()
     s = slave[i]
     mk1 = m1[i]
     mk2 = m2[i]
-    row_lo = offsets[s]
-    row_hi = offsets[s + 1]
     mk1_lo = offsets[mk1]
     mk1_hi = offsets[mk1 + 1]
     mk2_lo = offsets[mk2]
     mk2_hi = offsets[mk2 + 1]
-    for entry in range(row_lo, row_hi):
+    for entry in range(offsets[s] + lane, offsets[s + 1], _LANES):
         j = columns[entry]
         src_base = entry * bd2
         pos = _bsr_find_col(columns, mk1_lo, mk1_hi, j)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
         pos = _bsr_find_col(columns, mk2_lo, mk2_hi, j)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
 
 
 @wp.kernel(enable_backward=False)
@@ -210,15 +197,13 @@ def _condense_row_4m(
     w: Any,
     bd2: int,
 ):
-    """Row condensation for face hanging (4 masters)."""
-    i = wp.tid()
+    """Row condensation (Pass 2) for face hanging (4 masters)."""
+    i, lane = wp.tid()
     s = slave[i]
     mk1 = m1[i]
     mk2 = m2[i]
     mk3 = m3[i]
     mk4 = m4[i]
-    row_lo = offsets[s]
-    row_hi = offsets[s + 1]
     mk1_lo = offsets[mk1]
     mk1_hi = offsets[mk1 + 1]
     mk2_lo = offsets[mk2]
@@ -227,29 +212,21 @@ def _condense_row_4m(
     mk3_hi = offsets[mk3 + 1]
     mk4_lo = offsets[mk4]
     mk4_hi = offsets[mk4 + 1]
-    for entry in range(row_lo, row_hi):
+    for entry in range(offsets[s] + lane, offsets[s + 1], _LANES):
         j = columns[entry]
         src_base = entry * bd2
         pos = _bsr_find_col(columns, mk1_lo, mk1_hi, j)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
         pos = _bsr_find_col(columns, mk2_lo, mk2_hi, j)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
         pos = _bsr_find_col(columns, mk3_lo, mk3_hi, j)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
         pos = _bsr_find_col(columns, mk4_lo, mk4_hi, j)
         if pos >= 0:
-            dst = pos * bd2
-            for c in range(bd2):
-                wp.atomic_add(sv, dst + c, w * sv[src_base + c])
+            _add_block(sv, pos * bd2, src_base, w, bd2)
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +290,7 @@ def condense_bsr_inplace(K, constraint_groups, device):
             + g["masters"]
             + [k_scalar(g["weight"]), bd2]
         )
-        wp.launch(col_kernels[k], dim=g["n"], inputs=inputs, device=device)
+        _launch(col_kernels[k], dim=(g["n"], _LANES), inputs=inputs, device=device)
 
     # No host syncs: both passes launch on the device's current stream, so
     # pass 2 starts after pass 1 has finished and every later use of K
@@ -329,7 +306,7 @@ def condense_bsr_inplace(K, constraint_groups, device):
             + g["masters"]
             + [k_scalar(g["weight"]), bd2]
         )
-        wp.launch(row_kernels[k], dim=g["n"], inputs=inputs, device=device)
+        _launch(row_kernels[k], dim=(g["n"], _LANES), inputs=inputs, device=device)
 
 
 # ---------------------------------------------------------------------------
@@ -755,7 +732,7 @@ def scatter_to_extended(K_std, K_ext, scatter_mapping_wp, actual_nnz_std, device
         copy=False,
     )
 
-    wp.launch(
+    _launch(
         _scatter_bsr_values_kernel,
         dim=actual_nnz_std,
         inputs=[src_sv, dst_sv, scatter_mapping_wp, bd2],
