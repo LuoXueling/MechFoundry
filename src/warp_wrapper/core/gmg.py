@@ -86,7 +86,10 @@ preconditioner (vectors are cast at its boundary).
 
 Tolerances default to JAX-AMG's (5e-6 relative in float32, 1e-6 in float64,
 relative to ``‖b − K x₀‖`` as AMGX's ``RELATIVE_INI``), so the backends stop at
-the same accuracy.  If GMG fails (no octree mesh, a non-SPD level, no
+the same accuracy.  ``gmg_options={"stop": "rz"}`` stops at
+``rᵀz ≤ tol r₀ᵀz₀`` instead (``GMGOptions.stop``, libuipc's test; ``gmg_tol``
+then defaults to 1e-4); it applies to every solve through the cache, the
+adjoint's included.  If GMG fails (no octree mesh, a non-SPD level, no
 convergence within ``maxiter``) the solve is redone with ``gmg_fallback``
 (default ``"amgx"``) and the reason is logged once per mesh.  GPU errors
 (:func:`is_gpu_error`: out of device memory, a CUDA error, a failed Warp
@@ -203,6 +206,26 @@ class GMGOptions:
     ``jacobi_shift`` (C5b): relative shift of each 3×3 diagonal block before
     its (float64) inversion; ``None`` = 1e-6 in a float32 hierarchy, 1e-12 in
     float64.  Needed for barely cut coarse nodes on Nitsche systems.
+
+    ``stop`` (PCG's stopping test, ``krylov="cg"`` and ``"fcg"``):
+    ``"residual"`` (default) stops at ``‖r‖ ≤ tol ‖b‖`` (or ``tol ‖r₀‖``,
+    :func:`solve_gmg`'s ``relative_to_initial``), tested every iteration.
+    ``"rz"`` stops at ``rᵀz ≤ tol r₀ᵀz₀`` (z = M⁻¹r, the preconditioned
+    residual; from a given x₀ the smaller of r₀ᵀz₀ and the zero start's
+    bᵀM⁻¹b), libuipc's test (its fused PCG,
+    ``tol_rate``, on |rᵀz|): rᵀz is the squared M⁻¹-norm of r, so ``tol = 1e-4`` there
+    is about ``1e-2`` on ``‖r‖_{M⁻¹} / ‖r₀‖_{M⁻¹}``.  As libuipc, the test
+    comes after the V-cycle of the new residual, and an iteration whose rᵀz
+    passes it makes no update (the returned x is the one it tested).
+
+    ``rz_cap`` (with ``stop="rz"``; None: libuipc's test alone): the test
+    also asks ``‖r‖ ≤ rz_cap ‖b‖`` (r the recursive residual), an inexact
+    Newton forcing term.  rᵀz weighs r by M⁻¹, nearly blind to the stiff
+    modes of a near-incompressible body: on a sphere with E = 1e11, ν = 0.499
+    rᵀz passes after 1–3 iterations at ‖r‖ = 1–14 ‖b‖ (the energy error is
+    still below 1 %), a Newton iteration then leaves a force residual larger
+    than the one it started from, and a Newton loop that stops on that
+    residual stalls.  The cap keeps every update reducing it.
     """
 
     smoother: str = "chebyshev"
@@ -219,6 +242,8 @@ class GMGOptions:
     coarsening: str = "family"
     precision: Optional[str] = None
     krylov: str = "cg"
+    stop: str = "residual"
+    rz_cap: Optional[float] = None
     tol: float = 1e-8
     maxiter: int = 200
     seed: int = 1234
@@ -237,6 +262,10 @@ class GMGOptions:
             raise ValueError(f"precision must be None, 'f32' or 'f64', got {self.precision!r}")
         if self.krylov not in ("cg", "fcg"):
             raise ValueError(f"krylov must be 'cg' or 'fcg', got {self.krylov!r}")
+        if self.stop not in ("residual", "rz"):
+            raise ValueError(f"stop must be 'residual' or 'rz', got {self.stop!r}")
+        if self.rz_cap is not None and not self.rz_cap > 0.0:
+            raise ValueError(f"rz_cap must be None or > 0, got {self.rz_cap!r}")
         if self.cheb_degree < 1:
             raise ValueError("cheb_degree must be >= 1")
         if self.lanczos_warm_steps < 0:
@@ -375,6 +404,47 @@ def _k_pcg_update_dev(
     alpha = rz[0] / pq[0]
     x[i] = x[i] + alpha * p[i]
     r[i] = r[i] - alpha * q[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_pcg_update_dev_rz(
+    x: wp.array(dtype=Any), r: wp.array(dtype=Any), p: wp.array(dtype=Any), q: wp.array(dtype=Any),
+    rz: wp.array(dtype=Any), pq: wp.array(dtype=Any), rzt: wp.array(dtype=Any),
+):
+    # ``_k_pcg_update_dev`` unless the "rz" test passed (``_k_rz_decide``)
+    if rzt[4] != rzt.dtype(0.0):
+        return
+    i = wp.tid()
+    alpha = rz[0] / pq[0]
+    x[i] = x[i] + alpha * p[i]
+    r[i] = r[i] - alpha * q[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_rz_decide(rz: wp.array(dtype=Any), rr: wp.array(dtype=Any), rzt: wp.array(dtype=Any)):
+    # rzt[4] = 1 when the "rz" test passes: |r·z| ≤ rzt[1] = tol b·M⁻¹b and r·r ≤ rzt[3] (rz_cap² b·b, or inf)
+    rzt[4] = rzt.dtype(0.0)
+    if wp.abs(rz[0]) <= rzt[1] and rr[0] <= rzt[3]:
+        rzt[4] = rzt.dtype(1.0)
+
+
+@wp.kernel(enable_backward=False)
+def _k_rz_target(rz: wp.array(dtype=Any), rzt: wp.array(dtype=Any)):
+    # rzt = (tol, ·, b·M⁻¹b or ≤ 0, ·, ·): the "rz" test's threshold tol r₀·z₀ from the
+    # first r·z, with a warm start at most tol b·M⁻¹b (the zero start's)
+    ref = rz[0]
+    if rzt[2] > rzt.dtype(0.0):
+        ref = wp.min(ref, rzt[2])
+    rzt[1] = rzt[0] * ref
+
+
+@wp.kernel(enable_backward=False)
+def _k_gather4(a: wp.array(dtype=Any), b: wp.array(dtype=Any), c: wp.array(dtype=Any), rzt: wp.array(dtype=Any),
+               out: wp.array(dtype=wp.float64)):
+    out[0] = wp.float64(a[0])
+    out[1] = wp.float64(b[0])
+    out[2] = wp.float64(c[0])
+    out[3] = wp.float64(rzt[4])
 
 
 @wp.kernel(enable_backward=False)
@@ -1998,32 +2068,59 @@ class GMGHierarchy:
 # ---------------------------------------------------------------------------
 
 
-def _pcg_work(n, vec, dev):
-    """PCG's direction vectors and device scalars, zeroed: ``(z, p, q, rz, rz_old, pq, rr, st)``."""
+def _pcg_work(n, vec, dev, rz: bool = False):
+    """PCG's direction vectors and device scalars, zeroed: ``(z, p, q, rz, rz_old, pq, rr, st)``;
+    with ``rz`` (the "rz" stopping test) ``st`` has a fourth entry (the test passed) and
+    ``rzt = (tol, tol b·M⁻¹b, b·M⁻¹b or ≤ 0 for the first r·z, rz_cap² b·b or inf,
+    passed)`` follows."""
     sc = _scalar_of(vec)
     z = wp.zeros(n, dtype=vec, device=dev)
-    return (z, wp.zeros_like(z), wp.zeros_like(z), wp.zeros(1, dtype=sc, device=dev),
+    work = (z, wp.zeros_like(z), wp.zeros_like(z), wp.zeros(1, dtype=sc, device=dev),
             wp.zeros(1, dtype=sc, device=dev), wp.zeros(1, dtype=sc, device=dev),
-            wp.zeros(1, dtype=sc, device=dev), wp.zeros(3, dtype=wp.float64, device=dev))
+            wp.zeros(1, dtype=sc, device=dev), wp.zeros(4 if rz else 3, dtype=wp.float64, device=dev))
+    return work + (wp.zeros(5, dtype=sc, device=dev),) if rz else work
+
+
+def _set_rz_test(work, r, tol: float, ref: Optional[float], rr_cap: float):
+    """The "rz" test's ``rzt = (tol, ·, ref, rr_cap, 0)`` for the next solve
+    (``_k_rz_target``, ``_k_rz_decide``) and r·r of its initial residual."""
+    work[8].assign(np.array([tol, 0.0, -1.0 if ref is None else ref, rr_cap, 0.0],
+                            dtype=wp.dtype_to_numpy(work[8].dtype)))
+    wp.utils.array_inner(r, r, out=work[6])
 
 
 def _pcg_rest(hierarchy, K, x, r, work, first: bool):
     """A PCG iteration's launches after the V-cycle (``z = M⁻¹ r``): direction,
-    ``K p``, update; r·z, p·Kp and r·r gathered into ``st``."""
-    z, p, q, rz_d, rz_old, pq_d, rr_d, st = work
+    ``K p``, update; r·z, p·Kp and r·r gathered into ``st``.  With the "rz"
+    test's work (``_pcg_work(rz=True)``) the first iteration sets its
+    threshold, the update is skipped once the test passes (r·z, and r·r of
+    the residual before the update, ``rr_d``, under ``rz_cap``), and ``st``
+    also receives whether it passed."""
+    z, p, q, rz_d, rz_old, pq_d, rr_d, st = work[:8]
+    rzt = work[8] if len(work) > 8 else None
     dev = hierarchy.device
     n = K.nrow
     wp.utils.array_inner(r, z, out=rz_d)
+    if rzt is not None:
+        if first:
+            wp.launch(_k_rz_target, dim=1, inputs=[rz_d, rzt], device=dev)
+        wp.launch(_k_rz_decide, dim=1, inputs=[rz_d, rr_d, rzt], device=dev)
     if first:
         wp.copy(p, z)
     else:
         wp.launch(_k_pcg_dir_dev, dim=n, inputs=[p, z, rz_d, rz_old], device=dev)
     hierarchy._mv(K, p, q, 1.0, 0.0)
     wp.utils.array_inner(p, q, out=pq_d)
-    wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
+    if rzt is None:
+        wp.launch(_k_pcg_update_dev, dim=n, inputs=[x, r, p, q, rz_d, pq_d], device=dev)
+    else:
+        wp.launch(_k_pcg_update_dev_rz, dim=n, inputs=[x, r, p, q, rz_d, pq_d, rzt], device=dev)
     wp.utils.array_inner(r, r, out=rr_d)
     wp.copy(rz_old, rz_d)
-    wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
+    if rzt is None:
+        wp.launch(_k_gather3, dim=1, inputs=[rz_d, pq_d, rr_d, st], device=dev)
+    else:
+        wp.launch(_k_gather4, dim=1, inputs=[rz_d, pq_d, rr_d, rzt, st], device=dev)
 
 
 def _pcg_iteration(hierarchy, K, x, r, work, first: bool):
@@ -2055,6 +2152,36 @@ def _pcg_loop(step, st, target, maxiter, rnorm, bnorm, history):
     return it, rnorm
 
 
+def _pcg_loop_rz(step, st, maxiter, rnorm, bnorm, history, ref=None):
+    """``_pcg_loop`` with the "rz" test (``GMGOptions.stop``): ``st`` holds
+    (r·z, p·Kp, r·r, the test passed).  The step that passes the test made no
+    update (``_k_pcg_update_dev_rz``) and is not counted.  ``ref``: b·M⁻¹b of
+    a warm-started solve (the reference is the smaller of it and the first
+    r·z).  Returns ``(iterations, ‖r‖, converged, last r·z / reference)``."""
+    it = 0
+    conv = rnorm == 0.0
+    rz_rel = 0.0 if conv else float("nan")
+    rz0 = None
+    while not conv and it < maxiter:
+        step(it == 0)
+        rz_v, pq_v, rr_v, passed = (float(v) for v in st.numpy())
+        if it == 0:
+            if not rz_v > 0.0:  # r ≠ 0 here: r·z = 0 (it passes |r·z| ≤ tol·0) is a breakdown too
+                _pcg_raise(rz_v, pq_v)
+            rz0 = rz_v if ref is None else min(rz_v, ref)  # as _k_rz_target
+        rz_rel = rz_v / rz0
+        if passed != 0.0:  # libuipc's |r·z| (a converged r·z can round below 0); ‖r‖ under rz_cap
+            conv = True
+            break
+        _pcg_raise(rz_v, pq_v)
+        rnorm = math.sqrt(max(rr_v, 0.0))
+        it += 1
+        conv = rnorm == 0.0  # an exact solve: r = 0, z = 0, nothing left to test
+        if history is not None:
+            history.append(rnorm / bnorm)
+    return it, rnorm, conv, rz_rel
+
+
 class _PCGGraph:
     """A PCG iteration's launches between two V-cycles as one CUDA graph, two
     of them (first iteration, later ones): the V-cycle's output copied out,
@@ -2077,10 +2204,14 @@ class _PCGGraph:
     hierarchy while those arrays and the vector type stay the same; captured
     at the second solve with the same arrays, so a ``K`` rebuilt for every
     solve never pays a capture.
+
+    With ``rz`` (``GMGOptions.stop="rz"``) the graphs hold that test's
+    launches (``_pcg_work(rz=True)``); a hierarchy keeps one graph, for the
+    test of its last solve.
     """
 
     @classmethod
-    def get(cls, hierarchy, K, vec):
+    def get(cls, hierarchy, K, vec, rz: bool = False):
         dev = hierarchy.device
         if not (hierarchy.opts.cuda_graph and dev.is_cuda) or dev.is_capturing:
             return None
@@ -2088,6 +2219,8 @@ class _PCGGraph:
             return None
         lev0 = hierarchy.levels[0]
         key = (K.offsets.ptr, K.columns.ptr, K.values.ptr, K.nrow, K.ncol, vec, lev0.b.ptr, lev0.x.ptr)
+        if rz:
+            key = key + ("rz",)
         g = getattr(hierarchy, "_pcg_graph", None)
         if g is not None and g.key == key:
             return g
@@ -2113,22 +2246,29 @@ class _PCGGraph:
         self.key, self.K, self.b0, self.x0 = key, K, lev0.b, lev0.x
         self.x = wp.zeros(K.nrow, dtype=vec, device=dev)
         self.r = wp.zeros_like(self.x)
-        self.work = _pcg_work(K.nrow, vec, dev)
-        self.st = self.work[-1]
+        rz = key[-1] == "rz"
+        self.work = _pcg_work(K.nrow, vec, dev, rz=rz)
+        self.st = self.work[7]
         graphs = []
         for first in (True, False):
             with wp.ScopedCapture(device=dev, force_module_load=False) as cap:
                 if first:
-                    for a in self.work[1:]:  # fresh zeros, as the op-by-op loop's (z: the V-cycle's output)
-                        a.zero_()
+                    # fresh zeros, as the op-by-op loop's (z: the V-cycle's output); with the "rz"
+                    # test not rr (work[6]): _set_rz_test writes the initial r·r there before the
+                    # replays, and _k_rz_decide reads it at the first iteration
+                    for i, a in enumerate(self.work[1:8], start=1):
+                        if not (rz and i == 6):
+                            a.zero_()
                 hierarchy._vcycle_out(self.work[0])
                 _pcg_rest(hierarchy, K, self.x, self.r, self.work, first)
                 hierarchy._vcycle_in(self.r)
             graphs.append(cap.graph)
         self.g_first, self.g_next = graphs
 
-    def solve(self, hierarchy, x, r, target, maxiter, rnorm, bnorm, history):
-        """``_pcg_loop`` from ``x``, ``r`` (``x`` updated in place)."""
+    def solve(self, hierarchy, x, r, target, maxiter, rnorm, bnorm, history, ref=None, rr_cap=math.inf):
+        """``_pcg_loop`` from ``x``, ``r`` (``x`` updated in place); with the
+        "rz" test ``_pcg_loop_rz``, ``target`` its ``tol``, ``ref`` its b·M⁻¹b
+        and ``rr_cap`` its bound on r·r."""
         if not hierarchy._values_ready:
             raise RuntimeError("call update_values first")
         wp.copy(self.x, x)
@@ -2139,7 +2279,11 @@ class _PCGGraph:
             hierarchy._vcycle_launch()
             wp.capture_launch(self.g_first if first else self.g_next)
 
-        out = _pcg_loop(step, self.st, target, maxiter, rnorm, bnorm, history)
+        if len(self.work) > 8:
+            _set_rz_test(self.work, self.r, target, ref, rr_cap)
+            out = _pcg_loop_rz(step, self.st, maxiter, rnorm, bnorm, history, ref)
+        else:
+            out = _pcg_loop(step, self.st, target, maxiter, rnorm, bnorm, history)
         wp.copy(x, self.x)
         return out
 
@@ -2155,20 +2299,34 @@ def solve_gmg(
     history: Optional[list] = None,
     relative_to_initial: bool = False,
     info: Optional[dict] = None,
+    stop: Optional[str] = None,
+    rz_cap: Optional[float] = None,
 ):
     """PCG (or flexible CG) on ``K x = b`` preconditioned by one V-cycle.
 
     The hierarchy must already hold ``K``'s values (``update_values``).
     Iterates in ``K``'s precision.  Stops when ``‖r‖ ≤ tol ‖b‖`` (recursive
     residual), or ``‖r‖ ≤ tol ‖b − K x₀‖`` with ``relative_to_initial`` (AMGX's
-    ``RELATIVE_INI``).  Returns ``(x, iterations, true_relative_residual)``,
-    the last relative to ``‖b‖``.  ``info`` (a dict) receives ``converged``,
-    ``recursive_rel`` and ``target_rel``.
+    ``RELATIVE_INI``).  With ``stop="rz"`` (default ``opts.stop``) it stops
+    when ``rᵀz ≤ tol r₀ᵀz₀`` instead (``GMGOptions.stop``; from a given
+    ``x0`` at most tol bᵀM⁻¹b, the zero start's; ``relative_to_initial``
+    does not apply), and with ``rz_cap`` (default ``opts.rz_cap``) also at
+    ``‖r‖ ≤ rz_cap ‖b‖``.  Returns ``(x, iterations,
+    true_relative_residual)``, the last relative to ``‖b‖``.  ``info`` (a
+    dict) receives ``converged``, ``recursive_rel`` and ``target_rel``
+    (``tol`` relative to r₀ᵀz₀ with ``"rz"``), and with ``"rz"`` also
+    ``stop``, ``rz_rel`` (the last tested rᵀz / the reference) and ``rz_cap``.
     """
     opts = hierarchy.opts
     tol = opts.tol if tol is None else tol
     maxiter = opts.maxiter if maxiter is None else maxiter
     krylov = krylov or opts.krylov
+    stop = stop or getattr(opts, "stop", "residual")
+    if stop not in ("residual", "rz"):
+        raise ValueError(f"stop must be 'residual' or 'rz', got {stop!r}")
+    if stop == "rz":
+        rz_cap = getattr(opts, "rz_cap", None) if rz_cap is None else rz_cap
+        return _solve_gmg_rz(K, b, hierarchy, tol, maxiter, x0, krylov, history, info, rz_cap)
     dev = hierarchy.device
     n = K.nrow
     vec = b.dtype
@@ -2238,6 +2396,96 @@ def solve_gmg(
     true_res = math.sqrt(float(wp.utils.array_inner(rt, rt))) / bnorm
     if info is not None:
         info.update(converged=bool(rnorm <= target), recursive_rel=rnorm / bnorm, target_rel=target / bnorm)
+    return x, it, true_res
+
+
+def _solve_gmg_rz(K, b, hierarchy, tol, maxiter, x0, krylov, history, info, rz_cap=None):
+    """:func:`solve_gmg` with ``stop="rz"``: ``rᵀz ≤ tol r₀ᵀz₀`` (and ``‖r‖ ≤
+    rz_cap ‖b‖``), tested after the V-cycle of each new residual
+    (``GMGOptions.stop``)."""
+    dev = hierarchy.device
+    n = K.nrow
+    vec = b.dtype
+    sc = _scalar_of(vec)
+    x = wp.zeros(n, dtype=vec, device=dev) if x0 is None else wp.clone(x0)
+    r = wp.clone(b)
+    if x0 is not None:
+        bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
+    bnorm = math.sqrt(float(wp.utils.array_inner(b, b)))
+    if bnorm == 0.0:
+        if info is not None:
+            info.update(converged=True, recursive_rel=0.0, target_rel=tol, stop="rz", rz_rel=0.0, rz_cap=rz_cap)
+        return x, 0, 0.0
+    rr_cap = math.inf if rz_cap is None else (rz_cap * bnorm) ** 2
+    rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
+    if history is not None:
+        history.append(rnorm / bnorm)
+    ref = None
+    if x0 is not None:
+        # The reference is at most the zero start's r₀ᵀz₀ = bᵀM⁻¹b (libuipc
+        # starts from x = 0): relative to a warm residual far from the solution
+        # alone the test passes early (a stiff sphere: after 3 iterations at
+        # ‖b − Kx‖ = 6.4 ‖b‖).  A good warm start keeps its own, smaller
+        # reference (bᵀM⁻¹b alone: sphere_roll +25 % Newton iterations).  One
+        # more V-cycle per warm-started solve.
+        zb = wp.zeros_like(b)
+        hierarchy.vcycle(b, zb)
+        ref = float(wp.utils.array_inner(b, zb))
+        if not ref > 0.0:
+            raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (b·M⁻¹b = {ref:.3e})")
+    if krylov == "cg":
+        g = _PCGGraph.get(hierarchy, K, vec, rz=True)
+        if g is not None:
+            it, rnorm, conv, rz_rel = g.solve(hierarchy, x, r, tol, maxiter, rnorm, bnorm, history, ref, rr_cap)
+        else:
+            work = _pcg_work(n, vec, dev, rz=True)
+            _set_rz_test(work, r, tol, ref, rr_cap)
+            it, rnorm, conv, rz_rel = _pcg_loop_rz(
+                lambda first: _pcg_iteration(hierarchy, K, x, r, work, first), work[7],
+                maxiter, rnorm, bnorm, history, ref)
+    else:  # flexible CG, the scalars on the host
+        z, p, q, r_old = (wp.zeros_like(r) for _ in range(4))
+        it, rz, rz0 = 0, None, None
+        conv = rnorm == 0.0
+        rz_rel = 0.0 if conv else float("nan")
+        while not conv and it < maxiter:
+            hierarchy.vcycle(r, z)
+            rz_new = float(wp.utils.array_inner(r, z))
+            if rz is None:
+                if not rz_new > 0.0:
+                    raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
+                rz0 = rz_new if ref is None else min(rz_new, ref)
+            rz_rel = rz_new / rz0
+            if abs(rz_new) <= tol * rz0 and rnorm * rnorm <= rr_cap:
+                conv = True
+                break
+            if not rz_new > 0.0:
+                raise IndefinitePreconditioner(f"GMG preconditioner is not positive definite (r·z = {rz_new:.3e})")
+            if rz is None:
+                wp.copy(p, z)
+            else:
+                wp.launch(_k_sub, dim=n, inputs=[q, r, r_old], device=dev)
+                beta = float(wp.utils.array_inner(z, q)) / rz
+                wp.launch(_k_pcg_dir, dim=n, inputs=[p, z, sc(beta)], device=dev)
+            rz = rz_new
+            hierarchy._mv(K, p, q, 1.0, 0.0)
+            pq = float(wp.utils.array_inner(p, q))
+            if pq <= 0.0:
+                raise RuntimeError(f"K is not positive definite on the search direction (p·Kp = {pq:.3e})")
+            alpha = float(wp.utils.array_inner(p, r)) / pq
+            wp.copy(r_old, r)
+            wp.launch(_k_pcg_update, dim=n, inputs=[x, r, p, q, sc(alpha)], device=dev)
+            rnorm = math.sqrt(float(wp.utils.array_inner(r, r)))
+            it += 1
+            conv = rnorm == 0.0
+            if history is not None:
+                history.append(rnorm / bnorm)
+    rt = wp.clone(b)
+    bsr_mv(K, x, rt, alpha=-1.0, beta=1.0)
+    true_res = math.sqrt(float(wp.utils.array_inner(rt, rt))) / bnorm
+    if info is not None:
+        info.update(converged=bool(conv), recursive_rel=rnorm / bnorm, target_rel=tol, stop="rz", rz_rel=rz_rel,
+                    rz_cap=rz_cap)
     return x, it, true_res
 
 
@@ -2439,7 +2687,9 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                 xx = wp.empty(len(x0), dtype=vec, device=x0.device)
                 wp.utils.array_cast(in_array=x0, out_array=xx)
         tol = cache["tol"]
-        if tol is None:
+        if tol is None and h.opts.stop == "rz":
+            tol = 1e-4  # rᵀz ≤ 1e-4 r₀ᵀz₀, libuipc's (GMGOptions.stop)
+        elif tol is None:
             tol = 1e-6 if outer == wp.float64 else 5e-6
         t0 = time.perf_counter()
         escalated = False

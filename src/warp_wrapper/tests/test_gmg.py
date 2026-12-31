@@ -335,6 +335,155 @@ def test_f32_hierarchy_under_f64_krylov(cuts):
     assert res < 2e-8 and its <= 25, (its, res)
 
 
+def _rz_rel(h, K, b, x, rz0):
+    """r·M⁻¹r / rz0 of the true residual r = b − K x (one V-cycle)."""
+    r = wp.clone(b)
+    bsr_mv(K, x, r, alpha=-1.0, beta=1.0)
+    z = wp.zeros_like(r)
+    h.vcycle(r, z)
+    return float(wp.utils.array_inner(r, z)) / rz0
+
+
+@pytest.mark.parametrize("prec,krylov", [("f64", "cg"), ("f64", "fcg"), ("f32", "cg")])
+def test_pcg_rz_stop(cuts, prec, krylov):
+    """``stop="rz"`` (libuipc's test, rᵀz ≤ tol r₀ᵀz₀): the iterate it returns
+    passes the test and the one before does not; CG's iterates are the
+    residual test's bit for bit (the same updates, only the test differs);
+    ``GMGOptions(stop="rz")`` gives the same as the argument."""
+    s = box_system(cuts["corner_d6"], device=DEV, precision=prec, fixed_face="x1")
+    h = _hierarchy(s)
+    K, b = s["K"], s["b"]
+    tol = 1e-4
+    z0 = wp.zeros_like(b)
+    h.vcycle(b, z0)
+    rz0 = float(wp.utils.array_inner(b, z0))
+    info = {}
+    x, its, res = solve_gmg(K, b, h, tol=tol, maxiter=100, krylov=krylov, stop="rz", info=info)
+    assert info["converged"] and info["stop"] == "rz" and info["rz_rel"] <= tol, info
+    assert 2 <= its <= 15, its
+    slack = 1e-3 if prec == "f64" else 1e-1  # recursive vs true residual
+    assert _rz_rel(h, K, b, x, rz0) <= tol * (1 + slack)
+    info1 = {}
+    x1, its1, _ = solve_gmg(K, b, h, tol=tol, maxiter=its - 1, krylov=krylov, stop="rz", info=info1)
+    assert its1 == its - 1 and not info1["converged"] and info1["rz_rel"] > tol, info1
+    assert _rz_rel(h, K, b, x1, rz0) > tol * (1 - slack)
+    # iterates: the residual test's after the same number of iterations
+    xr, itsr, _ = solve_gmg(K, b, h, tol=1e-30, maxiter=its, krylov=krylov)
+    assert itsr == its
+    if krylov == "cg":
+        assert torch.equal(wp.to_torch(x), wp.to_torch(xr))
+    else:
+        assert torch.allclose(wp.to_torch(x), wp.to_torch(xr), rtol=1e-12, atol=1e-14)
+    h2 = _hierarchy(s, stop="rz", krylov=krylov)
+    x2, its2, _ = solve_gmg(K, b, h2, tol=tol, maxiter=100)
+    assert its2 == its and torch.equal(wp.to_torch(x2), wp.to_torch(x))
+    with pytest.raises(ValueError):
+        GMGOptions(stop="energy")
+
+
+@pytest.mark.parametrize("krylov", ["cg", "fcg"])
+def test_pcg_rz_stop_warm_start_far_from_solution(cuts, krylov):
+    """A warm start far from the solution (x₀ = −10 x*, ‖b − K x₀‖ = 11 ‖b‖):
+    the "rz" test's reference is at most the zero start's r₀ᵀz₀ = bᵀM⁻¹b, as
+    libuipc (which starts from 0), so the result is as accurate as the zero
+    start's.  Relative to the warm residual's r₀ᵀz₀ (121× bᵀM⁻¹b) the test
+    would pass at an iterate ~100× less accurate.  A warm start near the
+    solution keeps its own, smaller reference (more accurate than the zero
+    start's result)."""
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s)
+    K, b = s["K"], s["b"]
+    tol = 1e-4
+    z0 = wp.zeros_like(b)
+    h.vcycle(b, z0)
+    rzb = float(wp.utils.array_inner(b, z0))
+    xs, _, _ = solve_gmg(K, b, h, tol=1e-12, maxiter=200, krylov=krylov)
+    x0 = wp.from_torch(-10.0 * wp.to_torch(xs), dtype=b.dtype)
+    info = {}
+    x, its, res = solve_gmg(K, b, h, tol=tol, maxiter=100, krylov=krylov, stop="rz", x0=x0, info=info)
+    assert info["converged"] and info["rz_rel"] <= tol, info
+    assert _rz_rel(h, K, b, x, rzb) <= tol * (1 + 1e-3)
+    _, its_zero, res_zero = solve_gmg(K, b, h, tol=tol, maxiter=100, krylov=krylov, stop="rz")
+    assert its >= its_zero and res <= 2 * res_zero, (its, its_zero, res, res_zero)
+    # the warm residual's reference would accept ~121× more r·z
+    rz_warm0 = _rz_rel(h, K, b, x0, 1.0)
+    assert rz_warm0 > 100 * rzb
+    x_near = wp.from_torch(0.999 * wp.to_torch(xs), dtype=b.dtype)
+    rz_near0 = _rz_rel(h, K, b, x_near, 1.0)
+    assert rz_near0 < 1e-3 * rzb
+    info = {}
+    xn, its_near, res_near = solve_gmg(K, b, h, tol=tol, maxiter=100, krylov=krylov, stop="rz", x0=x_near, info=info)
+    assert info["converged"] and _rz_rel(h, K, b, xn, rz_near0) <= tol * (1 + 1e-2)
+    assert res_near < 0.1 * res_zero, (its_near, its_zero, res_near, res_zero)
+
+
+@pytest.mark.parametrize("krylov", ["cg", "fcg"])
+def test_pcg_rz_cap(cuts, krylov):
+    """``rz_cap``: the "rz" test also asks ‖r‖ ≤ rz_cap ‖b‖.  A nearly
+    incompressible box (ν = 0.499) under gravity: rᵀz alone passes at
+    ‖r‖ > ‖b‖; with the cap CG goes on (the same iterates, CG's bit for bit)
+    until ‖r‖ ≤ 0.5 ‖b‖; a cap already met changes nothing;
+    ``GMGOptions(rz_cap=...)`` is the default of the argument."""
+    s = box_system(cuts["uniform_d4"], nu=0.499, device=DEV, fixed_face="x1", rhs="gravity")
+    h = _hierarchy(s)
+    K, b = s["K"], s["b"]
+    info0, info1 = {}, {}
+    x0, its0, res0 = solve_gmg(K, b, h, tol=1e-4, maxiter=100, krylov=krylov, stop="rz", info=info0)
+    assert info0["converged"] and res0 > 1.0 and info0["rz_cap"] is None, (its0, res0)
+    x1, its1, res1 = solve_gmg(K, b, h, tol=1e-4, maxiter=100, krylov=krylov, stop="rz", rz_cap=0.5, info=info1)
+    assert info1["converged"] and info1["recursive_rel"] <= 0.5 and its1 > its0, (its0, its1, info1)
+    assert res1 <= 0.5 * (1 + 1e-6) and info1["rz_rel"] <= 1e-4 and info1["rz_cap"] == 0.5
+    xr, itsr, _ = solve_gmg(K, b, h, tol=1e-30, maxiter=its1, krylov=krylov)
+    assert itsr == its1
+    if krylov == "cg":
+        assert torch.equal(wp.to_torch(x1), wp.to_torch(xr))
+    _, its2, _ = solve_gmg(K, b, h, tol=1e-4, maxiter=its1 - 1, krylov=krylov, stop="rz", rz_cap=0.5, info=info1)
+    assert its2 == its1 - 1 and not info1["converged"]
+    x3, its3, _ = solve_gmg(K, b, h, tol=1e-4, maxiter=100, krylov=krylov, stop="rz", rz_cap=10.0)
+    assert its3 == its0 and torch.equal(wp.to_torch(x3), wp.to_torch(x0))
+    h2 = _hierarchy(s, stop="rz", rz_cap=0.5, krylov=krylov)
+    x4, its4, _ = solve_gmg(K, b, h2, tol=1e-4, maxiter=100)
+    assert its4 == its1 and torch.equal(wp.to_torch(x4), wp.to_torch(x1))
+    with pytest.raises(ValueError):
+        GMGOptions(rz_cap=0.0)
+
+
+def test_glue_solve_rz_stop(cuts):
+    """The glue (``gmg.solve``) with ``gmg_options={"stop": "rz"}``: tol
+    defaults to 1e-4 on rᵀz, the history records the test; a stale light
+    update that does not converge within maxiter is refreshed and retried as
+    under the residual test."""
+    import core.gmg as gm
+
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    h = _hierarchy(s, stop="rz")
+
+    def cache_of(h, maxiter=200):
+        return dict(field_ref=lambda: None, hierarchy=h, options={"stop": "rz"}, tol=None, maxiter=maxiter,
+                    fallback="amgx", refresh_every=8, disabled=None, update_count=1, K_outer=None,
+                    timings={}, last={}, history=[])
+
+    cache = cache_of(h)
+    x = gm.solve(s["K"], s["b"], cache)
+    last = cache["last"]
+    assert x is not None and last["converged"] and last["stop"] == "rz", last
+    assert last["target_rel"] == 1e-4 and last["rz_rel"] <= 1e-4
+    _, its_res, _ = solve_gmg(s["K"], s["b"], h, tol=1e-6, maxiter=200, relative_to_initial=True, stop="residual")
+    assert last["iterations"] < its_res, (last["iterations"], its_res)
+    # light-update retry: a light update whose solve does not converge
+    full_its = last["iterations"]
+    cache = cache_of(h, maxiter=max(full_its - 1, 1))
+    cache["last_light"] = True
+    calls = []
+    upd = gm.update
+    try:
+        gm.update = lambda c, K, **kw: calls.append(kw) or upd(c, K, **kw)
+        assert gm.solve(s["K"], s["b"], cache) is None  # still short of maxiter after the refresh
+    finally:
+        gm.update = upd
+    assert cache["light_retries"] == 1 and calls == [dict(full=True)], (cache.get("light_retries"), calls)
+
+
 def test_warp_cg_with_preconditioner(cuts):
     from warp.optim.linear import aslinearoperator, cg
 
@@ -814,3 +963,70 @@ def test_pcg_iteration_graph_is_bit_identical_gpu(cuts, prec):
     assert not h._coarse_in_graph() and len(h._graph) == 2
     assert h._timings["pcg_graph_captures"] == 1
     assert torch.equal(got[0], ref[0]) and got[1:5] == ref[1:5]
+
+
+def test_pcg_loop_rz_zero_first_rz_is_a_breakdown():
+    """A first r·z of exactly 0 with r ≠ 0 passes |r·z| ≤ tol·0 on the device,
+    but is a preconditioner breakdown (``IndefinitePreconditioner``, as the
+    residual test raises), not a converged solve or a division by zero."""
+    import core.gmg as gm
+
+    st = wp.array([0.0, 1.0, 1.0, 1.0], dtype=wp.float64, device="cpu")  # r·z, p·Kp, r·r, passed
+    with pytest.raises(gm.IndefinitePreconditioner):
+        gm._pcg_loop_rz(lambda first: None, st, 10, 1.0, 1.0, None)
+    st = wp.array([-1e-3, 1.0, 1.0, 0.0], dtype=wp.float64, device="cpu")
+    with pytest.raises(gm.IndefinitePreconditioner):
+        gm._pcg_loop_rz(lambda first: None, st, 10, 1.0, 1.0, None)
+
+
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_pcg_rz_graph_is_bit_identical_gpu(cuts, prec):
+    """``stop="rz"`` on the PCG graph gives the op-by-op loop's iterates bit for
+    bit (also from x0 and when stopped by maxiter); switching the test on one
+    hierarchy recaptures, and the residual test's results are unchanged by a
+    solve with the other test in between."""
+    import core.gmg as gm
+
+    dev = "cuda:0"
+    cut = box_cut(depth=6, base_level=2, toward="edge", width=2.0, device=dev)
+    s = box_system(cut, device=dev, precision=prec, fixed_face="x1")
+    h = GMGHierarchy(GMGOptions(), device=dev)
+    h.setup_topology(cut, s["free"])
+    h.update_values(s["K"])
+    tdt = torch.float64 if prec == "f64" else torch.float32
+    x0 = wp.from_torch((0.01 * torch.ones(h.levels[0].n, 3, dtype=tdt, device=dev)
+                        * s["free"].to(dev).to(tdt)).contiguous(), dtype=s["b"].dtype)
+
+    def run(graph, stop, **kw):
+        h._pcg_graph_off = not graph
+        hist, info = [], {}
+        kw.setdefault("tol", 1e-4 if stop == "rz" else (1e-8 if prec == "f64" else 1e-5))
+        x, its, res = solve_gmg(s["K"], s["b"], h, maxiter=kw.pop("maxiter", 100), history=hist, info=info,
+                                stop=stop, **kw)
+        return wp.to_torch(x).clone(), its, res, hist, info
+
+    res_ref = run(False, "residual")
+    run(True, "rz")  # first solve with this K and test: op by op
+    assert h._pcg_graph is None
+    for kw in ({}, dict(x0=x0), dict(rz_cap=1e-3), dict(x0=x0, rz_cap=1e-3), dict(tol=2.0, rz_cap=1e-3),
+               dict(tol=1e-30, maxiter=3)):
+        ref = run(False, "rz", **dict(kw))
+        for _ in range(2):
+            got = run(True, "rz", **dict(kw))
+            assert isinstance(h._pcg_graph, gm._PCGGraph) and h._pcg_graph.key[-1] == "rz"
+            assert torch.equal(got[0], ref[0])
+            assert got[1:5] == ref[1:5]
+        if not kw:
+            assert ref[4]["converged"] and ref[4]["rz_rel"] <= 1e-4 and ref[1] >= 2
+            its_rz = ref[1]
+        if kw == dict(rz_cap=1e-3):  # the cap bites: more iterations, ‖r‖ under it
+            assert ref[4]["converged"] and ref[4]["recursive_rel"] <= 1e-3 and ref[1] > its_rz, (ref[1], its_rz)
+        if kw == dict(tol=2.0, rz_cap=1e-3):  # r·z passes at once, the cap on the initial r·r does not
+            assert ref[4]["converged"] and ref[4]["recursive_rel"] <= 1e-3 and ref[1] >= 1, ref[1]
+    assert ref[1] == 3 and not ref[4]["converged"]
+    caps = h._timings["pcg_graph_captures"]
+    got = run(True, "residual")  # back to the residual test: another capture, the same results
+    got = run(True, "residual")
+    assert h._timings["pcg_graph_captures"] == caps + 1 and h._pcg_graph.key[-1] != "rz"
+    assert torch.equal(got[0], res_ref[0]) and got[1:5] == res_ref[1:5]
