@@ -839,6 +839,46 @@ def test_lanczos_device_scalars_match_the_host_loop_gpu(prec):
     dev = "cuda:0"
     _check_lanczos_device_scalars(box_cut(depth=6, base_level=2, toward="corner", width=2.0, device=dev), dev, prec)
 
+@pytest.mark.skipif(not os.environ.get("MF_RUN_GPU"), reason="GPU: set MF_RUN_GPU=1 and use the GPU gate")
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_lanczos_recorded_launches_match_the_plain_loop_gpu(prec):
+    """On a GPU the Lanczos loop replays recorded launches (Warp's bsr_mv
+    kernel, the native inner products into slots of the scalar buffer, the
+    indexed axpy and direction kernels): the same λmax and Ritz vector, bit
+    for bit, as the loop of wp.launch / bsr_mv / array_inner calls."""
+    from warp.sparse import bsr_get_diag
+
+    dev = "cuda:0"
+    cut = box_cut(depth=6, base_level=2, toward="corner", width=2.0, device=dev)
+    s = box_system(cut, device=dev, fixed_face="x1")
+    h = GMGHierarchy(GMGOptions(coarse_max_dofs=200, precision=prec), device=dev)
+    h.setup_topology(s["cut"], s["free"])
+    h.update_values(s["K"])
+    used = []
+    orig = GMGHierarchy._lanczos_launches
+
+    def spy(self, *a):
+        r = orig(self, *a)
+        used.append(r is not None)
+        return r
+
+    for lev in h.levels[:-1]:
+        diag = bsr_get_diag(lev.A)
+        for steps in (None, 10, 3):
+            ritz0 = lev.ritz.clone()
+            h._lanczos_launches = lambda *a: None
+            lam_ref = h._lanczos_lambda_max(lev, diag, steps=steps)
+            ritz_ref = lev.ritz
+            del h._lanczos_launches
+            lev.ritz = ritz0
+            h._lanczos_launches = spy.__get__(h)
+            lam = h._lanczos_lambda_max(lev, diag, steps=steps)
+            del h._lanczos_launches
+            assert lam == lam_ref, (prec, lev.level, steps, lam, lam_ref)
+            assert torch.equal(lev.ritz, ritz_ref), (prec, lev.level, steps)
+    assert used and all(used)
+
+
 def _with_contact_block(s, elem, k=1e3):
     """K + k (w wᵀ ⊗ n nᵀ) on the corners of one element: a contact vertex
     inside it pressed along n (Eᵀ H E of a vertex-plane pair), the top mode
@@ -1617,3 +1657,187 @@ def test_f32_under_f64_on_the_gpu_kernels():
         x2, its2, res2 = solve_gmg(s["K"], s["b"], h, tol=1e-8, maxiter=200)
         assert its2 == its[prec] and res2 < 2e-8
     assert its["f32"] <= 1.25 * its["f64"] + 1, its
+
+
+# -- host-lean constructions: the matrices Warp's routines build, bit for bit ------------------------
+
+
+def _bsr_state(M, values=True):
+    nnz = M.nnz_sync()
+    off = wp.to_torch(M.offsets)[: M.nrow + 1].cpu()
+    st = [M.nrow, M.ncol, nnz, M.values.dtype, M.row_counts is None, off, wp.to_torch(M.columns)[:nnz].cpu()]
+    if values:
+        st.append(wp.to_torch(M.values)[:nnz].cpu())
+    return st
+
+
+def _same_state(a, b):
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        if isinstance(x, torch.Tensor):
+            assert x.dtype == y.dtype and x.shape == y.shape and torch.equal(x, y)
+            if x.is_floating_point():
+                assert torch.equal(torch.signbit(x), torch.signbit(y))
+        else:
+            assert x == y
+
+
+def _box_hierarchy(dev, name, prec="f64", **opts):
+    cut = box_cut(device=dev, **CASES[name])
+    s = box_system(cut, device=dev, precision=prec, fixed_face="x1")
+    o = dict(coarse_max_dofs=200)
+    o.update(opts)
+    h = GMGHierarchy(GMGOptions(**o), device=dev)
+    h.setup_topology(s["cut"], s["free"])
+    h.update_values(s["K"])
+    return h
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+@pytest.mark.parametrize("name,skip", [("uniform_d4", None), ("corner_d6", None), ("corner_weak_d6", 0.6)])
+def test_compact_transfers_equal_warp(dev, name, skip):
+    """``_build_transfers``' compact P and R (one-step chains) are what
+    ``bsr_set_from_triplets`` and ``bsr_transposed`` make of the chain."""
+    from warp.sparse import bsr_mm, bsr_transposed
+
+    from core.gmg import _types, bsr_from_torch
+
+    h = _box_hierarchy(dev, name, skip_weak_ratio=skip)
+    scalar, vec, mat, tdt = _types(h._precision)
+    for lev in h.levels[:-1]:
+        P = None
+        for fr, fc, wv, nf, nc in lev._chain:
+            step = bsr_from_torch(nf, nc, fr, fc, torch.diag_embed(wv.to(tdt)), mat, h.device)
+            P = step if P is None else bsr_mm(P, step)
+        _same_state(_bsr_state(lev.P), _bsr_state(P))
+        _same_state(_bsr_state(lev.R), _bsr_state(bsr_transposed(P)))
+
+
+def _structural_count(x, y):
+    from core.gmg import bsr_to_torch
+
+    xr, xc, _ = bsr_to_torch(x)
+    yr, yc, _ = bsr_to_torch(y)
+    keys = set()
+    yrow = {}
+    for r_, c_ in zip(yr.tolist(), yc.tolist()):
+        yrow.setdefault(r_, []).append(c_)
+    for r_, k in zip(xr.tolist(), xc.tolist()):
+        keys.update(r_ * y.ncol + c_ for c_ in yrow.get(k, ()))
+    return len(keys)
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_product_pattern_equals_bsr_mm(dev, prec):
+    """``bsr_product_pattern`` is ``bsr_mm``'s pattern and block type, rows
+    that ``bsr_mm`` fills over their whole column range included (more
+    product terms than columns in the range), with zero values."""
+    from warp.sparse import bsr_mm
+
+    from core.gmg import bsr_product_pattern
+
+    h = _box_hierarchy(dev, "uniform_d4", prec)
+    wider = 0
+    for f, c in zip(h.levels[:-1], h.levels[1:]):
+        for x, y in ((f.A, f.P), (f.R, f.AP), (f.P, c.A)):
+            ref, new = bsr_mm(x, y), bsr_product_pattern(x, y)
+            _same_state(_bsr_state(new, values=False), _bsr_state(ref, values=False))
+            assert not bool(wp.to_torch(new.values).any())
+            if dev == "cpu" and x is f.A:
+                wider += ref.nnz_sync() > _structural_count(x, y)
+    assert dev != "cpu" or wider > 0  # the whole-range rows occur
+
+
+@pytest.mark.parametrize("dev", _DEVS)
+@pytest.mark.parametrize("prec", ["f64", "f32"])
+def test_bsr_dense_equals_index_put(dev, prec):
+    """``_bsr_dense`` (one Warp thread per block row) equals the blocks
+    added into a zero matrix by ``index_put_(accumulate=True)``."""
+    from core.gmg import bsr_to_torch
+
+    h = _box_hierarchy(dev, "corner_d6", prec)
+    for M in (h.levels[-1].A, h.levels[-2].P):
+        rows, cols, vals = bsr_to_torch(M)
+        br, bc = M.block_shape
+        D = torch.zeros(M.nrow, M.ncol, br, bc, dtype=torch.float64, device=vals.device)
+        D.index_put_((rows, cols), vals.to(torch.float64).reshape(-1, br, bc), accumulate=True)
+        ref = D.permute(0, 2, 1, 3).reshape(M.nrow * br, M.ncol * bc)
+        new = _bsr_dense(M)
+        assert new.shape == ref.shape and torch.equal(new, ref) and torch.equal(torch.signbit(new), torch.signbit(ref))
+
+
+# ---------------------------------------------------------------------------
+# Symbolic phase: the compact coarse pattern, the masked float32 cast of K
+# ---------------------------------------------------------------------------
+
+
+def _pattern(A):
+    from core.gmg import bsr_to_torch as _b2t
+
+    r, c, _ = _b2t(A)
+    return r.cpu(), c.cpu()
+
+
+def _symbolic_state(h):
+    out = []
+    for c in h.levels[1:]:
+        r, cc = _pattern(c.A)
+        out.append((r, cc, wp.to_torch(c.diag_idx).cpu().clone(), wp.to_torch(c.tpos).cpu().clone(),
+                    wp.to_torch(c.A.values)[: c.A.nnz].cpu().clone()))
+    return out
+
+
+def test_compact_coarse_pattern_equals_triplets(cuts, monkeypatch):
+    # The coarse pattern built from its sorted keys (bsr_from_compact) gives the
+    # hierarchy bsr_set_from_triplets gives from the same keys: patterns, the
+    # diagonal and transposed block positions, the coarse values bit for bit.
+    import core.gmg as gmg
+
+    s = box_system(cuts["corner_d6"], device=DEV, fixed_face="x1")
+    fast = _symbolic_state(_hierarchy(s))
+    assert len(fast) >= 2
+
+    used = []
+    compact = gmg.bsr_from_compact
+
+    def by_triplets(nrow, ncol, offsets, cols, vals, block_type, device):
+        if vals is not None:  # the transfers' compact arrays: not a pattern
+            return compact(nrow, ncol, offsets, cols, vals, block_type, device)
+        used.append(nrow == ncol)  # square: a coarse operator; else an A P pattern
+        counts = (offsets[1:] - offsets[:-1]).long()
+        rows = torch.repeat_interleave(torch.arange(nrow, device=offsets.device), counts)
+        return gmg.bsr_from_torch(nrow, ncol, rows, cols, None, block_type, device)
+
+    monkeypatch.setattr(gmg, "bsr_from_compact", by_triplets)
+    ref = _symbolic_state(_hierarchy(s))
+    assert sum(used) == len(fast)  # every coarse level took the patched path
+    assert len(ref) == len(fast)
+    for u, v in zip(fast, ref):
+        for x, y in zip(u, v):
+            assert x.shape == y.shape and torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+
+
+def test_masked_f32_cast_of_k_equals_a_fresh_copy(cuts, monkeypatch):
+    # A float32 hierarchy under a float64 K: when K's pattern is unchanged the
+    # cast is assigned on the kept pattern; its values equal a fresh cast copy.
+    import core.gmg as gmg
+    from warp.sparse import bsr_copy, bsr_scale
+
+    s = box_system(cuts["uniform_d4"], device=DEV, precision="f64")
+    h = _hierarchy(s, precision="f32")
+    A0 = h.levels[0].A
+    bsr_scale(s["K"], 1.75)
+    topo = []
+    assign = gmg.bsr_assign
+    monkeypatch.setattr(gmg, "bsr_assign", lambda **kw: (topo.append(kw.get("topology")), assign(**kw))[1])
+    h.update_values(s["K"])
+    assert topo == ["masked"]
+    assert h.levels[0].A is A0  # kept, values assigned in place
+    ref = bsr_copy(s["K"], scalar_type=wp.float32)
+    ra, ca = _pattern(A0)
+    rr, cr = _pattern(ref)
+    assert torch.equal(ra, rr) and torch.equal(ca, cr)
+    a = wp.to_torch(A0.values)[: A0.nnz].contiguous().view(torch.uint8)
+    b = wp.to_torch(ref.values)[: ref.nnz].contiguous().view(torch.uint8)
+    assert torch.equal(a, b)

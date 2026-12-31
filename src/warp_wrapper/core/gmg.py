@@ -132,6 +132,7 @@ from warp.sparse import (
     bsr_block_index,
     bsr_copy,
     bsr_get_diag,
+    bsr_matrix_t,
     bsr_mm,
     bsr_mv,
     bsr_row_index,
@@ -589,6 +590,21 @@ def _k_axpy_dev(y: wp.array(dtype=Any), x: wp.array(dtype=Any), num: wp.array(dt
 
 
 @wp.kernel(enable_backward=False)
+def _k_axpy_dev_at(y: wp.array(dtype=Any), x: wp.array(dtype=Any), s: wp.array(dtype=Any), num: int, den: int):
+    # ``_k_axpy_dev`` with the scalars at s[num] and s[den] (the same operations: the same result bit for bit)
+    i = wp.tid()
+    alpha = -(s[num] / s[den])
+    y[i] = y[i] + alpha * x[i]
+
+
+@wp.kernel(enable_backward=False)
+def _k_pcg_dir_dev_at(p: wp.array(dtype=Any), z: wp.array(dtype=Any), s: wp.array(dtype=Any), rz: int, rz_old: int):
+    # ``_k_pcg_dir_dev`` with the scalars at s[rz] and s[rz_old]
+    i = wp.tid()
+    p[i] = z[i] + (s[rz] / s[rz_old]) * p[i]
+
+
+@wp.kernel(enable_backward=False)
 def _k_sub(out: wp.array(dtype=Any), a: wp.array(dtype=Any), b: wp.array(dtype=Any)):
     i = wp.tid()
     out[i] = a[i] - b[i]
@@ -877,11 +893,21 @@ def bsr_from_compact(nrow, ncol, offsets, cols, vals, block_type, device) -> Bsr
     unique, as ``bsr_set_from_triplets`` leaves them): ``offsets [nrow + 1]``
     and ``cols [nnz]`` torch integer tensors, ``vals`` torch blocks
     ``[nnz, br, bc]`` or None (zeros).  No sort, no host read: the arrays are
-    the matrix's own (int32 copies)."""
-    A = bsr_zeros(nrow, ncol, block_type, device=device)
+    the matrix's own (int32 copies).  The matrix object is made directly
+    (``bsr_zeros``' struct type, kept per block type), not by ``bsr_zeros``,
+    whose placeholder arrays it would replace at once."""
+    st = _BSR_STRUCTS.get(block_type)
+    if st is None:
+        st = _BSR_STRUCTS[block_type] = bsr_matrix_t(block_type)
+    A = st()
+    A.nrow, A.ncol, A.nnz = int(nrow), int(ncol), 0
+    A.row_counts = None
     nnz = int(cols.numel())
     A.offsets = wp.from_torch(offsets.to(torch.int32).contiguous(), dtype=wp.int32)
-    A.columns = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32) if nnz else A.columns
+    if nnz:
+        A.columns = wp.from_torch(cols.to(torch.int32).contiguous(), dtype=wp.int32)
+    else:
+        A.columns = wp.empty(shape=(0,), dtype=int, device=device)
     if vals is not None and nnz:
         A.values = wp.from_torch(vals.contiguous(), dtype=block_type)
     else:
@@ -890,14 +916,226 @@ def bsr_from_compact(nrow, ncol, offsets, cols, vals, block_type, device) -> Bsr
     return A
 
 
-def _bsr_dense(A: BsrMatrix) -> torch.Tensor:
-    """Dense float64 torch matrix of a block BSR matrix (small sizes only)."""
+_BSR_STRUCTS = {}  # block type -> bsr_matrix_t(block type) (bsr_from_compact)
+
+
+def bsr_from_sorted_triplets(nrow, ncol, rows, cols, vals, block_type, device) -> BsrMatrix:
+    """``bsr_from_torch`` for triplets that are usually sorted by ``(row,
+    col)`` and unique (a prolongation's rows): then the compact arrays
+    themselves (``bsr_from_compact``: each block copied, what
+    ``bsr_set_from_triplets`` makes of them, without its sort and
+    read-back), else ``bsr_from_torch``.  One host read (the order test)."""
+    if rows.numel() == 0:
+        return bsr_from_torch(nrow, ncol, rows, cols, vals, block_type, device)
+    rows, cols = rows.long(), cols.long()
+    key = rows * ncol + cols
+    if not bool((key[1:] > key[:-1]).all()):
+        return bsr_from_torch(nrow, ncol, rows, cols, vals, block_type, device)
+    return bsr_from_compact(nrow, ncol, torch.searchsorted(rows, torch.arange(nrow + 1, device=rows.device)), cols,
+                            vals, block_type, device)
+
+
+def bsr_transposed_compact(A: BsrMatrix) -> BsrMatrix:
+    """``bsr_transposed(A)`` of a compact matrix: its blocks sorted by
+    ``(col, row)``, transposed, as the compact arrays of the transpose
+    (``bsr_from_compact``), with ``bsr_transposed``'s block type; the same
+    matrix bit for bit (each block transposed, times 1), without Warp's
+    transpose and allocations.  A padded matrix goes to ``bsr_transposed``."""
+    if A.row_counts is not None or A.block_shape == (1, 1):
+        return bsr_transposed(A)
     rows, cols, vals = bsr_to_torch(A)
+    perm = torch.argsort(cols * A.nrow + rows)
+    tr = cols[perm]
+    btype = wp.types.matrix(shape=A.block_shape[::-1], dtype=A.scalar_type)
+    return bsr_from_compact(A.ncol, A.nrow, torch.searchsorted(tr, torch.arange(A.ncol + 1, device=tr.device)),
+                            rows[perm], vals[perm].transpose(1, 2), btype, A.values.device)
+
+
+@wp.kernel(enable_backward=False)
+def _k_pp_count(x_offsets: wp.array(dtype=int), x_columns: wp.array(dtype=int), y_offsets: wp.array(dtype=int),
+                y_columns: wp.array(dtype=int), y_ncol: int, cnt: wp.array(dtype=wp.int64),
+                lo: wp.array(dtype=int)):
+    # One thread per row of x: the number of product terms and the column
+    # range they span, and the choice bsr_mm's counting kernel makes from
+    # them (more terms than columns in the range: the whole range).
+    row = wp.tid()
+    n = int(0)
+    min_col = y_ncol
+    max_col = int(0)
+    for xb in range(x_offsets[row], x_offsets[row + 1]):
+        xc = x_columns[xb]
+        b = y_offsets[xc]
+        e = y_offsets[xc + 1]
+        if e != b:
+            min_col = wp.min(y_columns[b], min_col)
+            max_col = wp.max(y_columns[e - 1], max_col)
+        n += e - b
+    span = wp.max(0, max_col - min_col + 1)
+    if n > span:
+        cnt[row] = wp.int64(span)
+        lo[row] = min_col
+    else:
+        cnt[row] = wp.int64(n)
+        lo[row] = -1
+
+
+@wp.kernel(enable_backward=False)
+def _k_pp_keys(x_offsets: wp.array(dtype=int), x_columns: wp.array(dtype=int), y_offsets: wp.array(dtype=int),
+               y_columns: wp.array(dtype=int), m: wp.int64, cnt: wp.array(dtype=wp.int64),
+               ends: wp.array(dtype=wp.int64), lo: wp.array(dtype=int), keys: wp.array(dtype=wp.int64)):
+    # The row's keys row * m + col: its column range, or every term's column.
+    row = wp.tid()
+    o = ends[row] - cnt[row]
+    r = wp.int64(row) * m
+    if lo[row] >= 0:
+        for t in range(int(cnt[row])):
+            keys[o + wp.int64(t)] = r + wp.int64(lo[row] + t)
+    else:
+        for xb in range(x_offsets[row], x_offsets[row + 1]):
+            xc = x_columns[xb]
+            for yb in range(y_offsets[xc], y_offsets[xc + 1]):
+                keys[o] = r + wp.int64(y_columns[yb])
+                o += wp.int64(1)
+
+
+def bsr_product_pattern(x: BsrMatrix, y: BsrMatrix) -> Optional[BsrMatrix]:
+    """A compact BSR matrix with the block pattern ``bsr_mm(x, y)`` gives
+    ``x y`` and zero values: per row the columns of its product terms, or,
+    when it has more terms than its columns' range spans, that whole range
+    (``bsr_mm``'s counting kernel: such rows get every block of the range,
+    zeros included); columns ascending and unique, ``bsr_mm``'s block type.
+    Without the product's values, Warp's work arrays and its triplet sort;
+    two host reads (the key count, the unique keys).  None for padded
+    operands (row counts) or an empty operand: ``bsr_mm`` then."""
+    if x.row_counts is not None or y.row_counts is not None or x.nrow == 0:
+        return None
+    if x.nnz_sync() == 0 or y.nnz_sync() == 0:
+        return None
+    dev = x.values.device
+    tdev = wp.device_to_torch(dev)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(tdev)) if dev.is_cuda else None
+    n, m = x.nrow, y.ncol
+    cnt = torch.empty(n, dtype=torch.int64, device=tdev)
+    lo = torch.empty(n, dtype=torch.int32, device=tdev)
+    ins = [x.offsets, x.columns, y.offsets, y.columns]
+    wp.launch(_k_pp_count, dim=n, device=dev, stream=stream,
+              inputs=ins + [m, _wt(cnt, wp.int64), _wt(lo, wp.int32)])
+    ends = torch.cumsum(cnt, 0)
+    total = int(ends[-1])
+    keys = torch.empty(max(total, 1), dtype=torch.int64, device=tdev)
+    wp.launch(_k_pp_keys, dim=n, device=dev, stream=stream,
+              inputs=ins + [m, _wt(cnt, wp.int64), _wt(ends, wp.int64), _wt(lo, wp.int32), _wt(keys, wp.int64)])
+    key = torch.unique(keys[:total])
+    rows = key // m
+    bs = (x.block_shape[0], y.block_shape[1])
+    btype = x.scalar_type if bs == (1, 1) else wp.types.matrix(shape=bs, dtype=x.scalar_type)
+    return bsr_from_compact(n, m, torch.searchsorted(rows, torch.arange(n + 1, device=tdev)), key - rows * m,
+                            None, btype, dev)
+
+
+def _pattern_product(x: BsrMatrix, y: BsrMatrix) -> BsrMatrix:
+    """``bsr_mm(x, y)``'s pattern and block type with zero values
+    (``bsr_product_pattern``), or ``bsr_mm(x, y)`` itself where that does
+    not apply: for a product whose values are written later (``A P`` of the
+    symbolic phase)."""
+    z = bsr_product_pattern(x, y)
+    return bsr_mm(x, y) if z is None else z
+
+
+def _bsr_mv_launch(A: BsrMatrix, x: wp.array, y: wp.array):
+    """A recorded launch (``wp.launch(record_cmd=True)``) of the kernel that
+    Warp's ``bsr_mv(A, x, y, alpha=1, beta=0)`` launches, with the same
+    arguments (the same product bit for bit), for a loop that repeats the
+    product on the same vectors without ``bsr_mv``'s checks and dispatch
+    (~0.1 ms of host time a call); None where ``bsr_mv`` would do something
+    else (aliased vectors, a non-CUDA device) or Warp's internals differ."""
+    try:
+        from warp._src.sparse import _vec_array_view, make_bsr_mv_kernel, make_bsr_mv_tiled_kernel
+    except ImportError:
+        return None
+    dev = A.values.device
+    if not isinstance(A, BsrMatrix) or not dev.is_cuda or x.ptr == y.ptr or x.device != dev or y.device != dev:
+        return None
+    br, bc = A.block_shape
+    try:
+        xv = _vec_array_view(x, A.scalar_type, expected_scalar_count=A.ncol * bc)
+        yv = _vec_array_view(y, A.scalar_type, expected_scalar_count=A.nrow * br)
+    except ValueError:
+        return None
+    alpha, beta = A.scalar_type(1.0), A.scalar_type(0.0)
+    # bsr_mv's choice (tile_size=0)
+    tile = 64
+    if A.nnz * A.block_size > 2 * tile * A.shape[0]:
+        return wp.launch(make_bsr_mv_tiled_kernel(tile), device=dev, dim=(A.nrow, br, tile), block_dim=tile,
+                         inputs=[alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, xv, beta, yv],
+                         record_cmd=True)
+    return wp.launch(make_bsr_mv_kernel(block_cols=bc), device=dev, dim=(A.nrow, br),
+                     inputs=[alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, xv, beta, yv],
+                     record_cmd=True)
+
+
+def _inner_at(a: wp.array, b: wp.array):
+    """``wp.utils.array_inner(a, b, out=s[k:k + 1])`` as a function ``f(s, k)``
+    calling Warp's native reduction directly (the same reduction, without the
+    checks and without making the slice ``s[k:k + 1]``); None on a non-CUDA
+    device or where Warp's internals differ.  ``a``, ``b``: contiguous
+    arrays of one dtype on one device; ``s``: a contiguous scalar array."""
+    if not a.device.is_cuda or a.device != b.device or a.size != b.size or not a.is_contiguous or not b.is_contiguous:
+        return None
+    from warp._src import context
+    from warp._src import types as wtypes
+
+    scalar = wtypes.type_scalar_type(a.dtype)
+    core_ = getattr(context.runtime, "core", None)
+    fn = getattr(core_, {wp.float32: "wp_array_inner_float_device", wp.float64: "wp_array_inner_double_device"}.get(
+        scalar, ""), None)
+    if fn is None or not wtypes.types_equal(a.dtype, b.dtype):
+        return None
+    count, ts = a.size, wtypes.type_size(a.dtype)
+    sa, sb = wtypes.type_size_in_bytes(a.dtype), wtypes.type_size_in_bytes(b.dtype)
+    ssz = wtypes.type_size_in_bytes(scalar)
+    pa, pb = a.ptr, b.ptr
+
+    def f(s: wp.array, k: int):
+        fn(pa, pb, s.ptr + k * ssz, count, sa, sb, ts)
+
+    return f
+
+
+@wp.kernel(enable_backward=False)
+def _k_bsr_dense(offsets: wp.array(dtype=int), row_counts: wp.array(dtype=int), has_rc: int,
+                 columns: wp.array(dtype=int), values: wp.array3d(dtype=Any), br: int, bc: int,
+                 out: wp.array2d(dtype=wp.float64)):
+    # One thread per block row: its blocks added (in float64) into the zero
+    # dense matrix, the sum index_put_(accumulate=True) forms.
+    r = wp.tid()
+    beg = offsets[r]
+    end = offsets[r + 1]
+    if has_rc != 0:
+        end = beg + row_counts[r]
+    for k in range(beg, end):
+        c = columns[k]
+        for a in range(br):
+            for b in range(bc):
+                out[r * br + a, c * bc + b] = out[r * br + a, c * bc + b] + wp.float64(values[k, a, b])
+
+
+def _bsr_dense(A: BsrMatrix) -> torch.Tensor:
+    """Dense float64 torch matrix of a block BSR matrix (small sizes only):
+    each block added into a zero matrix (one Warp thread per block row, on
+    torch's current stream), with no host read."""
     n, m = A.nrow, A.ncol
     br, bc = A.block_shape
-    D = torch.zeros(n, m, br, bc, dtype=torch.float64, device=vals.device)
-    D.index_put_((rows, cols), vals.to(torch.float64).reshape(-1, br, bc), accumulate=True)
-    return D.permute(0, 2, 1, 3).reshape(n * br, m * bc)
+    dev = A.offsets.device
+    tdev = wp.device_to_torch(dev)
+    D = torch.zeros(n * br, m * bc, dtype=torch.float64, device=tdev)
+    if n:
+        stream = wp.stream_from_torch(torch.cuda.current_stream(tdev)) if dev.is_cuda else None
+        rc = A.row_counts
+        wp.launch(_k_bsr_dense, dim=n, device=dev, stream=stream, inputs=[
+            A.offsets, A.offsets if rc is None else rc, int(rc is not None), A.columns, A.scalar_values, br, bc,
+            wp.from_torch(D, dtype=wp.float64)])
+    return D
 
 
 def _as_free_mask(free_mask, n, device) -> torch.Tensor:
@@ -943,11 +1181,16 @@ def slave_expansion(cut: OctreeCut):
     is_slave = torch.zeros(n, dtype=torch.bool, device=dev)
     is_slave[eh[:, 0]] = True
     is_slave[fh[:, 0]] = True
-    if int(is_slave.sum()) != eh.shape[0] + fh.shape[0]:
+    masters = torch.cat([eh[:, 1:].reshape(-1), fh[:, 1:].reshape(-1)])
+    # both checks in one read; the count sizes the non-slave list
+    n_slave, bad = torch.stack([is_slave.sum(), is_slave[masters].any().long()]).tolist()
+    if n_slave != eh.shape[0] + fh.shape[0]:
         raise ValueError("a node appears in more than one hanging row")
-    keep = torch.nonzero(~is_slave).squeeze(1)
+    if bad:
+        raise ValueError("a hanging master is itself a slave (cut is not vertex balanced)")
+    keep = torch.nonzero_static(~is_slave, size=n - n_slave).squeeze(1)  # torch.nonzero(~is_slave)
     rows = torch.cat([keep, eh[:, 0].repeat_interleave(2), fh[:, 0].repeat_interleave(4)])
-    cols = torch.cat([keep, eh[:, 1:].reshape(-1), fh[:, 1:].reshape(-1)])
+    cols = torch.cat([keep, masters])
     w = torch.cat(
         [
             torch.ones(keep.numel(), dtype=torch.float64, device=dev),
@@ -955,8 +1198,6 @@ def slave_expansion(cut: OctreeCut):
             torch.full((4 * fh.shape[0],), 0.25, dtype=torch.float64, device=dev),
         ]
     )
-    if bool(is_slave[cols].any()):
-        raise ValueError("a hanging master is itself a slave (cut is not vertex balanced)")
     return is_slave, rows, cols, w
 
 
@@ -1595,9 +1836,10 @@ class GMGHierarchy:
             colw = torch.zeros(G.n_nodes, 3, dtype=torch.float64, device=tdev).index_add_(0, fc, wv)
             free_g &= colw > 0
             wv = wv * free_g[fc].to(torch.float64)
-            keep = torch.nonzero((wv > 0).any(dim=1)).squeeze(1)
+            live = (wv > 0).any(dim=1)
+            L, n_free_g, n_keep = torch.stack([G.elem_level.max().long(), free_g.sum(), live.sum()]).tolist()
+            keep = torch.nonzero_static(live, size=n_keep).squeeze(1)  # torch.nonzero(live), sized by the read
             chain.append((fr[keep], fc[keep], wv[keep], cur_cut.n_nodes, G.n_nodes))
-            L, n_free_g = torch.stack([G.elem_level.max().long(), free_g.sum()]).tolist()
             lv_max = L
             last = n_free_g <= opts.coarse_max_dofs or L == 0
             ratio = n_free_g / max(kept.n_free, 1)
@@ -1642,7 +1884,7 @@ class GMGHierarchy:
             P = None
             for fr, fc, wv, nf, nc in lev._chain:
                 vals = torch.diag_embed(wv.to(tdt))
-                step = bsr_from_torch(nf, nc, fr, fc, vals, mat, dev)
+                step = bsr_from_sorted_triplets(nf, nc, fr, fc, vals, mat, dev)
                 P = step if P is None else bsr_mm(P, step)
             # columns emptied by the composition become fixed coarse components
             coarse = self.levels[i + 1]
@@ -1653,7 +1895,7 @@ class GMGHierarchy:
                 coarse.free = coarse.free & (colw > 0)
                 coarse.n_free = int(coarse.free.sum())
             lev.P = P
-            lev.R = bsr_transposed(P)
+            lev.R = bsr_transposed_compact(P)
         for lev in self.levels:
             fv = lev.free.to(tdt)
             lev.free_vec = wp.from_torch(fv.contiguous(), dtype=vec)
@@ -1723,6 +1965,12 @@ class GMGHierarchy:
             if (A0 is None or A0 is K or A0.scalar_type != scalar or A0.nrow != K.nrow
                     or A0.nnz != K.nnz_sync()):
                 A0 = bsr_copy(K, scalar_type=scalar)
+            elif self._symbolic_key == (id(K), K.nnz_sync(), K.columns.ptr, K.offsets.ptr):
+                # K's pattern is the one A0 was assigned last time (the
+                # symbolic phase's own test): the values only, on A0's
+                # pattern (the same cast copy, without the compact
+                # rebuild's sort and read-back)
+                bsr_assign(dest=A0, src=K, topology="masked")
             else:
                 bsr_assign(dest=A0, src=K)
         else:
@@ -1857,6 +2105,7 @@ class GMGHierarchy:
         """
         scalar, vec, mat, tdt = _types(self._precision)
         dev = self.device
+        bsr_mm = _pattern_product  # for A P below: its pattern (each update's masked product gives the values)
         for i in range(len(self.levels) - 1):
             f, c = self.levels[i], self.levels[i + 1]
             extra = self._extra_keys(f)
@@ -1872,15 +2121,29 @@ class GMGHierarchy:
                 keys = torch.unique(torch.cat([c.base_keys, ck]))
                 c.galerkin_extra = int(keys.numel() - c.base_keys.numel())
                 rows, cols = keys // c.n, keys % c.n
-            c.A = bsr_from_torch(c.n, c.n, rows, cols, None, mat, dev)
-            rows, cols, _ = bsr_to_torch(c.A)
+            # Sorted and unique keys (checked in the read below) are the
+            # compact pattern itself: their rows' offsets and their columns,
+            # what bsr_set_from_triplets makes of them, without its sort and
+            # read-backs, and without reading the pattern back.
             key = rows * c.n + cols
-            # positions of the diagonal and transposed blocks, both checked in one read
             ar = torch.arange(c.n, device=key.device)
+            offs = torch.searchsorted(rows, torch.arange(c.n + 1, device=rows.device))
+            # positions of the diagonal and transposed blocks, checked in the same read
             dkey, tkey = ar * (c.n + 1), cols * c.n + rows
             diag = torch.searchsorted(key, dkey).clamp(max=max(key.numel() - 1, 0))
             tpos = torch.searchsorted(key, tkey).clamp(max=max(key.numel() - 1, 0))
-            has_diag, symmetric = torch.stack([(key[diag] == dkey).all(), (key[tpos] == tkey).all()]).tolist()
+            has_diag, symmetric, ordered = torch.stack([
+                (key[diag] == dkey).all(), (key[tpos] == tkey).all(), (key[1:] > key[:-1]).all()]).tolist()
+            if ordered:
+                c.A = bsr_from_compact(c.n, c.n, offs, cols, None, mat, dev)
+            else:  # keys not sorted and unique (not coarse_pattern's): Warp sorts them
+                c.A = bsr_from_torch(c.n, c.n, rows, cols, None, mat, dev)
+                rows, cols, _ = bsr_to_torch(c.A)
+                key = rows * c.n + cols
+                dkey, tkey = ar * (c.n + 1), cols * c.n + rows
+                diag = torch.searchsorted(key, dkey).clamp(max=max(key.numel() - 1, 0))
+                tpos = torch.searchsorted(key, tkey).clamp(max=max(key.numel() - 1, 0))
+                has_diag, symmetric = torch.stack([(key[diag] == dkey).all(), (key[tpos] == tkey).all()]).tolist()
             if not has_diag:
                 raise RuntimeError("coarse pattern lost diagonal blocks")
             if not symmetric:
@@ -1967,6 +2230,29 @@ class GMGHierarchy:
             return
         wp.launch(_k_invert_blocks, dim=out.shape[0], inputs=[diag, wp.float64(shift), out], device=self.device)
 
+    def _lanczos_launches(self, lev: _Level, r, z, p, q, sc):
+        """The recorded commands of ``_lanczos_lambda_max``'s loop on a GPU:
+        ``(mv, inner_pq, inner_rz, axpy, dinv, pdir)``, or None (then the
+        loop launches as usual).  ``mv``: Warp's ``bsr_mv(lev.A, p, q)``
+        kernel (``_bsr_mv_launch``); ``inner_*``: ``array_inner`` into a slot
+        of ``sc`` (``_inner_at``); ``axpy``, ``pdir``: ``_k_axpy_dev`` and
+        ``_k_pcg_dir_dev`` reading their scalars at indices of ``sc``
+        (``_k_axpy_dev_at``, ``_k_pcg_dir_dev_at``); ``dinv``: a callable,
+        z = q = D⁻¹ r (``_k_cheb_first``'s recorded launch)."""
+        dev = self.device
+        if not dev.is_cuda:
+            return None
+        mv = _bsr_mv_launch(lev.A, p, q)
+        ipq, irz = _inner_at(p, q), _inner_at(r, z)
+        if mv is None or ipq is None or irz is None:
+            return None
+        axpy = wp.launch(_k_axpy_dev_at, dim=lev.n, inputs=[r, q, sc, 0, 1], device=dev, record_cmd=True)
+        pdir = wp.launch(_k_pcg_dir_dev_at, dim=lev.n, inputs=[p, z, sc, 2, 0], device=dev, record_cmd=True)
+        one = _types(self._precision)[0](1.0)
+        dinv = wp.launch(_k_cheb_first, dim=lev.n, inputs=[r, lev.dinv, z, q, one, 0], device=dev,
+                         record_cmd=True).launch
+        return mv, ipq, irz, axpy, dinv, pdir
+
     def _lanczos_lambda_max(self, lev: _Level, diag=None, steps: Optional[int] = None) -> float:
         """Largest eigenvalue of D⁻¹A by CG-Lanczos.
 
@@ -2033,7 +2319,34 @@ class GMGHierarchy:
         wp.copy(p, z)
         inner(r, z, out=sc[0:1])
         zs = []
-        for k in range(steps):
+        fast = self._lanczos_launches(lev, r, z, p, q, sc) if steps > 1 else None
+        if fast is not None:
+            # The same kernels with the same arguments as the loop below
+            # (the same scalars and vectors bit for bit), launched from
+            # recorded commands: each step costs a few µs of host time
+            # instead of ~0.3 ms (``bsr_mv``'s dispatch, the slices of sc,
+            # ``wp.launch``'s argument packing).  The z_k for the Ritz vector
+            # go into one buffer.
+            mv, ipq, irz, axpy, dinv, pdir = fast
+            if keep:
+                zt = wp.to_torch(z)
+                zbuf = torch.empty((steps,) + tuple(zt.shape), dtype=zt.dtype, device=zt.device)
+            for k in range(steps):
+                if keep:
+                    zbuf[k].copy_(zt)
+                    zs.append(zbuf[k])
+                mv.launch()
+                ipq(sc, 2 * k + 1)
+                axpy.set_param_at_index(3, 2 * k)
+                axpy.set_param_at_index(4, 2 * k + 1)
+                axpy.launch()
+                dinv()
+                irz(sc, 2 * k + 2)
+                if k + 1 < steps:
+                    pdir.set_param_at_index(3, 2 * k + 2)
+                    pdir.set_param_at_index(4, 2 * k)
+                    pdir.launch()
+        for k in range(steps if fast is None else 0):
             if keep:
                 zs.append(wp.to_torch(z).clone())
             rz, pq, rz_n = sc[2 * k:2 * k + 1], sc[2 * k + 1:2 * k + 2], sc[2 * k + 2:2 * k + 3]
