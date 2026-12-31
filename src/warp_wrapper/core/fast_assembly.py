@@ -241,6 +241,9 @@ def _q1_shape_func(t):
 # ---------------------------------------------------------------------------
 
 _TANGENT_KERNELS = {}
+_CORNER_KERNELS = {}
+# Elements per corner_kernel / element_corner_kernel launch (ValuesOnlyTangent.assemble).
+_CORNER_CHUNK = 16384
 _QP_STRUCTS = {}
 
 
@@ -297,6 +300,30 @@ def _psd_struct(cd):
 
         _PSD_STRUCTS[cd] = PSDCorr
     return _PSD_STRUCTS[cd]
+
+
+_CORNER_STRUCTS = {}
+
+
+def _corner_struct(cd):
+    """One (element, point, corner)'s products for the element kernel
+    (``_tangent_kernels``' corner kernel): g = J^-T dN, F^-T g,
+    (F - I1/3 F^-T) g, F g and V^T g (the PSD correction's frame).  One
+    struct per scalar type, as the kernels of every precision combination
+    with that type share it (as QPData and PSDCorr)."""
+    if cd not in _CORNER_STRUCTS:
+        vec3c = wp.types.vector(length=3, dtype=cd)
+
+        @wp.struct
+        class CornerData:
+            g: vec3c
+            cx: vec3c
+            Ax: vec3c
+            Fx: vec3c
+            xr: vec3c
+
+        _CORNER_STRUCTS[cd] = CornerData
+    return _CORNER_STRUCTS[cd]
 
 
 _NH_BLOCK_FUNCS = {}
@@ -1049,6 +1076,138 @@ def _tangent_kernels(sd, od):
                     for k in range(3):
                         out[t, 3 * i + J, 3 * k + L] = B[i, k]
 
+    # --- Corner products (8-point layout, ValuesOnlyTangent.assemble): the
+    # matrix-vector products of each (element, point, corner) that
+    # element_block evaluates in every pair the corner is in (8 of them), once
+    # per corner instead.  nh_block_corner / psd_block_corner are nh_block /
+    # psd_block with those products as inputs: the same operations on the same
+    # values, so element_corner_kernel's blocks are element_kernel's bit for
+    # bit (element_kernel stays as the reference the tests compare against).
+    CornerData = _corner_struct(cd)
+
+    @wp.func
+    def nh_block_corner(muJ23: cd, lnJ: cd, I1_3: cd, kappa: cd, x: vec3c, y: vec3c, Ax: vec3c, cx: vec3c,
+                     cy: vec3c, Fy: vec3c):
+        iso = (
+            _m23c * wp.outer(Ax, cy)
+            + wp.dot(x, y) * wp.identity(n=3, dtype=cd)
+            + _m23c * wp.outer(cx, Fy)
+            + I1_3 * wp.outer(cy, cx)
+        )
+        vol = wp.outer(cx, cy) - lnJ * wp.outer(cy, cx)
+        return muJ23 * iso + kappa * vol
+
+    @wp.func
+    def psd_block_corner(c: PSDCorr, xr: vec3c, yr: vec3c):
+        B = mat33c()
+        for i in range(3):
+            for k in range(3):
+                B[i, k] = xr[i] * c.S[i, k] * yr[k]
+        for m in range(3):
+            i = int(0)
+            j = int(1)
+            if m == 1:
+                j = 2
+            if m == 2:
+                i = 1
+                j = 2
+            B[i, i] = B[i, i] + c.P[m, 0] * xr[j] * yr[j]
+            B[j, j] = B[j, j] + c.P[m, 1] * xr[i] * yr[i]
+            B[i, j] = B[i, j] + c.P[m, 2] * xr[j] * yr[i]
+            B[j, i] = B[j, i] + c.P[m, 2] * xr[i] * yr[j]
+        return c.U * B * wp.transpose(c.U)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def corner_kernel(
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        qpd: wp.array(dtype=QPData),
+        dN: wp.array2d(dtype=vec3c),
+        psd_on: int,
+        psd_rec: wp.array(dtype=wp.int32),
+        psd_buf: wp.array(dtype=PSDCorr),
+        out: wp.array(dtype=CornerData),
+        e0: int,
+    ):
+        # One thread per (element, point, corner) of the elements e0, e0 + 1, ...:
+        # g = J^-T dN, F^-T g, (F - I1/3 F^-T) g, F g and, at a point with a PSD
+        # correction, V^T g.  Record t of this chunk.
+        t = wp.tid()
+        el = t // 64
+        r = t - 64 * el
+        e = e0 + el
+        q = r // 8
+        a = r - 8 * q
+        JiT = to_c33(wp.transpose(wp.inverse(elem_jacobian(pos, conn, e))))
+        d = qpd[8 * e + q]
+        g = JiT * dN[q, a]
+        A = d.F - d.I1_3 * d.FiT
+        o = CornerData()
+        o.g = g
+        o.cx = d.FiT * g
+        o.Ax = A * g
+        o.Fx = d.F * g
+        if psd_on != 0:
+            c = int(psd_rec[8 * e + q])
+            if c >= 0:
+                o.xr = wp.transpose(psd_buf[c].V) * g
+        out[t] = o
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def element_corner_kernel(
+        conn: wp.array2d(dtype=int),
+        pos: wp.array(dtype=vec3s),
+        qpd: wp.array(dtype=QPData),
+        dN: wp.array2d(dtype=vec3c),
+        Nv: wp.array2d(dtype=cd),
+        pair_a: wp.array(dtype=wp.int32),
+        pair_b: wp.array(dtype=wp.int32),
+        kappa: cd,
+        sym_sign: cd,
+        skip_d2p: int,
+        hidx: wp.array(dtype=wp.int32),
+        Hb: wp.array2d(dtype=cd),
+        Eb: wp.array(dtype=mat33o),
+        psd_on: int,
+        psd_rec: wp.array(dtype=wp.int32),
+        psd_buf: wp.array(dtype=PSDCorr),
+        corner: wp.array(dtype=CornerData),
+        e0: int,
+    ):
+        # element_kernel for the elements e0, e0 + 1, ... with the corner
+        # products read from corner_kernel's records of the same chunk; a point
+        # with a Nitsche term takes point_block as before.
+        el = wp.tid() // 36
+        p = wp.tid() - 36 * el
+        e = e0 + el
+        t = 36 * e + p
+        a = pair_a[p]
+        b = pair_b[p]
+        blk = mat33c()
+        for q in range(8):
+            c = int(-1)
+            if psd_on != 0:
+                c = int(psd_rec[8 * e + q])
+            d = qpd[8 * e + q]
+            ca = corner[64 * el + 8 * q + a]
+            cb = corner[64 * el + 8 * q + b]
+            if d.w_nit != _zeroc:
+                blk = point_block(
+                    blk, d, ca.g, cb.g, Nv[q, a], Nv[q, b], kappa, sym_sign, skip_d2p,
+                    hidx[8 * e + q], Hb, c, psd_buf,
+                )
+            else:
+                vb = nh_block_corner(d.muJ23, d.lnJ, d.I1_3, kappa, ca.g, cb.g, ca.Ax, ca.cx, cb.cx, cb.Fx)
+                if c >= 0:
+                    vb = vb + psd_block_corner(psd_buf[c], ca.xr, cb.xr)
+                blk = blk + d.w_vol * vb
+        Eb[t] = mat33o(
+            od(blk[0, 0]), od(blk[0, 1]), od(blk[0, 2]),
+            od(blk[1, 0]), od(blk[1, 1]), od(blk[1, 2]),
+            od(blk[2, 0]), od(blk[2, 1]), od(blk[2, 2]),
+        )
+
+    _CORNER_KERNELS[key] = (CornerData, corner_kernel, element_corner_kernel)
     _PSD_PROBE_KERNELS[key] = psd_probe_kernel
     _TANGENT_KERNELS[key] = (QPData, qp_kernel, hessian_kernel, element_kernel, gather_kernel)
     _RAGGED_TANGENT_KERNELS[key] = (rag_qp_kernel, rag_hessian_kernel, rag_element_kernel)
@@ -2330,7 +2489,11 @@ class ValuesOnlyTangent(_QuadratureTables):
     """Per-iteration values-only assembly into ``pattern.target``.
 
     Per-QP inputs are read from the field on every call
-    (see :class:`_QuadratureTables`).
+    (see :class:`_QuadratureTables`).  Per call: the qp kernel (one thread
+    per point), the corner kernel (one per element, point and corner: the
+    products J^-T dN, F^-T g, (F - I1/3 F^-T) g, F g and V^T g of the 8 pairs
+    the corner is in), the element kernel (one per element and corner pair
+    a <= b) and the gather kernel (fixed-order sums into K).
     """
 
     def __init__(self, field, pattern):
@@ -2345,6 +2508,8 @@ class ValuesOnlyTangent(_QuadratureTables):
             self.element_kernel,
             self.gather_kernel,
         ) = _tangent_kernels(self.sd, self.od)
+        self.CornerData, self.corner_kernel, self.element_corner_kernel = _CORNER_KERNELS[(self.sd, self.od)]
+        self._corner = None  # the corner products (assemble), allocated at the first call
         self.cd = wp.float64 if wp.float64 in (self.sd, self.od) else wp.float32
         iu = np.triu_indices(8)
         self._pair_a = wp.array(iu[0].astype(np.int32), dtype=wp.int32, device=field.device)
@@ -2537,29 +2702,49 @@ class ValuesOnlyTangent(_QuadratureTables):
         )
         if not skip:
             self._hessian(field)
-        _launch(
-            self.element_kernel,
-            dim=pat.n_elem * 36,
-            inputs=[
-                pat.conn,
-                field.geo.positions,
-                self.qpbuf,
-                self.dN,
-                self.Nv,
-                self._pair_a,
-                self._pair_b,
-                self.cd(field.kappa),
-                self.cd(1.0),
-                skip,
-                self.hidx,
-                self.Hb,
-                self.Eb,
-                psd_on,
-                psd_rec,
-                psd_buf,
-            ],
-            device=field.device,
-        )
+        # The corner products of at most _CORNER_CHUNK elements at a time (64
+        # records of 5 vectors each, 7.5 KiB an element in float64): the buffer
+        # stays bounded on large meshes.  Elements are independent, so the
+        # blocks are the same whatever the chunking.
+        chunk = min(pat.n_elem, _CORNER_CHUNK)
+        if self._corner is None or self._corner.shape[0] < chunk * 64:
+            self._corner = wp.empty(chunk * 64, dtype=self.CornerData, device=field.device)
+        cd_kappa = self.cd(field.kappa)
+        cd_one = self.cd(1.0)
+        for e0 in range(0, pat.n_elem, max(chunk, 1)):
+            ne = min(chunk, pat.n_elem - e0)
+            _launch(
+                self.corner_kernel,
+                dim=ne * 64,
+                inputs=[pat.conn, field.geo.positions, self.qpbuf, self.dN, psd_on, psd_rec, psd_buf, self._corner,
+                        e0],
+                device=field.device,
+            )
+            _launch(
+                self.element_corner_kernel,
+                dim=ne * 36,
+                inputs=[
+                    pat.conn,
+                    field.geo.positions,
+                    self.qpbuf,
+                    self.dN,
+                    self.Nv,
+                    self._pair_a,
+                    self._pair_b,
+                    cd_kappa,
+                    cd_one,
+                    skip,
+                    self.hidx,
+                    self.Hb,
+                    self.Eb,
+                    psd_on,
+                    psd_rec,
+                    psd_buf,
+                    self._corner,
+                    e0,
+                ],
+                device=field.device,
+            )
         _launch(
             self.gather_kernel,
             dim=pat.n_owners,
