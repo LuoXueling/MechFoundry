@@ -84,7 +84,16 @@ unless ``tangent_f64``); if a float32 hierarchy fails (a coarse matrix that is
 not positive semi-definite, a Lanczos breakdown), it is rebuilt once in
 float64 before GMG falls back.  With ``use_mixed_precision`` the outer Krylov solve
 runs in float64 on a float64 copy of ``K`` and the float32 V-cycle is the
-preconditioner (vectors are cast at its boundary).
+preconditioner (vectors are cast at its boundary).  An explicitly requested
+float32 hierarchy (``gmg_options={"precision": "f32"}``, e.g. under a float64
+``K``) has two more safeguards: a failed build is retried in float64 as well,
+and a solve that fails with it (no convergence, a V-cycle or a search direction
+that is not positive definite, after the light-update and λmax retries) has
+the hierarchy rebuilt in float64 and is solved again before the fallback
+backend is used; so is a refresh with cold λmax estimates that a caller
+asks for after a failed solve of its own (``update(lanczos_steps=)``, e.g. a
+Krylov loop around ``GMGHierarchy.vcycle``).  These switch the mesh to float64
+for good (logged; counted in ``cache["f32_fallbacks"]``).
 
 Tolerances default to JAX-AMG's (5e-6 relative in float32, 1e-6 in float64,
 relative to ``‖b − K x₀‖`` as AMGX's ``RELATIVE_INI``), so the backends stop at
@@ -3019,10 +3028,23 @@ def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None, ra
     a full one with cold λmax estimates of that many steps.  A failure
     disables GMG for this mesh and the solves use the fallback backend; with
     ``raise_errors`` it is raised instead and the mesh keeps GMG (no float64
-    retry), for a caller that counts it as the failure of one solve.
+    retry), for a caller that counts it as the failure of one solve.  With
+    ``lanczos_steps`` (and not ``raise_errors``: the retry after a failed
+    solve of the caller's) an explicitly requested float32 hierarchy is
+    rebuilt in float64 (module docstring, "Precision").
     """
     if cache is None or cache.get("disabled"):
         return False
+    if lanczos_steps is not None and not raise_errors and _f32_requested(cache, built=True):
+        # A cold λmax re-estimate asked for from outside is the retry after a
+        # failed solve with this hierarchy in the caller's own Krylov loop
+        # (a V-cycle used through ``GMGHierarchy.vcycle``): an explicitly
+        # requested float32 hierarchy is rebuilt in float64 for it, as
+        # ``solve`` does after its own failed solve.
+        _log(cache, "[GMG] refresh after a failed solve with the float32 hierarchy; rebuilding it in float64")
+        cache["f32_fallbacks"] = cache.get("f32_fallbacks", 0) + 1
+        cache["hierarchy"].opts.precision = "f64"
+        cache["options"]["precision"] = "f64"
     try:
         h = cache["hierarchy"] or _build(cache, K)
         t0 = time.perf_counter()
@@ -3048,13 +3070,16 @@ def update(cache, K, full: bool = False, lanczos_steps: Optional[int] = None, ra
             cache["force_full"] = True
             raise
         h = cache.get("hierarchy")
-        if h is not None and h._precision == "f32" and h.opts.precision is None:
+        if h is not None and h._precision == "f32" and h.opts.precision in (None, "f32"):
             # A float32 Galerkin product can lose positive (semi-)definiteness
             # on nearly singular systems (weak supports: the jackhammer's
             # rigid-mode stiffness ratio is about 1e-4).  Retry once with a
-            # float64 hierarchy before giving up on GMG for this mesh.
+            # float64 hierarchy before giving up on GMG for this mesh, also
+            # when float32 was asked for explicitly (``precision="f32"``).
             _log(cache, f"[GMG] float32 hierarchy failed ({type(e).__name__}: {e}); "
                         "retrying in float64")
+            if h.opts.precision == "f32":
+                cache["f32_fallbacks"] = cache.get("f32_fallbacks", 0) + 1
             h.opts.precision = "f64"
             cache["options"]["precision"] = "f64"
             return update(cache, K, lanczos_steps=lanczos_steps)
@@ -3083,15 +3108,49 @@ def _outer_matrix(cache, K, scalar):
     return Ko
 
 
+def _f32_requested(cache, built: bool = False) -> bool:
+    """Was a float32 hierarchy asked for (``precision="f32"``, not a float32
+    ``K`` followed) and not yet given up?  ``built``: and it exists."""
+    if cache is None or (cache.get("options") or {}).get("precision") != "f32":
+        return False
+    h = cache.get("hierarchy")
+    if h is None:
+        return not built
+    if h.opts.precision != "f32":
+        return False
+    return h._precision == "f32" or (h._precision is None and not built)
+
+
 def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
     """GMG-preconditioned Krylov solve of ``K x = b``.
 
     Returns ``du`` (vector array in the outer precision) or ``None`` when GMG
     is unavailable or failed; the caller then uses the fallback backend.  GPU
-    errors (:func:`is_gpu_error`) are raised.
+    errors (:func:`is_gpu_error`) are raised.  With an explicitly requested
+    float32 hierarchy a failed solve is redone once on a float64 rebuild of
+    it first (module docstring, "Precision").
     """
     if cache is None or cache.get("disabled"):
         return None
+    if not _f32_requested(cache):
+        return _solve(K, b, cache, use_mixed_precision, x0, debug_log)
+    x = _solve(K, b, cache, use_mixed_precision, x0, debug_log, then="a float64 hierarchy")
+    if x is not None or cache.get("disabled") or not _f32_requested(cache, built=True):
+        return x
+    h = cache["hierarchy"]
+    _log(cache, "[GMG] solve with the float32 hierarchy failed; rebuilding it in float64 and solving again")
+    cache["f32_fallbacks"] = cache.get("f32_fallbacks", 0) + 1
+    h.opts.precision = "f64"
+    cache["options"]["precision"] = "f64"
+    if not update(cache, K, full=True):
+        return None
+    return _solve(K, b, cache, use_mixed_precision, x0, debug_log)
+
+
+def _solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None, then=None):
+    """:func:`solve` with the mesh's hierarchy as it is; ``then`` names what a
+    failure is retried with (the logs), default the fallback backend."""
+    then = then or f"'{cache['fallback']}'"
     h = cache.get("hierarchy")
     if h is None or not h._values_ready:
         if not update(cache, K):
@@ -3165,7 +3224,7 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
     except Exception as e:  # noqa: BLE001
         if is_gpu_error(e):
             raise
-        _log(cache, f"[GMG] solve failed ({type(e).__name__}: {e}); using '{cache['fallback']}'")
+        _log(cache, f"[GMG] solve failed ({type(e).__name__}: {e}); using {then}")
         cache["last"] = {"failed": str(e)}
         cache["history"].append(dict(cache["last"]))
         cache["force_full"] = True
@@ -3181,6 +3240,6 @@ def solve(K, b, cache, use_mixed_precision=False, x0=None, debug_log=None):
                   f"iters={its}, res={info.get('recursive_rel', float('nan')):.3e}")
     if not info.get("converged", False):
         _log(cache, f"[GMG] not converged in {its} iterations (rel {info.get('recursive_rel'):.2e}); "
-                    f"using '{cache['fallback']}'")
+                    f"using {then}")
         return None
     return x
