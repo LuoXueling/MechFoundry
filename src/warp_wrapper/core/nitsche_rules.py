@@ -116,6 +116,7 @@ The energy integrands are built on first use and cached on the field, so
 importing this module compiles nothing.
 """
 
+import contextlib
 import functools
 import math
 from typing import Any
@@ -1163,23 +1164,16 @@ def _integrands(field):
     return vol, band
 
 
-def _scalar_integral(integrand, fields, values, quadrature, device):
-    out = wp.zeros(1, dtype=wp.float64, device=device)
+def _scalar_integral_into(integrand, fields, values, quadrature, out, k):
+    """The scalar integral into ``out[k]`` (float64), no host read."""
     fem.integrate(
         integrand,
         fields=fields,
         values=values,
         quadrature=quadrature,
         accumulate_dtype=wp.float64,
-        output=out,
+        output=out[k : k + 1],
     )
-    return float(out.numpy()[0])
-
-
-def _dot_f64(a, b) -> float:
-    ta = wp.to_torch(a).double().reshape(-1)
-    tb = wp.to_torch(b).double().reshape(-1)
-    return float((ta * tb).sum())
 
 
 def _with_dofs(field, u):
@@ -1217,6 +1211,75 @@ def _external_loads(field):
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+def energy_parts(field, out=None, u=None):
+    """``total_energy``'s parts on the device, without a host read.
+
+    Writes the volume integral, each Nitsche band part (chunk), then u·f of
+    each external load f into the float64 array ``out`` (a new array if
+    ``out`` is None or too short).  Returns ``combine``: ``combine(values)``,
+    given the host values of those entries, is Pi summed exactly as
+    ``total_energy`` sums it (the same float64 operations in the same order);
+    ``combine.out`` is the array written and ``combine.count`` the number of
+    entries.  A caller that needs several device scalars at once (a line
+    search: the energy, the other terms of its merit, a slope) launches them
+    all and reads them together: one host sync instead of one per scalar.
+    """
+    _check_supported(field)
+    vol, band = _integrands(field)
+    uf = _with_dofs(field, u)
+    sd = field._integrand_scalar_dtype
+    mat = getattr(field, "material_field", field.e)
+    if getattr(field, "_nitsche_chunks", None):
+        parts = [(field._nitsche_values(c), c.quadrature) for c in field._nitsche_chunks]
+    else:
+        parts = [(field._nitsche_values(), field._correction_quadrature)]
+    loads = _external_loads(field)
+    nb, nl = len(parts), len(loads)
+    if out is None or out.shape[0] < 1 + nb + nl:
+        out = wp.zeros(1 + nb + nl, dtype=wp.float64, device=field.device)
+    elif out.dtype != wp.float64:
+        raise ValueError("energy_parts: out must be a float64 array")
+
+    # Standard path: phi_weight is baked into the quadrature weights.
+    std_fields = {"u": uf}
+    if field._has_spatial_material:
+        std_fields["material"] = field.material_field
+    _scalar_integral_into(
+        vol,
+        std_fields,
+        {"mu": sd(field.mu), "kappa": sd(field.kappa)},
+        field._default_quadrature(),
+        out,
+        0,
+    )
+    # Nitsche band, per chunk or flat, with the residual's own arrays.
+    for k, (values, quadrature) in enumerate(parts):
+        _scalar_integral_into(band, {"u": uf, "material": mat}, values, quadrature, out, 1 + k)
+    if loads:
+        # on Warp's stream, which the integrals above and the caller's read use: under a
+        # caller's own torch stream these writes would otherwise be unordered with the read
+        dev = wp.get_device(field.device)
+        ctx = torch.cuda.stream(wp.stream_to_torch(wp.get_stream(dev))) if dev.is_cuda else contextlib.nullcontext()
+        with ctx:
+            ot = wp.to_torch(out)
+            tu = wp.to_torch(uf.dof_values).double().reshape(-1)
+            for k, load in enumerate(loads):
+                ot[1 + nb + k] = (wp.to_torch(load).double().reshape(-1) * tu).sum()
+    scale = float(field.current_load_scale)
+
+    def combine(values):
+        energy = float(values[0])
+        for k in range(nb):
+            energy += float(values[1 + k])
+        for k in range(nl):
+            energy -= scale * float(values[1 + nb + k])
+        return energy
+
+    combine.out = out
+    combine.count = 1 + nb + nl
+    return combine
+
+
 def total_energy(field, u=None) -> float:
     """Potential energy Pi(u) whose gradient is ``field``'s raw residual.
 
@@ -1231,40 +1294,10 @@ def total_energy(field, u=None) -> float:
         ``_scale_nitsche_bc_fields``) and at ``field.current_load_scale``, the
         state that ``_evaluate_residual`` uses.  Hard (projected) Dirichlet and
         hanging-node constraints are not part of Pi; they restrict its domain.
+        The parts (``energy_parts``) are read back in one transfer.
     """
-    _check_supported(field)
-    vol, band = _integrands(field)
-    uf = _with_dofs(field, u)
-    sd = field._integrand_scalar_dtype
-    device = field.device
-    mat = getattr(field, "material_field", field.e)
-
-    # Standard path: phi_weight is baked into the quadrature weights.
-    std_fields = {"u": uf}
-    if field._has_spatial_material:
-        std_fields["material"] = field.material_field
-    energy = _scalar_integral(
-        vol,
-        std_fields,
-        {"mu": sd(field.mu), "kappa": sd(field.kappa)},
-        field._default_quadrature(),
-        device,
-    )
-
-    # Nitsche band, per chunk or flat, with the residual's own arrays.
-    if getattr(field, "_nitsche_chunks", None):
-        parts = [(field._nitsche_values(c), c.quadrature) for c in field._nitsche_chunks]
-    else:
-        parts = [(field._nitsche_values(), field._correction_quadrature)]
-    for values, quadrature in parts:
-        energy += _scalar_integral(
-            band, {"u": uf, "material": mat}, values, quadrature, device
-        )
-
-    scale = float(field.current_load_scale)
-    for load in _external_loads(field):
-        energy -= scale * _dot_f64(load, uf.dof_values)
-    return energy
+    combine = energy_parts(field, None, u)
+    return combine(combine.out.numpy())
 
 
 def residual(field, u=None):

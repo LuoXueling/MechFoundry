@@ -58,7 +58,7 @@ class _Hierarchy:
     def __init__(self, err, precision="f64"):
         self.err = err
         self._precision = precision
-        self.opts = SimpleNamespace(precision=None, lanczos_steps=12)
+        self.opts = SimpleNamespace(precision=None, lanczos_steps=12, stop="residual", rz_cap=None)
         self._values_ready = True
         self._timings = {}
         self.calls = 0
